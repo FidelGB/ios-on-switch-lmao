@@ -1893,6 +1893,18 @@ nak_postprocess_nir(nir_shader *nir,
       }
    } while (progress);
 
+   /* Re-run partial unrolling once late algebraic rules strip metal2vulkan's
+    * software FP32 denormal flushes from tight inner loops.
+    */
+   if (nir->options->max_unroll_iterations != 0 &&
+       OPT(nir, nak_nir_opt_loop_unroll_partial)) {
+      OPT(nir, nir_opt_constant_folding);
+      OPT(nir, nir_opt_copy_prop);
+      OPT(nir, nir_opt_dce);
+      OPT(nir, nir_opt_cse);
+      OPT(nir, nir_opt_remove_phis);
+   }
+
    /* After the late rules: they fold a half target's rounding into what is a
     * half already, and match the integer float tests inside metal2vulkan's
     * half conversions

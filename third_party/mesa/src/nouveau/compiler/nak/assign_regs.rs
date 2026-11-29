@@ -474,7 +474,7 @@ impl RegAllocator {
                             Some(alt) => {
                                 let saved = costs[bank(reg) as usize]
                                     .saturating_sub(costs[bank(alt) as usize]);
-                                saved <= 4 * sum.block_weight
+                                saved <= sum.block_weight
                             }
                             None => true,
                         }
@@ -562,15 +562,20 @@ impl RegAllocator {
         reg
     }
 
-    /// The unused register minimizing `(costs[bank(reg)], reg)` while leaving
-    /// alone registers reserved for fixed-register outputs in the block.
+    /// The unused register within the current GM20B 8-GPR occupancy bucket
+    /// minimizing `(costs[bank(reg)], reg)` while leaving alone fixed-register
+    /// outputs in the block.
     fn try_find_best_bank_reg(
         &self,
         costs: &[u64; NUM_BANKS as usize],
         fixed: &FxHashSet<u32>,
     ) -> Option<u32> {
+        let bucket_limit = (self.reg_ssa.len() as u32)
+            .max(32)
+            .next_multiple_of(8)
+            .min(self.num_regs);
         let mut best: Option<(u64, u32)> = None;
-        for reg in 0..self.num_regs {
+        for reg in 0..bucket_limit {
             if self.reg_is_used(reg) || fixed.contains(&reg) {
                 continue;
             }

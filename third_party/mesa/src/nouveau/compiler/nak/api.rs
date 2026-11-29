@@ -506,8 +506,9 @@ fn compile_backend<'a>(
     fs_key: Option<&nak_fs_key>,
 ) -> (Shader<'a>, u64) {
     let mut s = nak_shader_from_nir(nak, nir, sm, has_task_shader);
-    if let Some(key) = fs_key {
-        s.opt_unorm_outputs(key.unorm_targets);
+    let unorm_targets = fs_key.map_or(0, |k| k.unorm_targets);
+    if unorm_targets != 0 {
+        s.opt_unorm_outputs(unorm_targets);
     }
 
     if DEBUG.print() {
@@ -529,7 +530,7 @@ fn compile_backend<'a>(
         pass!(s, opt_sm53_half_probe)
     } else {
         if nak.sm >= 53 && nak.sm < 70 {
-            pass!(s, opt_sm53_half_ftz);
+            s.opt_sm53_half_ftz_with_unorm(unorm_targets);
         }
         0
     };
@@ -590,17 +591,29 @@ fn nak_compile_shader_internal(
     let first_fit = sm.first_fit();
     let (mut s, bank_moves) =
         compile_backend(nak, nir, &sm, has_task_shader, fs_key);
-    if sm.reg_banks() && bank_moves > 0 {
+    if sm.reg_banks()
+        && (bank_moves > 0
+            || s.info.num_gprs > 32
+            || s.info.slm_size > 0
+            || s.info.num_spills_to_mem > 0)
+    {
         let (f, first_fit_moves) =
             compile_backend(nak, nir, &first_fit, has_task_shader, fs_key);
-        let bank_conflicts = crate::reg_banks::weighted_extra_reads(&s);
-        let first_fit_conflicts = crate::reg_banks::weighted_extra_reads(&f);
-        if !crate::reg_banks::should_keep_bank_alloc(
-            bank_conflicts,
-            first_fit_conflicts,
-            bank_moves,
-            first_fit_moves,
-        ) {
+        let bank_metrics = crate::reg_banks::BankAllocMetrics {
+            conflicts: crate::reg_banks::weighted_extra_reads(&s),
+            moves: bank_moves,
+            num_gprs: s.info.num_gprs,
+            spills_to_mem: s.info.num_spills_to_mem,
+            slm_size: s.info.slm_size,
+        };
+        let ff_metrics = crate::reg_banks::BankAllocMetrics {
+            conflicts: crate::reg_banks::weighted_extra_reads(&f),
+            moves: first_fit_moves,
+            num_gprs: f.info.num_gprs,
+            spills_to_mem: f.info.num_spills_to_mem,
+            slm_size: f.info.slm_size,
+        };
+        if !crate::reg_banks::should_keep_bank_alloc(bank_metrics, ff_metrics) {
             s = f;
         }
     }

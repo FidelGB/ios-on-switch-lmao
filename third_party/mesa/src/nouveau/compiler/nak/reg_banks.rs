@@ -193,18 +193,53 @@ pub fn weighted_extra_reads(s: &Shader<'_>) -> u64 {
     extra
 }
 
+/// Max resident warps per SM on GM20B for a given GPR count (8-GPR granule,
+/// 16384 registers per scheduler, 4 schedulers per SM, max 64 warps/SM).
+pub fn gm20b_occupancy_warps(num_gprs: u8) -> u32 {
+    let granule = u32::from(num_gprs).max(8).next_multiple_of(8);
+    (16384 / (granule * 32)).min(16) * 4
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BankAllocMetrics {
+    pub conflicts: u64,
+    pub moves: u64,
+    pub num_gprs: u8,
+    pub spills_to_mem: u32,
+    pub slm_size: u32,
+}
+
+/// Decides whether bank-aware RA beats first-fit RA on SM50/SM53.
+/// Never regresses spills, SLM usage, or GM20B warp occupancy; on equal
+/// occupancy/spills uses the true SM53 1:1 cycle trade-off (1 stall cycle per
+/// extra same-bank read vs 1 issue cycle per extra ParCopy move).
 pub fn should_keep_bank_alloc(
-    bank_conflicts: u64,
-    first_fit_conflicts: u64,
-    bank_moves: u64,
-    first_fit_moves: u64,
+    bank: BankAllocMetrics,
+    first_fit: BankAllocMetrics,
 ) -> bool {
-    let extra_moves = bank_moves.saturating_sub(first_fit_moves);
-    if extra_moves == 0 {
-        return bank_conflicts <= first_fit_conflicts;
+    let bank_occ = gm20b_occupancy_warps(bank.num_gprs);
+    let ff_occ = gm20b_occupancy_warps(first_fit.num_gprs);
+    if bank.spills_to_mem > first_fit.spills_to_mem
+        || bank.slm_size > first_fit.slm_size
+        || bank_occ < ff_occ
+    {
+        return false;
     }
-    let conflicts_saved = first_fit_conflicts.saturating_sub(bank_conflicts);
-    conflicts_saved > 4 * extra_moves
+    if bank.spills_to_mem < first_fit.spills_to_mem
+        || bank.slm_size < first_fit.slm_size
+        || bank_occ > ff_occ
+    {
+        return true;
+    }
+    let bank_cost = bank.conflicts.saturating_add(bank.moves);
+    let ff_cost = first_fit.conflicts.saturating_add(first_fit.moves);
+    if bank_cost != ff_cost {
+        bank_cost < ff_cost
+    } else if bank.moves != first_fit.moves {
+        bank.moves < first_fit.moves
+    } else {
+        bank.num_gprs <= first_fit.num_gprs
+    }
 }
 
 #[cfg(test)]
@@ -303,12 +338,38 @@ mod reg_bank_tests {
     }
 
     #[test]
-    fn heuristic_keeps_bank_alloc_when_weighted_savings_exceed_4x_extra_moves() {
-        assert!(should_keep_bank_alloc(0, 5, 1, 0));
-        assert!(!should_keep_bank_alloc(0, 4, 1, 0));
-        assert!(should_keep_bank_alloc(2, 2, 0, 0));
-        assert!(should_keep_bank_alloc(1, 10, 2, 0));
-        assert!(!should_keep_bank_alloc(3, 10, 2, 0));
+    fn heuristic_uses_1_to_1_cycle_tradeoff_and_guards_occupancy_and_spills() {
+        let m = |conflicts, moves, num_gprs, spills_to_mem, slm_size| {
+            BankAllocMetrics {
+                conflicts,
+                moves,
+                num_gprs,
+                spills_to_mem,
+                slm_size,
+            }
+        };
+
+        assert_eq!(gm20b_occupancy_warps(16), 64);
+        assert_eq!(gm20b_occupancy_warps(32), 64);
+        assert_eq!(gm20b_occupancy_warps(33), 48);
+        assert_eq!(gm20b_occupancy_warps(40), 48);
+        assert_eq!(gm20b_occupancy_warps(48), 40);
+        assert_eq!(gm20b_occupancy_warps(56), 36);
+        assert_eq!(gm20b_occupancy_warps(64), 32);
+
+        // Saving 2 conflicts for 1 extra move is a net 1-cycle win on SM53.
+        assert!(should_keep_bank_alloc(m(0, 1, 24, 0, 0), m(2, 0, 24, 0, 0)));
+        // Saving 1 conflict for 1 extra move breaks even with extra code: reject.
+        assert!(!should_keep_bank_alloc(m(0, 1, 24, 0, 0), m(1, 0, 24, 0, 0)));
+        // Equal conflicts and moves with same or lower GPR count keeps bank alloc.
+        assert!(should_keep_bank_alloc(m(2, 0, 24, 0, 0), m(2, 0, 24, 0, 0)));
+        // Crossing GM20B's 32 -> 40 GPR occupancy cliff (64 -> 48 warps/SM) rejects.
+        assert!(!should_keep_bank_alloc(m(0, 0, 36, 0, 0), m(16, 0, 32, 0, 0)));
+        // Staying within the same 8-GPR occupancy bucket (24 -> 28, both 64 warps/SM) keeps.
+        assert!(should_keep_bank_alloc(m(0, 0, 28, 0, 0), m(4, 0, 24, 0, 0)));
+        // Increasing spills or SLM rejects regardless of conflict savings.
+        assert!(!should_keep_bank_alloc(m(0, 0, 32, 1, 0), m(16, 0, 32, 0, 0)));
+        assert!(!should_keep_bank_alloc(m(0, 0, 32, 0, 16), m(16, 0, 32, 0, 0)));
     }
 
     #[test]

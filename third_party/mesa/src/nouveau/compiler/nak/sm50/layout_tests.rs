@@ -377,3 +377,88 @@ fn sm53_dual_issue_rejects_cbuf_alu_with_bound_texture() {
         "register-only FADD + bound TEXS with disjoint banks should still dual-issue"
     );
 }
+
+#[test]
+fn sm53_operand_reuse_marks_matching_slots_and_respects_writes_and_stalls() {
+    let sm_info = ShaderModelInfo::new(53, 64);
+    let mut labels = LabelAllocator::new();
+    let ffma = |dst, a, b, c| {
+        Instr::new(OpFFma {
+            dst: reg(dst, 1).into(),
+            srcs: [reg(a, 1).into(), reg(b, 1).into(), reg(c, 1).into()],
+            saturate: false,
+            rnd_mode: FRndMode::NearestEven,
+            ftz: false,
+            dnz: false,
+        })
+    };
+    let ffma_cr = |dst, a, b_in_c| {
+        Instr::new(OpFFma {
+            dst: reg(dst, 1).into(),
+            srcs: [
+                reg(a, 1).into(),
+                reg(b_in_c, 1).into(),
+                SrcRef::CBuf(CBufRef {
+                    buf: CBuf::Binding(2),
+                    offset: 0,
+                })
+                .into(),
+            ],
+            saturate: false,
+            rnd_mode: FRndMode::NearestEven,
+            ftz: false,
+            dnz: false,
+        })
+    };
+
+    // Back-to-back FFMAs reuse slot C (r11) and slot B (r10); a WAR/RAW stall
+    // (> 2 cycles) on r11 invalidates reuse and avoids suppressing yield.
+    let mut s = shader(
+        &sm_info,
+        vec![BasicBlock {
+            label: labels.alloc(),
+            uniform: true,
+            instrs: vec![
+                ffma(0, 4, 10, 11),
+                ffma(1, 5, 10, 11),
+                ffma(2, 6, 10, 11),
+                ffma(11, 7, 10, 11),
+                ffma(3, 8, 10, 11),
+                Instr::new(OpExit {}),
+            ],
+        }],
+    );
+    s.calc_instr_deps();
+    let instrs = &s.functions[0].blocks[0].instrs;
+    assert_eq!(instrs[0].deps.reuse_mask, 0b110);
+    assert!(instrs[0].deps.yld);
+    assert_eq!(instrs[1].deps.reuse_mask, 0b110);
+    assert!(instrs[1].deps.yld);
+    // instrs[2] -> instrs[3] has a 4-cycle WAR stall on r11; instrs[3] writes
+    // r11 and stalls 6 cycles before instrs[4] -> neither marks reuse/no-yield.
+    assert_eq!(instrs[2].deps.reuse_mask, 0);
+    assert!(!instrs[2].deps.yld);
+    assert_eq!(instrs[3].deps.reuse_mask, 0);
+    assert!(!instrs[3].deps.yld);
+
+    let code = encode_sm50_shader(&ShaderModel50::new(53), &s);
+    assert_eq!((word(&code, 0) >> 17) & 0xf, 0b110);
+    assert_eq!((word(&code, 0) >> 4) & 1, 1);
+
+    // FFMA_cr encodes srcs[1] in hardware slot C (bits 39..47), so consecutive
+    // FFMA_cr sharing srcs[1] = r9 must set bit 2 (0b100), not bit 1 (0b010).
+    let mut s_cr = shader(
+        &sm_info,
+        vec![BasicBlock {
+            label: labels.alloc(),
+            uniform: true,
+            instrs: vec![
+                ffma_cr(0, 4, 9),
+                ffma_cr(1, 5, 9),
+                Instr::new(OpExit {}),
+            ],
+        }],
+    );
+    s_cr.calc_instr_deps();
+    assert_eq!(s_cr.functions[0].blocks[0].instrs[0].deps.reuse_mask, 0b100);
+}

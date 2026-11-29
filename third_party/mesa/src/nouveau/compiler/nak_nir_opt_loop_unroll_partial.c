@@ -245,6 +245,51 @@ phi_src_for_block(nir_phi_instr *phi, nir_block *pred)
    return NULL;
 }
 
+static nir_def *
+build_cont_cond(nir_builder *b, nir_op cont_op, bool cont_flipped,
+                nir_def *val, nir_def *limit)
+{
+   nir_def *cmp_lhs = cont_flipped ? limit : val;
+   nir_def *cmp_rhs = cont_flipped ? val : limit;
+   switch (cont_op) {
+   case nir_op_ine:
+      return nir_ine(b, val, limit);
+   case nir_op_ilt:
+      return nir_ilt(b, cmp_lhs, cmp_rhs);
+   case nir_op_ult:
+      return nir_ult(b, cmp_lhs, cmp_rhs);
+   case nir_op_ige:
+      return nir_ige(b, cmp_lhs, cmp_rhs);
+   case nir_op_uge:
+      return nir_uge(b, cmp_lhs, cmp_rhs);
+   default:
+      UNREACHABLE("unexpected continue op");
+   }
+}
+
+static bool
+is_exit_cond_only_instr(const nir_instr *instr, const nir_if *exit_if)
+{
+   const nir_def *def = nir_instr_def((nir_instr *)instr);
+   if (def == NULL)
+      return false;
+   bool used = false;
+   nir_foreach_use_including_if(src, def) {
+      used = true;
+      if (nir_src_is_if(src)) {
+         if (nir_src_use_if(src) != exit_if)
+            return false;
+      } else {
+         nir_instr *user = nir_src_use_instr(src);
+         if (user->type != nir_instr_type_alu ||
+             nir_instr_as_alu(user)->op != nir_op_inot ||
+             !is_exit_cond_only_instr(user, exit_if))
+            return false;
+      }
+   }
+   return used;
+}
+
 static bool
 try_partial_unroll_loop(nir_function_impl *impl, nir_loop *loop)
 {
@@ -265,7 +310,8 @@ try_partial_unroll_loop(nir_function_impl *impl, nir_loop *loop)
 
    nir_block *header = nir_cf_node_as_block(n0);
    nir_if *exit_if = nir_cf_node_as_if(n1);
-   nir_block *body = nir_cf_node_as_block(n2);
+   nir_block *latch = nir_cf_node_as_block(n2);
+   const bool bottom_tested = exec_list_is_empty(&latch->instr_list);
 
    bool break_on_true;
    if (is_break_only_list(&exit_if->then_list) &&
@@ -283,12 +329,11 @@ try_partial_unroll_loop(nir_function_impl *impl, nir_loop *loop)
       return false;
    nir_block *preheader = nir_cf_node_as_block(prev_node);
 
-   /* Every non-phi instruction in the header must be pure and used only inside
-    * the header (for the exit condition); body outputs escape via header phis.
-    */
    nir_phi_instr *phis[PARTIAL_UNROLL_MAX_PHIS];
    unsigned num_phis = 0;
    unsigned phi_scalars = 0;
+   unsigned body_ops = 0;
+   unsigned mem_ops = 0;
    nir_foreach_instr(instr, header) {
       if (instr->type == nir_instr_type_phi) {
          if (num_phis >= PARTIAL_UNROLL_MAX_PHIS)
@@ -296,12 +341,18 @@ try_partial_unroll_loop(nir_function_impl *impl, nir_loop *loop)
          nir_phi_instr *phi = nir_instr_as_phi(instr);
          if (exec_list_length(&phi->srcs) != 2 ||
              phi_src_for_block(phi, preheader) == NULL ||
-             phi_src_for_block(phi, body) == NULL)
+             phi_src_for_block(phi, latch) == NULL)
             return false;
          phi_scalars += phi->def.num_components;
          if (phi_scalars > PARTIAL_UNROLL_MAX_PHI_SCALARS)
             return false;
          phis[num_phis++] = phi;
+      } else if (bottom_tested) {
+         unsigned prev_ops = body_ops;
+         if (instr_disallowed_in_body(instr, &body_ops, &mem_ops))
+            return false;
+         if (is_exit_cond_only_instr(instr, exit_if))
+            body_ops = prev_ops;
       } else if (instr->type == nir_instr_type_alu ||
                  instr->type == nir_instr_type_load_const) {
          nir_def *def = nir_instr_def(instr);
@@ -331,7 +382,7 @@ try_partial_unroll_loop(nir_function_impl *impl, nir_loop *loop)
       nir_def *iv_def = &phis[i]->def;
       if (iv_def->num_components != 1 || iv_def->bit_size != 32)
          continue;
-      nir_def *iv_next = phi_src_for_block(phis[i], body);
+      nir_def *iv_next = phi_src_for_block(phis[i], latch);
       int32_t cand_step = 0;
       if (!match_unit_step(iv_next, iv_def, &cand_step))
          continue;
@@ -343,7 +394,8 @@ try_partial_unroll_loop(nir_function_impl *impl, nir_loop *loop)
       nir_op cand_op;
       bool cand_flipped = false;
       nir_def *cand_limit = NULL;
-      if (!match_continue_cond(exit_if->condition.ssa, break_on_true, iv_def,
+      nir_def *tested_iv = bottom_tested ? iv_next : iv_def;
+      if (!match_continue_cond(exit_if->condition.ssa, break_on_true, tested_iv,
                                preheader, &cand_op, &cand_flipped, &cand_limit))
          continue;
 
@@ -373,11 +425,11 @@ try_partial_unroll_loop(nir_function_impl *impl, nir_loop *loop)
       return false;
 
    /* Check body safety and size budget. */
-   unsigned body_ops = 0;
-   unsigned mem_ops = 0;
-   nir_foreach_instr(instr, body) {
-      if (instr_disallowed_in_body(instr, &body_ops, &mem_ops))
-         return false;
+   if (!bottom_tested) {
+      nir_foreach_instr(instr, latch) {
+         if (instr_disallowed_in_body(instr, &body_ops, &mem_ops))
+            return false;
+      }
    }
    if (body_ops == 0 || body_ops > PARTIAL_UNROLL_MAX_BODY_OPS ||
        mem_ops > PARTIAL_UNROLL_MAX_MEM_OPS)
@@ -390,35 +442,17 @@ try_partial_unroll_loop(nir_function_impl *impl, nir_loop *loop)
          : PARTIAL_UNROLL_FACTOR_MEDIUM;
 
    /* Emit main_end in preheader and insert the unrolled main loop ahead of the
-    * existing loop (remainder epilogue). For inclusive bounds (iv <= limit /
-    * iv >= limit), dist = |limit - iv_init| never overflows even at INT/UINT
-    * extrema; the epilogue handles the final 1..unroll_factor trips.
+    * existing loop (remainder epilogue). For bottom-tested loops, counting from
+    * `iv_init + step` reserves at least 1 trip for the original do-while
+    * epilogue so all post-loop uses of header definitions remain exact.
     */
    nir_builder b = nir_builder_at(nir_before_cf_node(&loop->cf_node));
-   nir_def *cmp_lhs = cont_flipped ? limit : iv_init;
-   nir_def *cmp_rhs = cont_flipped ? iv_init : limit;
-   nir_def *cont_init;
-   switch (cont_op) {
-   case nir_op_ine:
-      cont_init = nir_ine(&b, iv_init, limit);
-      break;
-   case nir_op_ilt:
-      cont_init = nir_ilt(&b, cmp_lhs, cmp_rhs);
-      break;
-   case nir_op_ult:
-      cont_init = nir_ult(&b, cmp_lhs, cmp_rhs);
-      break;
-   case nir_op_ige:
-      cont_init = nir_ige(&b, cmp_lhs, cmp_rhs);
-      break;
-   case nir_op_uge:
-      cont_init = nir_uge(&b, cmp_lhs, cmp_rhs);
-      break;
-   default:
-      UNREACHABLE("unexpected continue op");
-   }
-   nir_def *dist = step == 1 ? nir_isub(&b, limit, iv_init)
-                             : nir_isub(&b, iv_init, limit);
+   nir_def *trip_base =
+      bottom_tested ? nir_iadd_imm(&b, iv_init, step) : iv_init;
+   nir_def *cont_init =
+      build_cont_cond(&b, cont_op, cont_flipped, trip_base, limit);
+   nir_def *dist = step == 1 ? nir_isub(&b, limit, trip_base)
+                             : nir_isub(&b, trip_base, limit);
    nir_def *main_trips = nir_iand_imm(&b, dist, ~(unroll_factor - 1u));
    nir_def *end_val = step == 1 ? nir_iadd(&b, iv_init, main_trips)
                                 : nir_isub(&b, iv_init, main_trips);
@@ -440,36 +474,48 @@ try_partial_unroll_loop(nir_function_impl *impl, nir_loop *loop)
       nir_def_init(&main_phis[i]->instr, &main_phis[i]->def,
                    phis[i]->def.num_components, phis[i]->def.bit_size);
       nir_phi_instr_add_src(main_phis[i], before_main, init_vals[i]);
-      nir_builder_instr_insert(&b, &main_phis[i]->instr);
       cur[i] = &main_phis[i]->def;
    }
 
    nir_break_if(&b, nir_ieq(&b, cur[iv_idx], main_end));
 
+   nir_block *body_src = bottom_tested ? header : latch;
    struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
    for (unsigned u = 0; u < unroll_factor; u++) {
       _mesa_hash_table_clear(remap, NULL);
       for (unsigned i = 0; i < num_phis; i++)
          _mesa_hash_table_insert(remap, &phis[i]->def, cur[i]);
 
-      nir_foreach_instr(instr, body) {
+      nir_foreach_instr(instr, body_src) {
+         if (instr->type == nir_instr_type_phi)
+            continue;
+         if (bottom_tested && is_exit_cond_only_instr(instr, exit_if))
+            continue;
          nir_instr *clone = nir_instr_clone_deep(b.shader, instr, remap);
          nir_builder_instr_insert(&b, clone);
       }
 
       nir_def *next_cur[PARTIAL_UNROLL_MAX_PHIS];
       for (unsigned i = 0; i < num_phis; i++) {
-         nir_def *body_val = phi_src_for_block(phis[i], body);
+         nir_def *body_val = phi_src_for_block(phis[i], latch);
          struct hash_entry *entry = _mesa_hash_table_search(remap, body_val);
          next_cur[i] = entry ? entry->data : body_val;
       }
       memcpy(cur, next_cur, sizeof(cur[0]) * num_phis);
    }
    _mesa_hash_table_destroy(remap, NULL);
+   cur[iv_idx] = nir_iadd_imm(&b, &main_phis[iv_idx]->def,
+                              step * (int)unroll_factor);
 
+   /* Insert loop phis only after all srcs are added so nir_instr_insert links
+    * every phi_src into its def's use list.
+    */
    nir_block *main_latch = nir_loop_last_block(main_loop);
-   for (unsigned i = 0; i < num_phis; i++)
+   b.cursor = nir_before_block(main_header);
+   for (unsigned i = 0; i < num_phis; i++) {
       nir_phi_instr_add_src(main_phis[i], main_latch, cur[i]);
+      nir_builder_instr_insert(&b, &main_phis[i]->instr);
+   }
 
    nir_pop_loop(&b, main_loop);
 
@@ -507,8 +553,11 @@ partial_unroll_cf_list(nir_function_impl *impl, struct exec_list *cf_list)
          nir_loop *loop = nir_cf_node_as_loop(node);
          bool inner = partial_unroll_cf_list(impl, &loop->body);
          progress |= inner;
-         if (!inner)
-            progress |= try_partial_unroll_loop(impl, loop);
+         if (!inner && try_partial_unroll_loop(impl, loop)) {
+            nir_progress(true, impl, nir_metadata_none);
+            nir_metadata_require(impl, nir_metadata_dominance);
+            progress = true;
+         }
          break;
       }
       default:

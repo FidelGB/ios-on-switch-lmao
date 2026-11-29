@@ -78,25 +78,50 @@ algebraic_lowering += [
         '!nir_is_denorm_flush_to_zero(info->float_controls_execution_mode, 16)'),
 ]
 
-# ios-on-switch-lmao: two halves added or multiplied in f32 and rounded back to
-# half are their half sum or product (24 >= 2 x 11 + 2 bits make the double
-# rounding innocuous; checked exhaustively against native f16 arithmetic), so
-# metal2vulkan's f32 emulation of half arithmetic runs as SM53's HADD2/HMUL2.
-# Each stays exact, as metal2vulkan's sum is: fused into an HFMA2 a product
-# would skip the rounding metal2vulkan gave it.
+def widened_half(v, m):
+    return (m, ('f2f32', v + '@16')) if m else ('f2f32', v + '@16')
+
+def widened_half_once(v, m):
+    w = ('f2f32(is_used_once)', v + '@16')
+    return (m + '(is_used_once)', w) if m else w
+
+def half_of(v, m):
+    return (m, v) if m else v
+
+def half_operand(v, m):
+    if m == 'const':
+        return ('#' + v + '@32(is_representable_as_f16)', ('f2f16_rtne', v))
+    return (widened_half(v, m), half_of(v, m))
+
+half_mods = [None, 'fabs', 'fneg']
+operand_kinds = half_mods + ['const']
+
+# ios-on-switch-lmao: two halves (or a half and a half-representable constant)
+# added or multiplied in f32 and rounded back to half are their half sum or
+# product (24 >= 2 x 11 + 2 bits make double rounding impossible; checked
+# exhaustively against native f16 arithmetic), so metal2vulkan's f32 emulation
+# of half arithmetic runs as SM53's HADD2/HMUL2. Exact ops stay exact so HFMA2
+# fusion does not skip metal2vulkan's intermediate rounding.
 half_denorms_kept = '!nir_is_denorm_flush_to_zero(info->float_controls_execution_mode, 16)'
 half_exact = 'nak->sm >= 53 && ' + half_denorms_kept
 for op in ['fadd', 'fmul']:
-    for na in [False, True]:
-        for nb in [False, True]:
-            x = ('fneg', ('f2f32', 'a@16')) if na else ('f2f32', 'a@16')
-            y = ('fneg', ('f2f32', 'b@16')) if nb else ('f2f32', 'b@16')
+    for ia, ma in enumerate(operand_kinds):
+        for ib in range(ia, len(operand_kinds)):
+            mb = operand_kinds[ib]
+            if ma == mb == 'const':
+                continue
+            (x, x16), (y, y16) = half_operand('a', ma), half_operand('b', mb)
             algebraic_lowering += [
-                (('f2f16_rtne', ('~' + op, x, y)),
-                    (op, ('fneg', a) if na else a, ('fneg', b) if nb else b), half_exact),
-                (('f2f16_rtne', (op, x, y)),
-                    ('!' + op, ('fneg', a) if na else a, ('fneg', b) if nb else b), half_exact),
+                (('f2f16_rtne', ('~' + op, x, y)), (op, x16, y16), half_exact),
+                (('f2f16_rtne', (op, x, y)), ('!' + op, x16, y16), half_exact),
             ]
+            for wrap in ['fsat', 'fneg', 'fabs']:
+                algebraic_lowering += [
+                    (('f2f16_rtne', (wrap, ('~' + op, x, y))),
+                        (wrap, (op, x16, y16)), half_exact),
+                    (('f2f16_rtne', (wrap, (op, x, y))),
+                        (wrap, ('!' + op, x16, y16)), half_exact),
+                ]
 
 # ios-on-switch-lmao: a comparison of two halves widened to f32 is their
 # comparison as halves (the widening is exact, NaNs included), one HSETP2.
@@ -110,14 +135,16 @@ for cmp in ['flt', 'fge', 'feq', 'fneu', 'fltu', 'fgeu', 'fequ', 'fneo']:
 # halves below half's smallest normal is a multiple of 2^-24, exact in f32 and
 # as a half denormal. For every pair of halves that is their half sum (checked
 # exhaustively), so it runs as HADD2 too.
-for na in [False, True]:
-    for nb in [False, True]:
-        x = ('fneg', ('f2f32', 'a@16')) if na else ('f2f32', 'a@16')
-        y = ('fneg', ('f2f32', 'b@16')) if nb else ('f2f32', 'b@16')
+for ia, ma in enumerate(operand_kinds):
+    for ib in range(ia, len(operand_kinds)):
+        mb = operand_kinds[ib]
+        if ma == mb == 'const':
+            continue
+        (x, x16), (y, y16) = half_operand('a', ma), half_operand('b', mb)
         s = ('fadd', x, y)
         algebraic_lowering += [
             (('bcsel', ('feq', ('fquantize2f16', s), 0.0), s, ('fquantize2f16', s)),
-                ('f2f32', ('!fadd', ('fneg', a) if na else a, ('fneg', b) if nb else b)), half_exact),
+                ('f2f32', ('!fadd', x16, y16)), half_exact),
         ]
 
 # ios-on-switch-lmao: on a device without Float16 metal2vulkan moves a half
@@ -160,14 +187,7 @@ for op in ['fneg', 'fabs', 'fsat']:
 # negation of a half it holds widened (Core Animation's transfer curves take
 # |x| and give the curve's value x's sign back). Widening is exact and commutes
 # with both, so each is the half's own compare (one HSETP2, |a| and -a its
-# operand modifiers) or select; zero is a half too.
-def widened_half(v, m):
-    return (m, ('f2f32', v + '@16')) if m else ('f2f32', v + '@16')
-
-def half_of(v, m):
-    return (m, v) if m else v
-
-half_mods = [None, 'fabs', 'fneg']
+# operand modifiers) or select; zero and any half constant are halves too.
 for cmp in ['flt', 'fge', 'feq', 'fneu', 'fltu', 'fgeu', 'fequ', 'fneo']:
     for ma, mb in itertools.product(half_mods, repeat=2):
         if ma or mb:
@@ -181,13 +201,18 @@ for cmp in ['flt', 'fge', 'feq', 'fneu', 'fltu', 'fgeu', 'fequ', 'fneo']:
                 'nak->sm >= 53 && nak->sm < 70 && ' + half_denorms_kept),
             ((cmp, 0.0, widened_half('a', m)), (cmp, 0.0, half_of(a, m)),
                 'nak->sm >= 53 && nak->sm < 70 && ' + half_denorms_kept),
+            ((cmp, widened_half_once('a', m), '#b@32(is_representable_as_f16)'),
+                (cmp, half_of(a, m), ('f2f16_rtne', b)),
+                'nak->sm >= 53 && nak->sm < 70 && ' + half_denorms_kept),
+            ((cmp, '#b@32(is_representable_as_f16)', widened_half_once('a', m)),
+                (cmp, ('f2f16_rtne', b), half_of(a, m)),
+                'nak->sm >= 53 && nak->sm < 70 && ' + half_denorms_kept),
         ]
-for ma, mb in itertools.product(half_mods, repeat=2):
-    if ma or mb:
-        algebraic_lowering += [
-            (('f2f16_rtne', ('bcsel', c, widened_half('a', ma), widened_half('b', mb))),
-                ('bcsel', c, half_of(a, ma), half_of(b, mb)), half_denorms_kept),
-        ]
+for ma, mb in itertools.product(operand_kinds, repeat=2):
+    (x, x16), (y, y16) = half_operand('a', ma), half_operand('b', mb)
+    algebraic_lowering += [
+        (('f2f16_rtne', ('bcsel', c, x, y)), ('bcsel', c, x16, y16), half_denorms_kept),
+    ]
 
 # ios-on-switch-lmao: metal2vulkan takes a half's min and max in f32 (SM53 has
 # no HMNMX2) and narrows the result where a half operation reads it: three F2F
@@ -198,12 +223,6 @@ for ma, mb in itertools.product(half_mods, repeat=2):
 # fabs or fneg, or a constant that is a half.
 half_minmax = 'nak->sm >= 53 && nak->sm < 70 && ' + half_denorms_kept
 
-def half_operand(v, m):
-    if m == 'const':
-        return ('#' + v + '@32(is_representable_as_f16)', ('f2f16_rtne', v))
-    return (widened_half(v, m), half_of(v, m))
-
-operand_kinds = half_mods + ['const']
 for op in ['fmax', 'fmin']:
     for ma, mb in itertools.product(operand_kinds, repeat=2):
         if ma == mb == 'const':
@@ -222,13 +241,48 @@ for outer, inner in [('fmin', 'fmax'), ('fmax', 'fmin')]:
                 (('f2f16_rtne', (outer, (inner + '(is_used_once)', x, y), z)),
                     (outer, (inner, x16, y16), z16), half_minmax),
             ]
+
+# SM53 has no HMNMX2, so f16 min/max lowers to 1-2 HSETP2 + SEL. When its
+# inputs are single-use narrowings from f32, doing FMNMX in f32 before narrowing
+# cuts both the HSETP2+SEL emulation and a quarter-rate F2F (and lets [0,1]
+# clamps fold into fsat on the f32 producer).
 algebraic_lowering += [
-    (('f2f16_rtne', ('bcsel', c, ('f2f32', 'a@16'), ('f2f32', 'b@16'))), ('bcsel', c, a, b)),
-    (('f2f16_rtne', ('bcsel', c, ('f2f32', 'a@16'), '#b@32(is_representable_as_f16)')),
-        ('bcsel', c, a, ('f2f16_rtne', b))),
-    (('f2f16_rtne', ('bcsel', c, '#b@32(is_representable_as_f16)', ('f2f32', 'a@16'))),
-        ('bcsel', c, ('f2f16_rtne', b), a)),
+    (('fmin', ('f2f16_rtne(is_used_once)', 'a@32(is_not_const)'), ('f2f16_rtne(is_used_once)', 'b@32(is_not_const)')),
+        ('f2f16_rtne', ('fmin', a, b)), half_minmax),
+    (('fmax', ('f2f16_rtne(is_used_once)', 'a@32(is_not_const)'), ('f2f16_rtne(is_used_once)', 'b@32(is_not_const)')),
+        ('f2f16_rtne', ('fmax', a, b)), half_minmax),
+    (('fmin', ('f2f16_rtne(is_used_once)', 'a@32(is_not_const)'), '#b@16(is_nak_fmin_safe_f16)'),
+        ('f2f16_rtne', ('fmin', a, ('f2f32', b))), half_minmax),
+    (('fmax', ('f2f16_rtne(is_used_once)', 'a@32(is_not_const)'), '#b@16(is_nak_fmax_safe_f16)'),
+        ('f2f16_rtne', ('fmax', a, ('f2f32', b))), half_minmax),
+    (('bcsel', c, ('f2f16_rtne(is_used_once)', 'a@32(is_not_const)'), ('f2f16_rtne(is_used_once)', 'b@32(is_not_const)')),
+        ('f2f16_rtne', ('bcsel', c, a, b)), half_denorms_kept),
 ]
+
+# Hoist single-use half widenings out of bcsel so both arms share one widening
+# (or cancel completely against downstream half ops) and 32-bit half constants
+# become 16-bit inline SEL immediates.
+for ma, mb in itertools.product(half_mods, repeat=2):
+    algebraic_lowering += [
+        (('bcsel', c, widened_half_once('a', ma), widened_half_once('b', mb)),
+            ('f2f32', ('bcsel', c, half_of(a, ma), half_of(b, mb))), half_denorms_kept),
+    ]
+for m in half_mods:
+    algebraic_lowering += [
+        (('bcsel', c, widened_half_once('a', m), '#b@32(is_representable_as_f16)'),
+            ('f2f32', ('bcsel', c, half_of(a, m), ('f2f16_rtne', b))), half_denorms_kept),
+        (('bcsel', c, '#b@32(is_representable_as_f16)', widened_half_once('a', m)),
+            ('f2f32', ('bcsel', c, ('f2f16_rtne', b), half_of(a, m))), half_denorms_kept),
+        (('bcsel', c, widened_half_once('a', m),
+            ('bcsel(is_used_once)', 'd', '#b@32(is_representable_as_f16)', '#e@32(is_representable_as_f16)')),
+            ('f2f32', ('bcsel', c, half_of(a, m), ('bcsel', 'd', ('f2f16_rtne', b), ('f2f16_rtne', 'e')))),
+            half_denorms_kept),
+        (('bcsel', c,
+            ('bcsel(is_used_once)', 'd', '#b@32(is_representable_as_f16)', '#e@32(is_representable_as_f16)'),
+            widened_half_once('a', m)),
+            ('f2f32', ('bcsel', c, ('bcsel', 'd', ('f2f16_rtne', b), ('f2f16_rtne', 'e')), half_of(a, m))),
+            half_denorms_kept),
+    ]
 
 # ios-on-switch-lmao: metal2vulkan holds a sampled texel rounded to half in an
 # f32 (a NaN kept as sampled, anything else the round trip through f16), and
@@ -379,6 +433,38 @@ is_nak_float_bound(UNUSED const nir_search_state *state,
    for (unsigned i = 0; i < num_components; i++) {
       const uint64_t k = nir_src_comp_as_uint(instr->src[src].src, swizzle[i]);
       if (k < 0x00800000 || k > 0x7f800000)
+         return false;
+   }
+   return true;
+}
+
+static inline bool
+is_nak_fmin_safe_f16(UNUSED const nir_search_state *state,
+                     const nir_alu_instr *instr, unsigned src,
+                     unsigned num_components, const uint8_t *swizzle)
+{
+   if (!nir_src_is_const(instr->src[src].src))
+      return false;
+   for (unsigned i = 0; i < num_components; i++) {
+      const uint16_t bits =
+         (uint16_t)nir_src_comp_as_uint(instr->src[src].src, swizzle[i]);
+      if ((bits & 0x7fffu) > 0x7c00u || bits == 0x0000u)
+         return false;
+   }
+   return true;
+}
+
+static inline bool
+is_nak_fmax_safe_f16(UNUSED const nir_search_state *state,
+                     const nir_alu_instr *instr, unsigned src,
+                     unsigned num_components, const uint8_t *swizzle)
+{
+   if (!nir_src_is_const(instr->src[src].src))
+      return false;
+   for (unsigned i = 0; i < num_components; i++) {
+      const uint16_t bits =
+         (uint16_t)nir_src_comp_as_uint(instr->src[src].src, swizzle[i]);
+      if ((bits & 0x7fffu) > 0x7c00u || bits == 0x8000u)
          return false;
    }
    return true;
