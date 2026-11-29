@@ -136,6 +136,7 @@ struct image_params {
 	int             ip_switch_band;       /* SwitchBootBand class, set while the path still exists
 	                                         * (exec_activate_image; switch_boot_band.c) */
 	bool            ip_switch_tweaks;
+	const char      *ip_switch_compat;
 	bool            ip_switch_package_exec;
 };
 

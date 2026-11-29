@@ -152,6 +152,21 @@
       "trust": true
     },
     {
+      "path": "/usr/lib/libSwitchLocation.dylib",
+      "source": "build/switch-location/libSwitchLocation.dylib",
+      "trust": true
+    },
+    {
+      "path": "/usr/lib/libSwitchActivation.dylib",
+      "source": "build/switch-appleid/libSwitchActivation.dylib",
+      "trust": true
+    },
+    {
+      "path": "/usr/lib/libSwitchAppleID.dylib",
+      "source": "build/switch-appleid/libSwitchAppleID.dylib",
+      "trust": true
+    },
+    {
       "path": "/usr/libexec/installd",
       "source": "build/switch-apps/installd",
       "trust": true
@@ -417,6 +432,18 @@
     {
       "path": "/System/Library/Preferences/Logging/Subsystems/com.apple.coreanimation.plist",
       "source": "drivers/NativeMobileDisplay/logging/com.apple.coreanimation.plist",
+      "debug": true,
+      "kind": "24B119"
+    },
+    {
+      "path": "/System/Library/Preferences/Logging/Subsystems/com.apple.appleaccount.plist",
+      "source": "drivers/SwitchAppleID/logging/com.apple.appleaccount.plist",
+      "debug": true,
+      "kind": "24B119"
+    },
+    {
+      "path": "/System/Library/Preferences/Logging/Subsystems/com.apple.authkit.plist",
+      "source": "drivers/SwitchAppleID/logging/com.apple.authkit.plist",
       "debug": true,
       "kind": "24B119"
     },

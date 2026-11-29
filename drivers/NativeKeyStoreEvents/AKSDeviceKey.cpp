@@ -16,11 +16,18 @@
 // Any failure to read a plausible chip ID panics: a wrong device key would make securityd drop every keychain item it cannot
 // unwrap ("can't be decrypted on this device, ever"), which is worse than not booting.
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IORegistryEntry.h>
 #include <libkern/OSAtomic.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSString.h>
 #include <libkern/crypto/aes.h>
 #include <libkern/crypto/sha2.h>
 #include "AKSKeyWrap.h"
+#include "AKSPlatformIdentity.h"
 #include "../../kits/SwitchCAR/SwitchCAR.h"
 #include "../../kits/SwitchMMIO/SwitchMMIO.h"
 
@@ -93,6 +100,63 @@ bool keyKek(uint32_t keybag, uint32_t keyClass, Kek *kek)
     aks::wipe(key, sizeof key);
     return true;
 }
+
+void deriveDigest(const char *label, uint8_t out[32])
+{
+    const void *parts[1] = {label};
+    const size_t lengths[1] = {strlen(label)};
+    aks::hmacSha256(sha256Parts, gDeviceKey, 32, parts, lengths, 1, out);
+}
+
+void setRootIdentity(IORegistryEntry *entry, OSData *serialData, OSData *mlbData, OSString *serialString)
+{
+    if (!entry)
+        return;
+    if (serialData)
+        entry->setProperty("serial-number", serialData);
+    if (mlbData)
+        entry->setProperty("mlb-serial-number", mlbData);
+    if (serialString)
+        entry->setProperty(kIOPlatformSerialNumberKey, serialString);
+}
+
+void publishPlatformIdentity()
+{
+    uint8_t serialDigest[32];
+    uint8_t mlbDigest[32];
+    deriveDigest(aks::kPlatformSerialLabel, serialDigest);
+    deriveDigest(aks::kMlbSerialLabel, mlbDigest);
+
+    char serial[aks::kPlatformIdentityBytes];
+    char mlb[aks::kPlatformIdentityBytes];
+    aks::formatPlatformSerial(serialDigest, serial);
+    aks::formatMlbSerial(mlbDigest, mlb);
+    aks::wipe(serialDigest, sizeof serialDigest);
+    aks::wipe(mlbDigest, sizeof mlbDigest);
+
+    OSData *serialData = OSData::withBytes(serial, sizeof serial);
+    OSData *mlbData = OSData::withBytes(mlb, sizeof mlb);
+    OSString *serialString = OSString::withCString(serial);
+    IORegistryEntry *dtRoot = IORegistryEntry::fromPath("/", gIODTPlane);
+    const IOService *platform = IOService::getPlatform();
+    IORegistryEntry *provider = platform ? platform->getProvider() : nullptr;
+
+    setRootIdentity(dtRoot, serialData, mlbData, serialString);
+    if (provider && provider != dtRoot)
+        setRootIdentity(provider, serialData, mlbData, serialString);
+
+#if DEVELOPMENT || DEBUG
+    if (dtRoot || provider)
+        IOLog("AppleKeyStore: platform serial %s (MLB %s)\n", serial, mlb);
+    else
+        IOLog("AppleKeyStore: platform root unavailable for serial publication\n");
+#endif
+
+    OSSafeReleaseNULL(dtRoot);
+    OSSafeReleaseNULL(serialString);
+    OSSafeReleaseNULL(mlbData);
+    OSSafeReleaseNULL(serialData);
+}
 }  // namespace
 
 // A per-console value for identifiers that must stay the same across boots without revealing the device key (an HMAC of
@@ -101,9 +165,7 @@ extern "C" bool native_aks_device_digest(const char *label, uint8_t out[32])
 {
     if (!gDeviceKeyReady)
         return false;
-    const void *parts[1] = {label};
-    const size_t lengths[1] = {strlen(label)};
-    aks::hmacSha256(sha256Parts, gDeviceKey, 32, parts, lengths, 1, out);
+    deriveDigest(label, out);
     return true;
 }
 
@@ -149,6 +211,7 @@ extern "C" void native_aks_device_key_start(void)
     IOLog("AppleKeyStore: device key from the fuse chip ID, key id %02x%02x%02x%02x\n", id[0], id[1], id[2], id[3]);
 #endif
     gDeviceKeyReady = true;
+    publishPlatformIdentity();
 #if DEVELOPMENT || DEBUG
     // Read-only: whether the Security Engine's per-console slot is usable from here (TegraSecurityEngine.cpp).
     native_aks_se_probe();

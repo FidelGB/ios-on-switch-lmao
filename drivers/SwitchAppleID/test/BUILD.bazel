@@ -1,0 +1,82 @@
+load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//bazel/testing:defs.bzl", "host_test")
+
+lint_files()
+
+[copy_file(
+    name = name + "_source",
+    src = "//drivers/SwitchAppleID:" + name + ".mm",
+    out = name + ".cpp",
+) for name in [
+    "SwitchActivation",
+    "SwitchAppleID",
+]]
+
+[copy_file(
+    name = name + "_header",
+    src = "//drivers/SwitchAppleID:" + name + ".h",
+    out = name + ".h",
+) for name in [
+    "AbsintheBag",
+    "SwitchActivation",
+    "SwitchAppleID",
+]]
+
+[copy_file(
+    name = name,
+    src = name + ".mm",
+    out = "host/" + name + ".cpp",
+) for name in [
+    "ActivationTests",
+    "AppleIDTests",
+]]
+
+host_test(
+    name = "activation_test",
+    srcs = [
+        ":ActivationTests",
+        ":SwitchActivation_header",
+        ":SwitchActivation_source",
+    ],
+    copts = [
+        "-x",
+        "objective-c++",
+        "-fobjc-arc",
+        "-UNDEBUG",
+    ],
+    defines = ["SWITCH_APPLEID_TEST=1"],
+    gtest_main = False,
+    linkopts = [
+        "-framework",
+        "CoreFoundation",
+        "-framework",
+        "Foundation",
+    ],
+)
+
+host_test(
+    name = "appleid_test",
+    srcs = [
+        ":AbsintheBag_header",
+        ":AppleIDTests",
+        ":SwitchAppleID_header",
+        ":SwitchAppleID_source",
+    ],
+    copts = [
+        "-x",
+        "objective-c++",
+        "-fobjc-arc",
+        "-UNDEBUG",
+    ],
+    defines = ["SWITCH_APPLEID_TEST=1"],
+    gtest_main = False,
+    linkopts = [
+        "-framework",
+        "CoreFoundation",
+        "-framework",
+        "Foundation",
+        "-framework",
+        "Security",
+    ],
+)

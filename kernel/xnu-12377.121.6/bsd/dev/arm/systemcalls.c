@@ -181,6 +181,41 @@ unix_syscall(
 	AUDIT_SYSCALL_ENTER(code, proc, uthread);
 	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
+#if DEVELOPMENT || DEBUG
+	if (__improbable(proc->p_comm[0] == 'f' && strcmp(proc->p_comm, "fairplayd.A2") == 0)) {
+		if (code == SYS_open || code == SYS_open_nocancel || code == SYS_open_dprotected_np ||
+		    code == SYS_guarded_open_np || code == SYS_stat64 || code == SYS_lstat64 ||
+		    code == SYS_access || code == SYS_getattrlist || code == SYS_mkdir ||
+		    code == SYS_unlink || code == SYS_rename) {
+			char fp_path[192];
+			size_t fp_done = 0;
+			if (copyinstr((user_addr_t)uthread->uu_arg[0], fp_path, sizeof(fp_path), &fp_done) != 0) {
+				strlcpy(fp_path, "?", sizeof(fp_path));
+			}
+			if (strncmp(fp_path, "/System/Library/FeatureFlags/", 29) != 0 &&
+			    strncmp(fp_path, "/usr/share/locale", 17) != 0) {
+				printf("SwitchFPSys: pid=%d code=%u err=%d rv=%d path=%s\n",
+				    pid, code, error, uthread->uu_rval[0], fp_path);
+			}
+		} else if (code == SYS_openat || code == SYS_openat_nocancel || code == SYS_openat_dprotected_np ||
+		    code == SYS_fstatat64 || code == SYS_faccessat || code == SYS_getattrlistat ||
+		    code == SYS_mkdirat || code == SYS_unlinkat) {
+			char fp_path[192];
+			size_t fp_done = 0;
+			if (copyinstr((user_addr_t)uthread->uu_arg[1], fp_path, sizeof(fp_path), &fp_done) != 0) {
+				strlcpy(fp_path, "?", sizeof(fp_path));
+			}
+			printf("SwitchFPSys: pid=%d code=%u err=%d rv=%d atpath=%s\n",
+			    pid, code, error, uthread->uu_rval[0], fp_path);
+		} else if (error != 0 && error != EAGAIN && error != EINTR &&
+		    code != SYS_workq_kernreturn && code != SYS_kevent_qos && code != SYS_kevent_id &&
+		    code != SYS_psynch_cvwait && code != SYS_psynch_mutexwait && code != SYS___semwait_signal &&
+		    code != SYS___semwait_signal_nocancel) {
+			printf("SwitchFPSys: pid=%d code=%u err=%d arg0=0x%llx arg1=0x%llx\n",
+			    pid, code, error, (unsigned long long)uthread->uu_arg[0], (unsigned long long)uthread->uu_arg[1]);
+		}
+	}
+#endif
 	if (is_saved_state64(state))
 		switch_diag_user_syscall(code, error, pid, get_saved_state_pc(state),
 		    get_saved_state_cpsr(state), uthread->uu_rval[0]);

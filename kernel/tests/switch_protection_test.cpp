@@ -176,4 +176,42 @@ TEST(SwitchProtection, ListxattrAndStatfsGoThroughTheHooks)
     }
 }
 
+TEST(SwitchProtection, RawEncryptedOpenClearsEncryptedModeOnData)
+{
+    const std::string open = Body(Text(VFS_VNOPS_12377), "\nvn_open_auth(struct nameidata *ndp,");
+    const size_t compound_strip = open.find("int open_fmode = switch_protection_open_mode(dvp, fmode);\n"
+                                            "\t\t\t\tuint32_t stripped_cn = (open_fmode != fmode) ? "
+                                            "(ndp->ni_cnd.cn_flags & CN_RAW_ENCRYPTED) : 0;");
+    const size_t compound_open =
+        open.find("error = VNOP_COMPOUND_OPEN(dvp, &ndp->ni_vp, ndp, 0, open_fmode, NULL, NULL, ctx);", compound_strip);
+    const size_t restore_cn = open.find("ndp->ni_cnd.cn_flags |= stripped_cn;", compound_open);
+    const size_t direct_strip = open.find("fmode = switch_protection_open_mode(vp, fmode);");
+    const size_t direct_open = open.find("error = VNOP_OPEN(vp, fmode, ctx);");
+    ASSERT_NE(compound_strip, std::string::npos);
+    ASSERT_NE(compound_open, std::string::npos);
+    ASSERT_NE(restore_cn, std::string::npos);
+    ASSERT_NE(direct_strip, std::string::npos);
+    EXPECT_LT(compound_strip, compound_open);
+    EXPECT_LT(compound_open, restore_cn);
+    EXPECT_LT(direct_strip, direct_open);
+
+    const std::string lookup = Text(VFS_LOOKUP_12377);
+    EXPECT_THAT(lookup, HasSubstr("if ((cnp->cn_flags & CN_RAW_ENCRYPTED) && !switch_protection_volume(dp)) {\n"
+                                  "\t\tnsflags |= NS_GETRAWENCRYPTED;"));
+
+    const std::string vnop_lookup = Body(Text(KPI_VFS_12377), "\nVNOP_LOOKUP(vnode_t dvp,");
+    const size_t lookup_strip =
+        vnop_lookup.find("if (cnp != NULL && (cnp->cn_flags & CN_RAW_ENCRYPTED) && switch_protection_volume(dvp)) {\n"
+                         "\t\tstripped_cn = CN_RAW_ENCRYPTED;\n"
+                         "\t\tcnp->cn_flags &= ~stripped_cn;");
+    const size_t lookup_call = vnop_lookup.find("_err = (*dvp->v_op[vnop_lookup_desc.vdesc_offset])(&a);");
+    const size_t lookup_restore =
+        vnop_lookup.find("if (stripped_cn) {\n\t\tcnp->cn_flags |= stripped_cn;", lookup_call);
+    ASSERT_NE(lookup_strip, std::string::npos);
+    ASSERT_NE(lookup_call, std::string::npos);
+    ASSERT_NE(lookup_restore, std::string::npos);
+    EXPECT_LT(lookup_strip, lookup_call);
+    EXPECT_LT(lookup_call, lookup_restore);
+}
+
 }  // namespace

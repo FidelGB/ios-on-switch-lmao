@@ -8,6 +8,12 @@ Code, firmware and other files from upstream projects keep their own licences,
 as their file headers or the LICENSE, LICENCE, SOURCE or UPSTREAM file next to
 them say.
 
+The Apple daemon contracts behind drivers/SwitchLocation, drivers/SwitchAppleID,
+and the fairplayd launchd throttling in tools/package/launchd_catalog.py were
+informed by findings from oosexgang/hakios-xnu-kernel and frxncyyy/ios-denniz;
+the implementations here are written independently under this repository's
+licences.
+
 Release archives contain no iOS or iPadOS system files. The image builder
 downloads Apple's IPSW on the user's own Mac.
 

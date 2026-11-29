@@ -252,3 +252,12 @@ int switch_protection_listxattr(vnode_t vp, uio_t uio, size_t *size, int options
     kfree_data(names, names_size);
     return error;
 }
+
+int switch_protection_open_mode(vnode_t vp, int fmode)
+{
+    if ((fmode & FENCRYPTED) && vp != NULLVP && switch_protection.data != NULL &&
+        vnode_mount(vp) == switch_protection.data) {
+        return fmode & ~FENCRYPTED;
+    }
+    return fmode;
+}

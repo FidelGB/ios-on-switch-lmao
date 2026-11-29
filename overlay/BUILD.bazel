@@ -41,6 +41,7 @@ filegroup(
         "//drivers/NativeMobileDisplay:overlay_files",
         "//drivers/NativeSwitchBlock:overlay_files",
         "//drivers/SwitchAppRegistration:overlay_files",
+        "//drivers/SwitchAppleID:overlay_files",
         "//drivers/SwitchBootstrap:overlay_files",
         "//drivers/SwitchAudio:overlay_files",
         "//drivers/SwitchCapture:overlay_files",

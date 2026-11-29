@@ -53,6 +53,9 @@ int switch_protection_create_end(struct vnode *dvp, struct vnode *vp, int32_t pc
 /* listxattr and flistxattr: vn_listxattr without the label. */
 int switch_protection_listxattr(struct vnode *vp, struct uio *uio, size_t *size, int options, struct vfs_context *ctx);
 
+/* O_DP_GETRAWENCRYPTED on the Data volume: clear FENCRYPTED since there are no per-file keys on disk. */
+int switch_protection_open_mode(struct vnode *vp, int fmode);
+
 __END_DECLS
 
 #endif /* SWITCH_PROTECTION_H */

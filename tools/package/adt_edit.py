@@ -157,6 +157,12 @@ def u32(value: int) -> bytes:
     return struct.pack('<I', value)
 
 
+def padded32(value: bytes) -> bytes:
+    if len(value) >= 32:
+        raise ValueError(f'DT identity property exceeds 31 bytes: {value!r}')
+    return value.ljust(32, b'\0')
+
+
 def apple_properties(apple: list, path: str) -> dict[str, bytes]:
     """Return the properties of the node at `path` ('/', '/product', '/arm-io') of Apple's parsed tree."""
     node = apple
@@ -186,9 +192,21 @@ def four_cores(tree: list) -> None:
     put(psci, 'method', b'smc\0')
 
 
+IPAD_MODEL_NUMBERS = {
+    b'iPad7,1\0': (b'MQDA2', b'A1670'),
+    b'iPad12,1\0': (b'MK2K3', b'A2602'),
+}
+
+
 def _identity(tree: list, apple: list) -> None:
     root = apple_properties(apple, '/')
-    put(tree, 'model', root['model'])  # hw.model; idle code matches "compatible"
+    model = root['model']
+    if model not in IPAD_MODEL_NUMBERS:
+        raise SystemExit(f"Unknown iPad model in Apple's device tree: {model!r}")
+    model_number, regulatory_model = IPAD_MODEL_NUMBERS[model]
+    put(tree, 'model', model)  # hw.model; idle code matches "compatible"
+    put(tree, 'model-number', padded32(model_number))
+    put(tree, 'regulatory-model-number', padded32(regulatory_model))
     put(tree, 'target-type', root['target-type'])
     # The audio server keys its routing database on the board name; the Switch entries stay
     # after it (switch_idle_board looks for nintendo,aula).
@@ -212,9 +230,14 @@ def _chosen(tree: list, portrait: bool) -> list:
     for index, key in enumerate(('mac-address-wifi0', 'mac-address-bluetooth0', 'mac-address-ethernet0')):
         put(chosen, key, bytes([0x02, 0x1D, 0x5A, 0x00, 0x00, index + 1]))
     put(chosen, 'syscfg-v2-data', SYSCFG_EMPTY)
-    for key in ('certificate-production-status', 'effective-production-status-ap'):
-        put(chosen, key, u32(0))
-    for key in ('certificate-security-mode', 'effective-security-mode-sep'):
+    # Report production-fused globally; SwitchActivation scopes hactivation to mobileactivationd alone.
+    for key in (
+        'certificate-production-status',
+        'certificate-security-mode',
+        'effective-production-status-ap',
+        'effective-security-mode-ap',
+        'effective-security-mode-sep',
+    ):
         put(chosen, key, u32(1))
     # xnu-12377 asserts that iBoot reported whether kernel text gets locked (ml_unsafe_kernel_text, which dtrace asks
     # before patching text). No CTRR here, but the kernel maps its text read-only all the same.
@@ -379,6 +402,16 @@ def _boot_slots(tree: list, chosen: list, overlay_dirs: Sequence[tuple[str, str]
     put(chosen, SEED_SOURCE_PROPERTY, bytes(SEED_SOURCE_BYTES))
 
 
+def _platform_identity(tree: list) -> None:
+    # Populating root serial-number before IOKit starts ensures IOPlatformExpertDevice::configureDefaults() sets
+    # IOPlatformSerialNumber as a plain C string instead of falling through to IODTPlatformExpert's legacy Mac byte
+    # shuffle, and invalidates cached MobileGestalt identity on upgrade. AppleKeyStore overwrites both serial slots
+    # from this console's fuses before userland starts.
+    put(tree, 'region-info', padded32(b'LL/A'))
+    put(tree, 'serial-number', padded32(b'0' * 10))
+    put(tree, 'mlb-serial-number', padded32(b'0' * 17))
+
+
 def ipad_adt(
     data: bytes,
     *,
@@ -394,6 +427,7 @@ def ipad_adt(
     tree, end = adt_parse(data)
     if end != len(data):
         raise SystemExit('trailing bytes after the ADT')
+    _platform_identity(tree)
     chosen = _chosen(tree, portrait)
     # IOPMrootDomain reads this at boot complete (gSleepDisabledFlag) and refuses every sleep while it is 1. Whether
     # the console may sleep is SwitchSuspend's call at runtime (a CPU power assertion while it cannot).

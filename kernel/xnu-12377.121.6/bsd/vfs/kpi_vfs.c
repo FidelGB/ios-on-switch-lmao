@@ -87,6 +87,7 @@
 #include <sys/disk.h>
 #include <sys/vnode_internal.h>
 #include <switch/auth_fs.h>
+#include <switch/protection.h>
 #include <sys/stat.h>
 #include <sys/namei.h>
 #include <sys/ucred.h>
@@ -3592,6 +3593,7 @@ VNOP_LOOKUP(vnode_t dvp, vnode_t *vpp, struct componentname *cnp, vfs_context_t 
 {
 	int _err;
 	struct vnop_lookup_args a;
+	uint32_t stripped_cn = 0;
 
 	a.a_desc = &vnop_lookup_desc;
 	a.a_dvp = dvp;
@@ -3599,7 +3601,14 @@ VNOP_LOOKUP(vnode_t dvp, vnode_t *vpp, struct componentname *cnp, vfs_context_t 
 	a.a_cnp = cnp;
 	a.a_context = ctx;
 
+	if (cnp != NULL && (cnp->cn_flags & CN_RAW_ENCRYPTED) && switch_protection_volume(dvp)) {
+		stripped_cn = CN_RAW_ENCRYPTED;
+		cnp->cn_flags &= ~stripped_cn;
+	}
 	_err = (*dvp->v_op[vnop_lookup_desc.vdesc_offset])(&a);
+	if (stripped_cn) {
+		cnp->cn_flags |= stripped_cn;
+	}
 	if (_err == 0 && *vpp) {
 		DTRACE_FSINFO(lookup, vnode_t, *vpp);
 	}
