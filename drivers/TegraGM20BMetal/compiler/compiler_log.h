@@ -38,6 +38,11 @@ public:
     // The requests read at open, then the log written again with only those `keep` returns true for (and every one added
     // since): what a replay calls once
     void replay(const std::function<bool(const std::string &request, gm20b::Digest &name)> &keep);
+    // Two-phase streaming replay: `inspect` classifies each entry in one pass (freeing request bytes after each) so
+    // plain entries superseded by a valid Full/BarrierFull twin are skipped and non-full entries run first.
+    void replay(const std::function<bool(const std::string &request, gm20b::Digest &name, bool &full,
+                                         gm20b::Digest &primaryName)> &inspect,
+                const std::function<bool(const std::string &request, gm20b::Digest &name)> &run);
     // Every request appended so far synced, then the durable end moved past them. Appends wait for none of it.
     bool persist();
 

@@ -546,4 +546,56 @@ TEST_F(SharedStore, AFullLogDropsItsOldestRequests)
     EXPECT_NE(seen.front(), "0");
 }
 
+TEST_F(SharedStore, TwoPhaseReplayDeduplicatesSupersededPlainRequestsAndPrioritizesPrimary)
+{
+    const std::string path = (root / "requests").string();
+    {
+        switch_compiler::RequestLog log;
+        ASSERT_TRUE(log.open(path));
+        log.add(digest(0x70, 1), "plain-A");
+        log.add(digest(0x70, 2), "full-A");
+        log.add(digest(0x70, 3), "kernel-B");
+        log.add(digest(0x70, 4), "invalid-C");
+        ASSERT_TRUE(log.persist());
+    }
+    switch_compiler::RequestLog log;
+    ASSERT_TRUE(log.open(path));
+    std::vector<std::string> ran;
+    log.replay(
+        [&](const std::string &request, gm20b::Digest &name, bool &full, gm20b::Digest &primaryName) {
+            if (request == "invalid-C")
+                return false;
+            if (request == "plain-A") {
+                name = digest(0x80, 1);
+                full = false;
+                return true;
+            }
+            if (request == "full-A") {
+                name = digest(0x80, 2);
+                primaryName = digest(0x80, 1);
+                full = true;
+                return true;
+            }
+            name = digest(0x80, 3);
+            full = false;
+            return true;
+        },
+        [&](const std::string &request, gm20b::Digest &name) {
+            ran.push_back(request);
+            name = request == "full-A" ? digest(0x80, 2) : digest(0x80, 3);
+            return true;
+        });
+    EXPECT_EQ(ran, (std::vector<std::string>{"kernel-B", "full-A"}));
+
+    switch_compiler::RequestLog reopened;
+    ASSERT_TRUE(reopened.open(path));
+    std::vector<std::string> persisted;
+    reopened.replay([&](const std::string &request, gm20b::Digest &name) {
+        persisted.push_back(request);
+        name = digest(0x81, uint32_t(persisted.size()));
+        return true;
+    });
+    EXPECT_EQ(persisted, (std::vector<std::string>{"kernel-B", "full-A"}));
+}
+
 }  // namespace

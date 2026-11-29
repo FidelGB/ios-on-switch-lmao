@@ -4600,8 +4600,11 @@ host_test(
     name = "shader_compiler_pool_test",
     srcs = [
         "shader_compiler_pool_test.cpp",
+        "//drivers/TegraGM20BMetal:compiler/compiler_large_stack.h",
+        "//drivers/TegraGM20BMetal:compiler/compiler_persist.h",
         "//drivers/TegraGM20BMetal:compiler/compiler_pool.cpp",
         "//drivers/TegraGM20BMetal:compiler/compiler_pool.h",
+        "//drivers/TegraGM20BMetal:compiler/compiler_warm.h",
     ],
     cxx_std = "c++17",
 )
@@ -4912,6 +4915,7 @@ host_test(
         "//drivers/TegraGM20BMetal:compiler/compiler_log.h",
         "//drivers/TegraGM20BMetal:compiler/compiler_store.cpp",
         "//drivers/TegraGM20BMetal:compiler/compiler_store.h",
+        "//drivers/TegraGM20BMetal:compiler/compiler_warm.h",
         "//drivers/TegraGM20BMetal:plugin/MetallibSlice.h",
         "//drivers/TegraGM20BMetal:direct_abi.h",
         "//drivers/TegraGM20BMetal:pack/probe_bind.h",

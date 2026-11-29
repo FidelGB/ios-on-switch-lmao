@@ -5,18 +5,29 @@ PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/us
 export PATH
 
 DIR=/var/jb/etc/ssh/switch
+EMPTY=/var/jb/var/empty
+PW=/var/jb/usr/sbin/pw
 CONFIG="$DIR/sshd_config"
 HOST_KEY="$DIR/ssh_host_ed25519_key"
 AUTH_DST="$DIR/authorized_keys"
 AUTH_SRC=/private/var/Switch/ssh/authorized_keys
 
-# Under launchd inetd, stdout is the accepted TCP socket: keep helper output off stdout.
-if [ -L "$DIR" ]; then
+# Under launchd inetd, stdin and stdout are the accepted TCP socket: keep helpers off both.
+if [ -L "$DIR" ] || [ -L "$EMPTY" ]; then
     exit 1
 fi
-mkdir -p "$DIR" >/dev/null 2>&1
-chown 0:0 "$DIR" >/dev/null 2>&1
-chmod 0700 "$DIR" >/dev/null 2>&1
+mkdir -p "$DIR" </dev/null >/dev/null 2>&1
+chown 0:0 "$DIR" </dev/null >/dev/null 2>&1
+chmod 0700 "$DIR" </dev/null >/dev/null 2>&1
+
+mkdir -p "$EMPTY" </dev/null >/dev/null 2>&1
+chown 0:0 "$EMPTY" </dev/null >/dev/null 2>&1
+chmod 0755 "$EMPTY" </dev/null >/dev/null 2>&1
+
+if ! "$PW" usershow sshd </dev/null >/dev/null 2>&1; then
+    "$PW" useradd sshd -g 75 -d "$EMPTY" -s /usr/bin/false -c "Privilege-separated SSH" -w no </dev/null >/dev/null 2>&1 || true
+    "$PW" usershow sshd </dev/null >/dev/null 2>&1
+fi
 
 if [ -L "$HOST_KEY" ]; then
     exit 1

@@ -7,6 +7,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <cstring>
+#include "compiler_warm.h"
 #include "../../../kits/SwitchSeedPack/SwitchSeedStore.h"
 
 namespace switch_compiler {
@@ -262,6 +263,73 @@ void RequestLog::replay(const std::function<bool(const std::string &request, gm2
     }
     added_.clear();
     std::vector<Span> spans;
+    for (const auto &entry : kept)
+        spans.push_back(entry.second);
+    if (unchanged || rewriteLocked(spans))
+        names_ = std::move(seen);
+}
+
+void RequestLog::replay(const std::function<bool(const std::string &request, gm20b::Digest &name, bool &full,
+                                                 gm20b::Digest &primaryName)> &inspect,
+                        const std::function<bool(const std::string &request, gm20b::Digest &name)> &run)
+{
+    std::vector<Span> read;
+    uint64_t generation;
+    {
+        std::lock_guard<std::mutex> l(lock_);
+        read.swap(read_);
+        generation = generation_;
+    }
+    std::vector<ReplayEntry> entries;
+    entries.reserve(read.size());
+    std::string request;
+    for (const Span &s : read) {
+        bool got = false;
+        {
+            std::lock_guard<std::mutex> l(lock_);
+            if (generation != generation_)
+                break;
+            got = fd_ >= 0 && readSpan(fd_, s, request);
+        }
+        ReplayEntry entry{};
+        if (got)
+            entry.valid = inspect(request, entry.name, entry.full, entry.primaryName);
+        entries.push_back(entry);
+    }
+    const std::vector<size_t> order = planReplayOrder(entries);
+    std::vector<std::pair<gm20b::Digest, Span>> kept;
+    kept.reserve(order.size());
+    std::set<gm20b::Digest> seen;
+    for (const size_t idx : order) {
+        gm20b::Digest name{};
+        bool got = false;
+        {
+            std::lock_guard<std::mutex> l(lock_);
+            if (generation != generation_)
+                break;
+            got = fd_ >= 0 && readSpan(fd_, read[idx], request);
+        }
+        if (got && run(request, name) && seen.insert(name).second)
+            kept.emplace_back(name, read[idx]);
+    }
+    request = std::string();
+    std::lock_guard<std::mutex> l(lock_);
+    replayed_ = true;
+    if (fd_ < 0 || generation != generation_) {
+        added_.clear();
+        return;
+    }
+    bool unchanged = kept.size() == read.size();
+    for (const auto &entry : added_) {
+        if (seen.insert(entry.first).second) {
+            kept.push_back(entry);
+        } else {
+            unchanged = false;
+        }
+    }
+    added_.clear();
+    std::vector<Span> spans;
+    spans.reserve(kept.size());
     for (const auto &entry : kept)
         spans.push_back(entry.second);
     if (unchanged || rewriteLocked(spans))

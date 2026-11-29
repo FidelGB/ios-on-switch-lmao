@@ -29,6 +29,15 @@ std::string constantsLast(const std::string &key)
            key.substr(constants + 2, shape - constants - 2);
 }
 
+uint32_t asyncCreationQos(qos_class_t qos)
+{
+    if (qos == QOS_CLASS_UNSPECIFIED || qos > QOS_CLASS_USER_INITIATED)
+        return uint32_t(QOS_CLASS_USER_INITIATED);
+    if (qos < QOS_CLASS_UTILITY)
+        return uint32_t(QOS_CLASS_UTILITY);
+    return uint32_t(qos);
+}
+
 }  // namespace
 
 #if SWITCH_METAL_STATS
@@ -182,8 +191,8 @@ void Completion::askVariant(Ask asked, Ready ready)
 
 void Completion::create(Ask asked, Ready ready)
 {
-    asked.qos = uint32_t(qos_class_self());
-    asked.waited = false;
+    asked.qos = asyncCreationQos(qos_class_self());
+    asked.waited = true;
     request(std::move(asked), std::make_shared<Pending>(pending_, std::move(ready), true));
 }
 

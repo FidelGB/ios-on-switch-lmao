@@ -16,8 +16,10 @@
 #include <malloc/malloc.h>
 #include <os/log.h>
 #include <pthread/qos.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -35,6 +37,7 @@
 #include "compiler_sandbox.h"
 #include "compiler_store.h"
 #include "compiler_times.h"
+#include "compiler_warm.h"
 #include "../../../kits/SwitchRefusal/SwitchRefusal.h"
 #include "../cache_io.h"
 #include "../reflection_blob.h"
@@ -110,6 +113,40 @@ void idle()
 #endif
 }
 
+uint64_t currentFootprintBytes()
+{
+    task_vm_info_data_t info = {};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS)
+        return 0;
+    return info.phys_footprint;
+}
+
+thread_local bool tWarmPublish = false;
+
+struct ScopedWarmPublish {
+    bool prev;
+
+    explicit ScopedWarmPublish(bool warm) : prev(tWarmPublish)
+    {
+        tWarmPublish = warm;
+    }
+
+    ~ScopedWarmPublish()
+    {
+        tWarmPublish = prev;
+    }
+};
+
+struct RaiseToken {
+    pthread_override_t workerOverride = nullptr;
+    uint64_t codeGenToken = 0;
+};
+
+constexpr uint32_t kWarmTrimInterval = 24;
+constexpr uint64_t kWarmTrimFootprintBytes = 96ull << 20;
+constexpr std::chrono::milliseconds kPoolIdleDelay{5000};
+
 class Service {
 public:
     void serve();
@@ -124,6 +161,7 @@ private:
     SystemLibraries system_;
     std::unique_ptr<ClientLibraries> clientLibraries_;
     std::unique_ptr<Pool> pool_;
+    WarmGate warmGate_;
     size_t bufferBytes_ = 1u << 20;
     std::unique_ptr<uint8_t[]> buffer_ = untouched(bufferBytes_);
     Persister persister_{[this] {
@@ -227,8 +265,12 @@ bool Service::publish(gm20b::Digest *name, const gm20b::CacheKey &key, const std
     }
     if (put != Store::Put::Added && put != Store::Put::Kept)
         why = "the store took no entry";
-    if (put == Store::Put::Added)
-        persister_.soon();
+    if (put == Store::Put::Added) {
+        if (tWarmPublish)
+            persister_.later();
+        else
+            persister_.soon();
+    }
     return put == Store::Put::Added || put == Store::Put::Kept;
 }
 
@@ -288,6 +330,7 @@ Service::Placed Service::placed(const Prepared &p) const
 int32_t Service::run(Work &work)
 {
     Asked &asked = static_cast<Asked &>(work);
+    const ScopedWarmPublish warmPublish(asked.pid == 0);
     Prepared &p = asked.prepared;
     const qos_class_t workerClass = qos_class_self();
 #if SWITCH_DEBUG
@@ -400,6 +443,7 @@ void Service::take(uint64_t stack)
 #if SWITCH_DEBUG
     dieIfArmedFor(reply.pid);
 #endif
+    warmGate_.noteLiveActivity();
     const bool waited = reply.flags & TegraGM20BCompileWaited;
     std::string request(reinterpret_cast<const char *>(buffer_.get()), size_t(reply.bytes));
     const Waiter waiter = {reply.id, reply.client, bandOf(reply.qos, waited), false};
@@ -533,14 +577,35 @@ void Service::open(uint64_t stack)
 // dropped them). A stored refusal this compiler build has not confirmed is made again too (compiler_refusals.h).
 void Service::warm(uint64_t stack)
 {
-    uint32_t again = 0, dropped = 0, refusals = 0;
+    setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_THROTTLE);
+    if (!warmGate_.waitStartup())
+        return;
+    uint32_t again = 0, dropped = 0, refusals = 0, sinceTrim = 0;
+    bool published = false;
     ConfirmedRefusals &confirmed = *refusals_;
     dispatch_semaphore_t ran = dispatch_semaphore_create(0);
-    log_.replay([&](const std::string &request, gm20b::Digest &name) {
+    const auto inspect = [&](const std::string &request, gm20b::Digest &name, bool &full, gm20b::Digest &primaryName) {
+        if (!warmGate_.waitReady())
+            return false;
         Prepared prepared;
         std::string why;
         // Drop requests that no longer prepare, scoped requests (scope not in log), and front-end library requests
         // (compiled by Apple's MTLCompiler; replaying them loads MTLCompiler and re-runs syntax errors every boot).
+        if (!prepare(restacked(request, stack), stack, system_, prepared, why) ||
+            prepared.request.kind == gm20b::RequestKind::Library || gm20b::scoped(prepared.request)) {
+            dropped++;
+            return false;
+        }
+        name = prepared.name;
+        full = gm20b::fullForm(prepared.request.form);
+        primaryName = prepared.primaryName;
+        return true;
+    };
+    const auto replayItem = [&](const std::string &request, gm20b::Digest &name) {
+        if (!warmGate_.waitReady())
+            return true;
+        Prepared prepared;
+        std::string why;
         if (!prepare(restacked(request, stack), stack, system_, prepared, why) ||
             prepared.request.kind == gm20b::RequestKind::Library || gm20b::scoped(prepared.request)) {
             dropped++;
@@ -555,14 +620,31 @@ void Service::warm(uint64_t stack)
             if (unconfirmed)
                 store_.retire(name, prepared.content);
             (unconfirmed ? refusals : again)++;
+            const uint64_t began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             if (submit(std::move(prepared), std::string(), {0, 0, Band::Background, false, false, true}, 0, ran))
                 dispatch_semaphore_wait(ran, DISPATCH_TIME_FOREVER);
-        } else if (stored == TegraGM20BCompileMade && !publish(nullptr, prepared.content, bytes, true, false, why)) {
-            os_log_error(logger(), "SwitchShaderCompiler: a stored record's program slots not kept: %{public}s",
-                         why.c_str());
+            const uint64_t elapsedNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - began;
+            published = true;
+            if (++sinceTrim >= kWarmTrimInterval || currentFootprintBytes() > kWarmTrimFootprintBytes) {
+                idle();
+                sinceTrim = 0;
+            }
+            warmGate_.paceAfterCompile(elapsedNs);
+        } else if (stored == TegraGM20BCompileMade) {
+            const ScopedWarmPublish warmPublish(true);
+            if (!publish(nullptr, prepared.content, bytes, true, false, why))
+                os_log_error(logger(), "SwitchShaderCompiler: a stored record's program slots not kept: %{public}s",
+                             why.c_str());
+            else
+                published = true;
         }
         return true;
-    });
+    };
+    log_.replay(inspect, replayItem);
+    if (sinceTrim > 0)
+        idle();
+    if (published)
+        persister_.soon();
     if (again || dropped || refusals)
         os_log(logger(),
                "SwitchShaderCompiler: %u states an earlier build made are made again in the background, %u "
@@ -602,15 +684,13 @@ void Service::serve()
     Pool::Hooks hooks;
     hooks.run = [this](Work &work, const std::function<void(int32_t)> &primary) {
         const Asked &asked = static_cast<Asked &>(work);
-        // Keep live client async/background compiles out of DarwinBG priority 4 while staying in the background lane.
-        const bool lifted = asked.pid != 0 && qos_class_self() == QOS_CLASS_BACKGROUND;
-        if (lifted)
-            pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+        if (asked.pid != 0)
+            warmGate_.noteLiveJobBegin();
         const int32_t result = run(work);
         primary(result);
-        if (lifted)
-            pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
         remember(asked, result);
+        if (asked.pid != 0)
+            warmGate_.noteLiveJobEnd();
         if (asked.done)
             dispatch_semaphore_signal(asked.done);
         return result;
@@ -622,6 +702,8 @@ void Service::serve()
                !memcmp(x.fragmentAir, y.fragmentAir, sizeof x.fragmentAir) && x.key == y.key;
     };
     hooks.complete = [this](const Waiter &waiter, int32_t result) {
+        if (waiter.id)
+            warmGate_.noteLiveActivity();
         const uint32_t how = result & kStoredBit ? TegraGM20BCompileStored
                              : waiter.joined     ? TegraGM20BCompileJoined
                                                  : TegraGM20BCompileCompiled;
@@ -630,11 +712,22 @@ void Service::serve()
     hooks.setBand = [](Band band) {
         pthread_set_qos_class_self_np(qos_class_t(qosOf(band)), 0);
     };
-    hooks.raise = [](pthread_t worker, Band band) -> void * {
-        return pthread_override_qos_class_start_np(worker, qos_class_t(qosOf(band)), 0);
+    hooks.raise = [this](pthread_t worker, Band band) -> void * {
+        const qos_class_t qos = qos_class_t(qosOf(band));
+        return new RaiseToken{
+            pthread_override_qos_class_start_np(worker, qos, 0),
+            engine_.raiseWorker(worker, uint32_t(qos)),
+        };
     };
-    hooks.lower = [](void *token) {
-        pthread_override_qos_class_end_np(static_cast<pthread_override_t>(token));
+    hooks.lower = [this](void *raw) {
+        auto *token = static_cast<RaiseToken *>(raw);
+        if (!token)
+            return;
+        if (token->workerOverride)
+            pthread_override_qos_class_end_np(token->workerOverride);
+        if (token->codeGenToken)
+            engine_.lowerWorker(token->codeGenToken);
+        delete token;
     };
     hooks.registerWorker = [this](uint32_t worker) {
         const TegraGM20BAbiCompilerServe in = {0, worker, 0};
@@ -645,7 +738,7 @@ void Service::serve()
         call(TegraGM20BMethodCompilerServe, &in, sizeof in, nullptr, 0);
     };
     hooks.idle = idle;
-    pool_ = std::make_unique<Pool>(std::move(hooks));
+    pool_ = std::make_unique<Pool>(std::move(hooks), Pool::kWorkers, kPoolIdleDelay);
     std::thread([this] {
         pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
         warm(uint64_t(TEGRA_STACK_KEY));

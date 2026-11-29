@@ -31,19 +31,22 @@ namespace switch_compiler {
 
 class LibraryCache : public std::enable_shared_from_this<LibraryCache> {
 public:
+    static constexpr int64_t kKeptForNs = 5 * int64_t(NSEC_PER_SEC);
+
     // `root`: where the system volumes are (SystemLibraries)
-    explicit LibraryCache(std::string root) : root_(std::move(root))
+    explicit LibraryCache(std::string root, int64_t keptForNs = kKeptForNs)
+        : root_(std::move(root)), keptForNs_(keptForNs)
     {}
 
-    // A compile begins and ends: the libraries are let go `kKeptFor` after the last ends, unless another begins
+    // A compile begins and ends: the libraries are let go `keptForNs_` after the last ends, unless another begins
     void began();
     void ended();
+    uint32_t timersScheduled() const;
     // The library `l` names, nil with `why`
     id<MTLLibrary> library(const gm20b::RequestLibrary &l, std::string &why,
                            const std::shared_ptr<const MappedClientLibrary> &mapped = nullptr);
 
 private:
-    static constexpr int64_t kKeptForNs = 5 * int64_t(NSEC_PER_SEC);
     static constexpr size_t kDataLibraries = 16;
     static constexpr size_t kClientScopes = 1024;
 
@@ -89,9 +92,12 @@ private:
     };
 
     const std::string root_;
-    std::mutex lock_;
+    const int64_t keptForNs_;
+    mutable std::mutex lock_;
     uint32_t running_ = 0;
-    uint64_t generation_ = 0;  // compiles begun, which a pending release checks
+    uint32_t timersScheduled_ = 0;
+    bool releaseArmed_ = false;
+    uint64_t idleSinceNs_ = 0;
     std::map<std::string, std::shared_ptr<Slot>> system_;
     std::map<DataKey, std::shared_ptr<Slot>, DataOrder> data_;
     std::deque<DataKey> dataOrder_;
@@ -99,7 +105,8 @@ private:
     std::deque<uint64_t> scopeOrder_;
 
     uint64_t clientScopeLocked(uint64_t client);
-    void release(uint64_t generation);
+    void scheduleReleaseLocked(int64_t delayNs);
+    void release();
 };
 
 }  // namespace switch_compiler

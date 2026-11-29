@@ -614,8 +614,31 @@ void asyncCreationBand()
     {
         std::lock_guard<std::mutex> hold(kernel_model::callLock);
         ASSERT_EQ(kernel_model::model.compileCalls.size(), 1u);
-        EXPECT_EQ(kernel_model::model.compileCalls[0].flags & TegraGM20BCompileWaited, 0u);
-        EXPECT_EQ(kernel_model::model.compileCalls[0].qos, uint32_t(QOS_CLASS_BACKGROUND));
+        EXPECT_NE(kernel_model::model.compileCalls[0].flags & TegraGM20BCompileWaited, 0u);
+        EXPECT_EQ(kernel_model::model.compileCalls[0].qos, uint32_t(QOS_CLASS_USER_INITIATED));
+    }
+
+    dispatch_semaphore_t createdBg = dispatch_semaphore_create(0);
+    __block id<MTLRenderPipelineState> bgState = nil;
+    __block NSError *bgError = nil;
+    dispatch_block_t startBg =
+        dispatch_block_create_with_qos_class(DISPATCH_BLOCK_ENFORCE_QOS_CLASS, QOS_CLASS_BACKGROUND, 0, ^{
+            [device newRenderPipelineStateWithDescriptor:descriptor(library, MTLPixelFormatRGBA16Float)
+                                       completionHandler:^(id<MTLRenderPipelineState> made, NSError *failed) {
+                                           bgState = made;
+                                           bgError = failed;
+                                           dispatch_semaphore_signal(createdBg);
+                                       }];
+        });
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), startBg);
+    ASSERT_EQ(dispatch_semaphore_wait(createdBg, dispatch_time(DISPATCH_TIME_NOW, 10 * int64_t(NSEC_PER_SEC))), 0);
+    ASSERT_TRUE(bgState != nil) << (bgError ? bgError.description.UTF8String : "nil");
+    EXPECT_EQ(bgError, nil);
+    {
+        std::lock_guard<std::mutex> hold(kernel_model::callLock);
+        ASSERT_EQ(kernel_model::model.compileCalls.size(), 2u);
+        EXPECT_NE(kernel_model::model.compileCalls[1].flags & TegraGM20BCompileWaited, 0u);
+        EXPECT_EQ(kernel_model::model.compileCalls[1].qos, uint32_t(QOS_CLASS_UTILITY));
     }
 
     id<MTLRenderPipelineState> packed =
@@ -650,9 +673,9 @@ void asyncCreationBand()
     EXPECT_EQ(drawStatus, MTLCommandBufferStatusCompleted);
     {
         std::lock_guard<std::mutex> hold(kernel_model::callLock);
-        ASSERT_EQ(kernel_model::model.compileCalls.size(), 2u);
-        EXPECT_NE(kernel_model::model.compileCalls[1].flags & TegraGM20BCompileWaited, 0u);
-        EXPECT_EQ(kernel_model::model.compileCalls[1].qos, uint32_t(QOS_CLASS_USER_INTERACTIVE));
+        ASSERT_EQ(kernel_model::model.compileCalls.size(), 3u);
+        EXPECT_NE(kernel_model::model.compileCalls[2].flags & TegraGM20BCompileWaited, 0u);
+        EXPECT_EQ(kernel_model::model.compileCalls[2].qos, uint32_t(QOS_CLASS_USER_INTERACTIVE));
     }
 }
 

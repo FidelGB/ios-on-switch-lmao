@@ -3,6 +3,7 @@
 #import "compiler_libraries.h"
 
 #include <dispatch/dispatch.h>
+#include <time.h>
 #include "compiler_request.h"
 #include "../TegraGM20BMetalOffline.h"
 
@@ -12,7 +13,6 @@ void LibraryCache::began()
 {
     std::lock_guard<std::mutex> l(lock_);
     running_++;
-    generation_++;
 }
 
 void LibraryCache::ended()
@@ -20,21 +20,45 @@ void LibraryCache::ended()
     std::lock_guard<std::mutex> l(lock_);
     if (--running_)
         return;
-    const uint64_t generation = generation_;
+    idleSinceNs_ = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (releaseArmed_)
+        return;
+    releaseArmed_ = true;
+    scheduleReleaseLocked(keptForNs_);
+}
+
+uint32_t LibraryCache::timersScheduled() const
+{
+    std::lock_guard<std::mutex> l(lock_);
+    return timersScheduled_;
+}
+
+void LibraryCache::scheduleReleaseLocked(int64_t delayNs)
+{
+    ++timersScheduled_;
     const std::weak_ptr<LibraryCache> cache = weak_from_this();
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kKeptForNs), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayNs), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         if (const std::shared_ptr<LibraryCache> kept = cache.lock())
-            kept->release(generation);
+            kept->release();
     });
 }
 
-void LibraryCache::release(uint64_t generation)
+void LibraryCache::release()
 {
     std::map<DataKey, std::shared_ptr<Slot>, DataOrder> data;
     {
         std::lock_guard<std::mutex> l(lock_);
-        if (running_ || generation != generation_)
+        if (running_) {
+            releaseArmed_ = false;
             return;
+        }
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        const uint64_t target = idleSinceNs_ + uint64_t(keptForNs_ > 0 ? keptForNs_ : 0);
+        if (now < target) {
+            scheduleReleaseLocked(int64_t(target - now));
+            return;
+        }
+        releaseArmed_ = false;
         data.swap(data_);
         dataOrder_.clear();
     }

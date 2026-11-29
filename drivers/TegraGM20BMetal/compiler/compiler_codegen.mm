@@ -25,6 +25,7 @@
 #include "MetalABI.h"
 #include "SwitchCompileReply.h"
 #include "TegraGM20BCompilerABI.h"
+#include "compiler_large_stack.h"
 #include "../codegen_request.h"
 #include "../library_entry.h"
 
@@ -165,95 +166,6 @@ void keepReply(const std::string &dir, const std::string &name, const uint8_t uu
 #endif
 }
 
-// Persistent 16 MiB-stack worker for the Metal front end (which recurses past a pool worker's 512 KiB stack).
-// Reusing one thread avoids per-compile pthread_create/join and 16 MiB stack mmap/munmap overhead.
-class LargeStackWorker {
-public:
-    ~LargeStackWorker()
-    {
-        stop();
-    }
-
-    bool run(const std::function<void()> &work)
-    {
-        std::unique_lock<std::mutex> g(lock_);
-        if (!started_ && !startLocked())
-            return false;
-        task_ = &work;
-        taskQos_ = qos_class_self();
-        done_ = false;
-        wake_.notify_one();
-        finished_.wait(g, [&] {
-            return done_;
-        });
-        return true;
-    }
-
-private:
-    static void *entry(void *arg)
-    {
-        static_cast<LargeStackWorker *>(arg)->loop();
-        return nullptr;
-    }
-
-    bool startLocked()
-    {
-        pthread_attr_t attr;
-        if (pthread_attr_init(&attr))
-            return false;
-        const bool ok = !pthread_attr_setstacksize(&attr, 16u << 20) &&
-                        !pthread_create(&thread_, &attr, &LargeStackWorker::entry, this);
-        pthread_attr_destroy(&attr);
-        started_ = ok;
-        return ok;
-    }
-
-    void loop()
-    {
-        std::unique_lock<std::mutex> g(lock_);
-        for (;;) {
-            wake_.wait(g, [&] {
-                return task_ != nullptr || stopping_;
-            });
-            if (stopping_ && !task_)
-                return;
-            const std::function<void()> *work = task_;
-            const qos_class_t qos = taskQos_;
-            task_ = nullptr;
-            g.unlock();
-            if (qos != QOS_CLASS_UNSPECIFIED)
-                pthread_set_qos_class_self_np(qos, 0);
-            @autoreleasepool {
-                (*work)();
-            }
-            g.lock();
-            done_ = true;
-            finished_.notify_one();
-        }
-    }
-
-    void stop()
-    {
-        std::unique_lock<std::mutex> g(lock_);
-        if (!started_)
-            return;
-        stopping_ = true;
-        wake_.notify_one();
-        g.unlock();
-        pthread_join(thread_, nullptr);
-        started_ = false;
-    }
-
-    std::mutex lock_;
-    std::condition_variable wake_, finished_;
-    pthread_t thread_{};
-    bool started_ = false;
-    bool stopping_ = false;
-    bool done_ = false;
-    const std::function<void()> *task_ = nullptr;
-    qos_class_t taskQos_ = QOS_CLASS_UNSPECIFIED;
-};
-
 struct PendingReply {
     std::string dir, name, request;
     uint8_t uuid[16];
@@ -291,7 +203,6 @@ void answered(Answer &a, int32_t status, const uint8_t *reply, size_t length, co
 struct CodeGen::State {
     CodeGenPaths paths;
     std::mutex loadLock;
-    std::mutex lock;
     LargeStackWorker worker;
     dispatch_queue_t replyQueue = nullptr;
     std::atomic<bool> loaded{false};
@@ -370,20 +281,23 @@ int32_t CodeGen::make(const Prepared &p, std::string &entry, std::string &why)
         return TegraGM20BCompileMade;
     }
     Answer a;
-    bool ran = false;
-    {
-        // Only the front end's code generation service itself is serialized; reply reads/writes stay lock-free.
-        std::lock_guard<std::mutex> one(s.lock);
-        if (!s.service && !(s.service = s.create("SwitchShaderCompiler")))
-            return why = "the system's Metal compiler made no code generation service", TegraGM20BCompileUnavailable;
-        Answer *answer = &a;
-        ran = s.worker.run([&] {
+    bool serviceOk = true;
+    Answer *answer = &a;
+    // LargeStackWorker serializes front-end access and propagates waiter QoS overrides across queued calls.
+    const bool ran = s.worker.run([&] {
+        @autoreleasepool {
+            if (!s.service && !(s.service = s.create("SwitchShaderCompiler"))) {
+                serviceOk = false;
+                return;
+            }
             s.build(s.service, nullptr, r.codeGenType, request.data(), request.size(),
                     ^(int32_t status, const void *reply, size_t length, const char *message) {
                         answered(*answer, status, static_cast<const uint8_t *>(reply), length, message);
                     });
-        });
-    }
+        }
+    });
+    if (!serviceOk)
+        return why = "the system's Metal compiler made no code generation service", TegraGM20BCompileUnavailable;
     if (!ran)
         return why = "no thread for the system's Metal compiler", TegraGM20BCompileFailed;
     if (!a.called)
@@ -411,6 +325,16 @@ int32_t CodeGen::make(const Prepared &p, std::string &entry, std::string &why)
         keepReply(s.paths.replies, name, s.uuid, r.codeGenType, request, a.made);
     }
     return TegraGM20BCompileMade;
+}
+
+uint64_t CodeGen::raise(pthread_t caller, uint32_t qos)
+{
+    return state_->worker.raise(caller, qos_class_t(qos));
+}
+
+void CodeGen::lower(uint64_t token)
+{
+    state_->worker.lower(token);
 }
 
 }  // namespace switch_compiler

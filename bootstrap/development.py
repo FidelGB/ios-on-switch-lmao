@@ -19,7 +19,7 @@ from bootstrap import packages, signing
 
 SUFFIX = '+switch1'
 UPSTREAM = '9.7p1-1'
-SWITCH_SSH_VERSION = '1+switch1'
+SWITCH_SSH_VERSION = '1+switch2'
 LABEL = 'com.brunostjohn.switch.sshd'
 DIRECTORY = 'var/jb/etc/ssh/switch'
 CONFIG = '/' + DIRECTORY + '/sshd_config'
@@ -62,6 +62,7 @@ def job() -> bytes:
     return plistlib.dumps(
         {
             'Label': LABEL,
+            'ProcessType': 'Interactive',
             'ProgramArguments': [WRAPPER],
             'Sockets': {'Listeners': {'SockNodeName': 'localhost', 'SockServiceName': '22'}},
             'inetdCompatibility': {'Wait': False},
