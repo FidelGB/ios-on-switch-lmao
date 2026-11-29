@@ -175,7 +175,10 @@ inline BandGrid bandGrid(const BandDraw &d, uint64_t budgetNs, uint32_t left, ui
     uint64_t cap = std::min<uint64_t>({maxGeom, maxBands, left});
     const uint64_t perBandNs = std::max(d.vertexNs, std::min<uint64_t>(kBandWfiNs, budgetNs / 10));
     if (perBandNs) {
-        const uint64_t overheadCap = (ns / 8) / perBandNs + 1;
+        uint64_t overheadCap = (ns / 8) / perBandNs + 1;
+        // Once measured, allow 2 bands whenever splitting cuts single-band hold time meaningfully (perBandNs <= ns/2).
+        if (!d.unmeasured && overheadCap < 2 && perBandNs * 2 <= ns)
+            overheadCap = 2;
         cap = std::min(cap, overheadCap);
     }
     if (cap <= 1)

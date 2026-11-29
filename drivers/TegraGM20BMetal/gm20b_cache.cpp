@@ -209,6 +209,12 @@ void writeRecord(Writer &w, const RuntimeRecord *record)
     for (const RuntimeRecord::Variant &v : record->variants) {
         w.value(v.assume);
         writeProgram(w, v.program);
+        w.value(uint8_t(v.split ? kSplit : 0));
+        if (v.split) {
+            w.value(v.splitRecord);
+            writeProgram(w, v.splitPrograms[0]);
+            writeProgram(w, v.splitPrograms[1]);
+        }
     }
     w.list(record->spill);
     w.list(record->far);
@@ -245,6 +251,12 @@ bool readRecord(Reader &r, RuntimeRecord &rec, bool twinned)
         RuntimeRecord::Variant &v = rec.variants.emplace_back();
         v.assume = r.value<uint32_t>();
         v.program = readProgram(r);
+        v.split = (r.value<uint8_t>() & kSplit) != 0;
+        if (v.split) {
+            v.splitRecord = r.value<PackSplit>();
+            v.splitPrograms[0] = readProgram(r);
+            v.splitPrograms[1] = readProgram(r);
+        }
     }
     if (rec.variants.size() != variants || variants != 0u + rec.pipeline.variantCount[0] + rec.pipeline.variantCount[1])
         return false;

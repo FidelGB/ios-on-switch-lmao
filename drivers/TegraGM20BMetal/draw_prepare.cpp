@@ -137,6 +137,8 @@ __attribute__((always_inline)) inline bool RenderEncoder::writeSetEntry(Pipeline
     }
     if (e.kind == EntryUbo || e.kind == EntryTessBuffer) {
         const Bound b = e.kind == EntryUbo ? bufs_[e.stage - 1][e.slot] : tessBuffer(e.slot);
+        if (b.va && (!b.buffer || b.buffer->gpuVolatile))
+            cb_->noteVolatileShaderInput();
         if (bufferStorage(e))
             cb_->scratch_->bufferWrites.note(b.va, b.size);
         if (b.buffer)
@@ -237,7 +239,10 @@ __attribute__((always_inline)) inline bool RenderEncoder::writeSetEntry(Pipeline
         } else if (t && written) {
             cb_->use(t->sampled ? *t->sampled : *t, true);
         } else if (t) {
-            cb_->use(t->standIn ? *t->standIn : t->sampled ? *t->sampled : *t, false);
+            const Texture &src = t->standIn ? *t->standIn : t->sampled ? *t->sampled : *t;
+            cb_->use(src, false);
+            if (src.storageRange().gpuVolatile)
+                cb_->noteVolatileTexInput();
         }
         const Texture *bound = !t ? nullptr : image ? image : pair ? t : t->standIn && !written ? t->standIn : t;
         tic = bound ? bound->tic : 0;
@@ -289,8 +294,12 @@ __attribute__((always_inline)) inline bool RenderEncoder::writeSetEntry(Pipeline
             cb_->refusal = {RefWrittenTexture, e.slot, t->format, pl->rec->writtenFormat[e.slot]};
             return false;
         }
-        if (t)
-            cb_->use(t->standIn && !written ? *t->standIn : *t, written);
+        if (t) {
+            const Texture &src = t->standIn && !written ? *t->standIn : *t;
+            cb_->use(src, written);
+            if (!written && src.storageRange().gpuVolatile)
+                cb_->noteVolatileTexInput();
+        }
         tic = t ? (t->standIn && !written ? t->standIn->tic : t->tic) : 0;
     }
     const Texture *mapped = e.kind == EntryTexture ? boundTexture(e) : nullptr;
@@ -799,6 +808,17 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
                         want[word] = uint32_t(table >> 32);
                     }
                 const uint32_t pushMask = pl->pushMask | (pl->guestBases[0].word ? guestBaseWords(*pl, want) : 0u);
+                if (pl->guestBases[0].word) {
+                    for (const auto &g : pl->guestBases) {
+                        if (!g.word)
+                            break;
+                        const Bound &b = bufs_[g.stage][g.slot];
+                        if (b.va && (!b.buffer || b.buffer->gpuVolatile)) {
+                            cb_->noteVolatileShaderInput();
+                            break;
+                        }
+                    }
+                }
                 for (uint32_t rem = pushMask; rem;) {
                     const int i = __builtin_ctz(rem);
                     if (root[i] == want[i]) {
@@ -873,6 +893,19 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
     if ((pl->constantBlend || dynamicBlend) && blendColorDirty_) {
         p.incArray(BLEND_CONST_RED, blendColor_, 4);
         blendColorDirty_ = false;
+    }
+    if (r.vertexSlot < 31) {
+        const Bound &vb = bufs_[0][r.vertexSlot];
+        if (vb.va && (!vb.buffer || vb.buffer->gpuVolatile))
+            cb_->noteVolatileShaderInput();
+    }
+    for (uint8_t s : r.vertexStreams) {
+        const uint32_t slot = (s & ~kStreamBindStride);
+        if (slot && slot - 1 < 31) {
+            const Bound &vb = bufs_[0][slot - 1];
+            if (vb.va && (!vb.buffer || vb.buffer->gpuVolatile))
+                cb_->noteVolatileShaderInput();
+        }
     }
     bindStreams(p, *pl, indexed, vFirst, count);
     bool selected = false;

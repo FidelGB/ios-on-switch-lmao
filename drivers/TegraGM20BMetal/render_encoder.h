@@ -118,7 +118,6 @@ struct RenderEncoderKept {
     std::array<PassView, 8> passViews_{};
     std::array<counters::Stamp, 8> startStamps_{};
     std::vector<Body> bodies_;
-    SplitPassPlan splitPlan_;
     std::vector<std::array<uint32_t, 4>> rects_;
     std::vector<Clear> initialClears_;
     std::vector<bool> tiles_;
@@ -540,22 +539,11 @@ public:
         return reachWhy_;
     }
 
-    void beginSplitPlan()
-    {
-        splitPlan_.clear();
-    }
-
-    void addSplitCandidates(Pipeline *pipeline, uint32_t draws, uint64_t pixels)
-    {
-        if (pipeline)
-            if (const auto *source = __atomic_load_n(&pipeline->splitSource, __ATOMIC_ACQUIRE))
-                splitPlan_.add(pipeline, source->rec, draws, pixels);
-    }
-
-    void finishSplitPlan()
-    {
-        splitPlan_.finish();
-    }
+    void beginSplitPlan();
+    void addSplitCandidates(Pipeline *pipeline, uint32_t draws, uint64_t pixels, const void *owner = nullptr);
+    void finishSplitPlan();
+    size_t splitPlanScannedTo() const;
+    void setSplitPlanScannedTo(size_t to);
 
 private:
     friend class CommandBuffer;

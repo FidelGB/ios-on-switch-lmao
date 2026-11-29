@@ -430,13 +430,44 @@ bool emitted(const std::string &key, const Stages &stages, const std::vector<uin
     return true;
 }
 
+// The fragment program's split as a record holds it (NVK made none where it saves nothing)
+void splitInto(const void *split, bool &hasSplit, PackSplit &splitRecord, CapturedProgram (&splitPrograms)[2])
+{
+    if (!split)
+        return;
+    NvkSplitParts parts;
+    switch_compile_split_parts(split, &parts);
+    const NvkSplitLayout &l = parts.layout;
+    if (parts.fs.cbufCount > kSplitProgramCbufs || l.prologueCbufs > kQmdCbufs || l.uboCount > sizeof l.uboCbuf)
+        return;
+    PackSplit &r = splitRecord;
+    r.thresholdPixels = parts.thresholdPixels;
+    r.frontierBytes = uint16_t(l.frontierBytes);
+    r.frontierCbuf = l.frontierCbuf;
+    r.uboCount = l.uboCount;
+    r.shaderDataCbuf = l.shaderDataCbuf;
+    r.prologueCbufs = l.prologueCbufs;
+    memcpy(r.uboCbuf, l.uboCbuf, l.uboCount);
+    r.batchVersion = l.batchVersion;
+    r.batchThreads = l.batchThreads;
+    if (!splitQmd(parts.prologue, r.qmd))
+        return;
+    r.cost = parts.cost;
+    if (!usableSplitMetadata(r))
+        return;
+    splitPrograms[0] = programOf(parts.fs);
+    splitPrograms[1] = programOf(parts.prologue);
+    hasSplit = true;
+}
+
 // Each stage's program variant (pack.h PackVariant): residual 0, compiled with the root push words that hold uniform
 // bind residuals (residual.h) as the constant 0, so a uniform read is a constant-buffer operand at an immediate offset.
 // A stage's variant is kept only where its code differs, nothing else a record says of it does, and its own uniform ranges
 // hold the residual it assumes zero. The proven chip facts are every program's (kTexsF16Proven), the generic's too: a
 // variant assuming them alone, or one beside its twin without them, would be a program no draw selects.
 void programVariants(const NmbDirectState &state, const StageCompile &compile, const NakLayoutData &layout,
-                     OutputTargets targets, const XrPlaneBindings &xrPlanes, const Stages &generic, RuntimeRecord &out)
+                     OutputTargets targets, const XrPlaneBindings &xrPlanes, const Stages &generic, bool splits,
+                     RuntimeRecord &out)
 {
     uint32_t residual[2] = {}, zeroPush = 0;
     const PackPipeline &p = out.pipeline;
@@ -455,7 +486,7 @@ void programVariants(const NmbDirectState &state, const StageCompile &compile, c
         return;
     Stages stages(compile, layout, xrPlanes);
     std::string why;
-    if (stages.compile(state, targets, false, why, zeroPush, kTexsF16Proven) != CompileOutcome::Made)
+    if (stages.compile(state, targets, splits && residual[1], why, zeroPush, kTexsF16Proven) != CompileOutcome::Made)
         return;
     for (uint32_t k = 0; k < 2; k++) {
         const EmitProgram a = generic.emit(int(k)), b = stages.emit(int(k));
@@ -464,8 +495,11 @@ void programVariants(const NmbDirectState &state, const StageCompile &compile, c
             program.farUbos != out.programs[k].farUbos || a.earlyFragmentTests != b.earlyFragmentTests ||
             a.interlockControl != b.interlockControl || a.usesSampleShading != b.usesSampleShading || !residual[k])
             continue;
+        RuntimeRecord::Variant v{residual[k], program};
+        if (k == 1 && splits)
+            splitInto(stages.split(1), v.split, v.splitRecord, v.splitPrograms);
         out.pipeline.variantCount[k] = 1;
-        out.variants.push_back({residual[k], program});
+        out.variants.push_back(std::move(v));
     }
 }
 
@@ -552,36 +586,6 @@ void turnedVariant(const NmbDirectState &state, const StageCompile &compile, con
     }
     out.variants.insert(out.variants.begin() + out.pipeline.variantCount[0], {AssumeTurned, program});
     out.pipeline.variantCount[1]++;
-}
-
-// The fragment program's split as a record holds it (NVK made none where it saves nothing)
-void splitInto(const void *split, RuntimeRecord &out)
-{
-    if (!split)
-        return;
-    NvkSplitParts parts;
-    switch_compile_split_parts(split, &parts);
-    const NvkSplitLayout &l = parts.layout;
-    if (parts.fs.cbufCount > kSplitProgramCbufs || l.prologueCbufs > kQmdCbufs || l.uboCount > sizeof l.uboCbuf)
-        return;
-    PackSplit &r = out.splitRecord;
-    r.thresholdPixels = parts.thresholdPixels;
-    r.frontierBytes = uint16_t(l.frontierBytes);
-    r.frontierCbuf = l.frontierCbuf;
-    r.uboCount = l.uboCount;
-    r.shaderDataCbuf = l.shaderDataCbuf;
-    r.prologueCbufs = l.prologueCbufs;
-    memcpy(r.uboCbuf, l.uboCbuf, l.uboCount);
-    r.batchVersion = l.batchVersion;
-    r.batchThreads = l.batchThreads;
-    if (!splitQmd(parts.prologue, r.qmd))
-        return;
-    r.cost = parts.cost;
-    if (!usableSplitMetadata(r))
-        return;
-    out.splitPrograms[0] = programOf(parts.fs);
-    out.splitPrograms[1] = programOf(parts.prologue);
-    out.split = true;
 }
 
 }  // namespace
@@ -737,9 +741,9 @@ CompileOutcome directRecord(const NmbDirectState &state, const StageCompile &com
     out.pipeline.xrSlots = xrSlots;
     out.splitTried = split && splitsFragment(state);
     if (splits)
-        splitInto(stages.split(1), out);
+        splitInto(stages.split(1), out.split, out.splitRecord, out.splitPrograms);
     if (variants && state.stageCount == 2)
-        programVariants(state, compile, nakLayout, outputTargets(key), xrPlanes, stages, out);
+        programVariants(state, compile, nakLayout, outputTargets(key), xrPlanes, stages, splits, out);
     turnedVariant(state, compile, nakLayout, outputTargets(key), xrPlanes, stages, out);
     return CompileOutcome::Made;
 }

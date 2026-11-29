@@ -57,10 +57,14 @@ struct CommandBufferScratch {
     GeometrySnapshotPool geometryPool;
     RenderEncoder render;
     BlitEncoder blit;
+    SplitPassPlan splitPlan;
+    size_t splitPlanScannedTo = 0;
     SplitBatchPlanner splitBatches;
     SplitReuse splitReuse;
     BufferWrites bufferWrites;
     BufferWrites textureWrites;
+    uint64_t zcullChannelGen = 0;
+    uint8_t zcullRegionCommitted = 0;
 };
 
 class CommandBuffer {
@@ -184,6 +188,16 @@ public:
     bool nativeReadsCurrent() const;
     void invalidateNativeReads();
     void releaseNativeReads();
+
+    void noteVolatileShaderInput()
+    {
+        volatileShaderInput_ = true;
+    }
+
+    void noteVolatileTexInput()
+    {
+        volatileTexInput_ = true;
+    }
 
     void internalCompletion()
     {
@@ -484,6 +498,9 @@ private:
     JobVisibility visibility_ = JobVisibility::Legacy;
     bool externalWrites_ = false;
     bool volatileWrites_ = false;
+    bool volatileShaderInput_ = false;
+    bool volatileTexInput_ = false;
+    uint8_t zcullRegion_ = 0;  // 0: unknown, 1: off (0x3f), 2: active (0)
     // the Shared spans its front fills (Device::scrubInto); its closing job, the one that ends Volatile or External,
     // is the one they wait for
     std::vector<Scrub> scrubs_;

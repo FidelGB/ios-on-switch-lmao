@@ -29,6 +29,17 @@ const PassUses &RenderEncoder::passUses()
             uses.scratchWrite(hazardImage(*t));
         else {
             HazardImage image = hazardImage(*t);
+            const Texture *owner = pass_.color[j].image ? pass_.color[j].image : t;
+            if (owner->chain && owner->layers == 1 && owner->depth == 1) {
+                const uint32_t level = pass_.color[j].level;
+                if (const uint64_t span = mipLevelRangeBytes(owner->chain->layout, level, 1)) {
+                    image.va = owner->chain->va + owner->chain->layout.level[level].offset;
+                    image.bytes = span;
+                }
+            } else if (t->view && t->blockLinear && !t->span.bytes && uses.colorWriteBytes[j] &&
+                       uses.colorWriteBytes[j] < image.bytes) {
+                image.bytes = uses.colorWriteBytes[j];
+            }
             if (pass_.storageMask >> j & 1)
                 image.plain = false;
             uses.write(image);

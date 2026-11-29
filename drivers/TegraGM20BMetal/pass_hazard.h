@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Maxwell GM20B 3D pass-to-pass hazard rule: after the previous pass flushes the tiled cache (TILED_CACHE_FLUSH),
 // PIXEL_SHADER_BARRIER followed by INVALIDATE_TEXTURE_DATA_CACHE_PIXEL_ORDERED (0x0f74) orders ROP->FS reads and
-// ROP->ROP writes of plain color targets regardless of format, dimensions or sample pattern. Full WAIT_FOR_IDLE is kept
-// for cross-stage reads (VS/TS/GS, unnamed useResource), depth/stencil, WAR over earlier sampled textures, unknown
-// passes (heaps, fence waits, storage/shader/buffer writes), non-plain targets (volatile pitch, memoryless, zeta,
-// planar, multisample, layered/3D/mip-chain), and scratch-vs-real overlap.
+// ROP->ROP writes of plain color targets (including single-sample block-linear mip chains) regardless of format,
+// dimensions or sample pattern. Full WAIT_FOR_IDLE is kept for cross-stage reads (VS/TS/GS, unnamed useResource),
+// depth/stencil, WAR over earlier sampled textures, unknown passes (heaps, fence waits, storage/shader/buffer writes),
+// non-plain targets (volatile pitch, memoryless, zeta, planar, multisample, layered/3D), and scratch-vs-real overlap.
 #pragma once
 #include <cstdint>
 #include <iterator>
@@ -20,8 +20,8 @@ enum class HazardLayout : uint8_t {
 
 constexpr uint32_t kHazardBgra8 = 80, kHazardRgba16f = 115;
 
-// One image a pass reads or writes. `plain`: single-sample, single-level, single-layer, non-volatile, non-zeta,
-// non-planar, non-memoryless color target.
+// One image a pass reads or writes. `plain`: single-sample, single-layer, non-volatile, non-zeta,
+// non-planar, non-memoryless color target (including block-linear mip chains).
 struct HazardImage {
     uint64_t va = 0, bytes = 0;
     uint64_t importBase = 0, importBytes = 0;
@@ -29,6 +29,14 @@ struct HazardImage {
     HazardLayout layout = HazardLayout::BlockLinear;
     bool plain = false;
 };
+
+template <class Layout> constexpr uint64_t mipLevelRangeBytes(const Layout &c, uint32_t baseLevel, uint32_t levels)
+{
+    if (c.layers != 1 || baseLevel >= c.levels || !levels || baseLevel + levels > c.levels)
+        return 0;
+    const uint64_t end = baseLevel + levels < c.levels ? c.level[baseLevel + levels].offset : c.bytes;
+    return end > c.level[baseLevel].offset ? end - c.level[baseLevel].offset : 0;
+}
 
 template <class Texture> HazardImage hazardImage(const Texture &t)
 {
@@ -44,7 +52,7 @@ template <class Texture> HazardImage hazardImage(const Texture &t)
     i.height = t.height;
     i.layout = t.comptags ? HazardLayout::Compressed : t.blockLinear ? HazardLayout::BlockLinear : HazardLayout::Pitch;
     i.plain = t.va && !t.memoryless && !t.storage.gpuVolatile && t.samples == 1 && t.layers == 1 && t.depth == 1 &&
-              !t.chain && !t.zeta && !t.planar;
+              (!t.chain || t.blockLinear) && !t.zeta && !t.planar;
     return i;
 }
 
@@ -87,6 +95,7 @@ struct PassUses {
     bool shaderWrites = false, bufferWrites = false;
     uint32_t areaWidth = 0, areaHeight = 0;
     HazardImage written[8];
+    uint64_t colorWriteBytes[8] = {};
     uint8_t writtenCount = 0;
     HazardImage scratch[8];
     uint8_t scratchCount = 0;
@@ -126,6 +135,8 @@ struct PassUses {
         known = vertexSamples = shaderWrites = bufferWrites = depthStencil = false;
         areaWidth = areaHeight = 0;
         writtenCount = scratchCount = sampledCount = 0;
+        for (uint64_t &b : colorWriteBytes)
+            b = 0;
     }
 
     void copyFrom(const PassUses &src)
@@ -139,6 +150,8 @@ struct PassUses {
         writtenCount = src.writtenCount;
         for (uint8_t i = 0; i < writtenCount; ++i)
             written[i] = src.written[i];
+        for (size_t i = 0; i < std::size(colorWriteBytes); ++i)
+            colorWriteBytes[i] = src.colorWriteBytes[i];
         scratchCount = src.scratchCount;
         for (uint8_t i = 0; i < scratchCount; ++i)
             scratch[i] = src.scratch[i];

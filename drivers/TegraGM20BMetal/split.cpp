@@ -182,7 +182,8 @@ Pipeline *RenderEncoder::splitTwin(Pipeline *pl, WrittenRegion::Analysis &analys
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     forced = cb_->splitForced_;
 #endif
-    if (box.empty() || (!forced && !splitPlan_.accepts(pl, source->rec, uint64_t(box.x1 - box.x0) * (box.y1 - box.y0))))
+    if (box.empty() ||
+        (!forced && !cb_->scratch_->splitPlan.accepts(pl, source->rec, uint64_t(box.x1 - box.x0) * (box.y1 - box.y0))))
         return whole(SplitWhole::Box);
     for (uint8_t k = 0; k < source->rec.uboCount; k++) {
         const int entry = pixelUboEntry(*pl, source->rec.uboCbuf[k]);
@@ -217,6 +218,33 @@ Pipeline *RenderEncoder::splitTwin(Pipeline *pl, WrittenRegion::Analysis &analys
         return whole(SplitWhole::Unmade);
     SWITCH_METAL_DIAGNOSTIC(cb_->counts_.splitTwins++);
     return &s->pipeline;
+}
+
+void RenderEncoder::beginSplitPlan()
+{
+    cb_->scratch_->splitPlan.clear();
+}
+
+void RenderEncoder::addSplitCandidates(Pipeline *pipeline, uint32_t draws, uint64_t pixels, const void *owner)
+{
+    if (pipeline)
+        if (const auto *source = __atomic_load_n(&pipeline->splitSource, __ATOMIC_ACQUIRE))
+            cb_->scratch_->splitPlan.add(pipeline, source->rec, draws, pixels, owner);
+}
+
+void RenderEncoder::finishSplitPlan()
+{
+    cb_->scratch_->splitPlan.finish();
+}
+
+size_t RenderEncoder::splitPlanScannedTo() const
+{
+    return cb_->scratch_->splitPlanScannedTo;
+}
+
+void RenderEncoder::setSplitPlanScannedTo(size_t to)
+{
+    cb_->scratch_->splitPlanScannedTo = to;
 }
 
 void RenderEncoder::launchSplit(Push &p, const Pipeline &twin, const uint32_t *set)

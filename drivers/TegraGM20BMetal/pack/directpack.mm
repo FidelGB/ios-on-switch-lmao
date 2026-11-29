@@ -129,6 +129,12 @@ void record(Writer &w, const std::string &key, gm20b::CompileOutcome outcome, co
         w.u32(v.assume);
         program(v.program);
         w.u32(gm20b::variantSetReads(rec, v.program));
+        w.u32(v.split);
+        if (v.split) {
+            w.bytes(&v.splitRecord, sizeof v.splitRecord);
+            program(v.splitPrograms[0]);
+            program(v.splitPrograms[1]);
+        }
     }
     w.text(iterated);
     w.list(rec.spill);

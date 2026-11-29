@@ -197,7 +197,13 @@ def read_records(
             rec['samplers'] = r.headers()
             if r.u32():
                 rec['split'] = {'record': r.blob(), 'programs': [program(r), program(r)]}
-            rec['variants'] = [{'assume': r.u32(), 'program': program(r), 'memory': r.u32()} for _ in range(r.u32())]
+            variants = []
+            for _ in range(r.u32()):
+                v = {'assume': r.u32(), 'program': program(r), 'memory': r.u32()}
+                if r.u32():
+                    v['split'] = {'record': r.blob(), 'programs': [program(r), program(r)]}
+                variants.append(v)
+            rec['variants'] = variants
             rec['iterated'] = r.blob().decode()
             rec['spill'] = r.words()
             mask, push = r.u32(), r.words()
@@ -274,6 +280,12 @@ def lay_out_tiers(
         mkpack.place_programs([rec['probe'] for rec in group], programs, laid)
         lay_out_variants(group, programs, laid, report, pid_cache)
         used = [_pid(rec['programs'][1], pid_cache) for rec in group if rec['programs'][1]['image']]
+        used += [
+            _pid(v['program'], pid_cache)
+            for rec in group
+            for v in rec.get('variants', ())
+            if v.get('split') and v['program']['image']
+        ]
         fresh = [pid for pid in dict.fromkeys(used) if pid not in split_done]
         split_done.update(fresh)
         split += splits.lay_out(fresh, found, programs, laid, report)
@@ -692,23 +704,33 @@ def compute_kernels(
 def split_identities(states: list[dict], pid_cache: dict[int, str] | None = None) -> None:
     """Keep distinct splits of identical whole programs addressable, with one shared whole-program heap slot."""
     variants: dict[str, set[bytes]] = {}
-    identities = []
-    for rec in states:
-        whole = _pid(rec['programs'][1], pid_cache)
-        split = rec.get('split')
+    entries = []
+
+    def add(owner: dict, prog: dict, split: dict | None) -> None:
+        if not prog['image']:
+            return
+        whole = _pid(prog, pid_cache)
         identity = (
             split['record'] + b''.join(bytes.fromhex(_pid(p, pid_cache).zfill(16)) for p in split['programs'])
             if split
             else b''
         )
         variants.setdefault(whole, set()).add(identity)
-        identities.append((whole, identity))
-    for rec, (whole, identity) in zip(states, identities, strict=True):
+        entries.append((owner, prog, whole, identity))
+
+    for rec in states:
+        add(rec, rec['programs'][1], rec.get('split'))
+        for v in rec.get('variants', ()):
+            add(v, v['program'], v.get('split'))
+    for owner, old, whole, identity in entries:
         if len(variants[whole]) > 1:
-            old = rec['programs'][1]
             if pid_cache is not None:
                 pid_cache.pop(id(old), None)
-            rec['programs'][1] = dict(old, identity=identity, storage_id=whole)
+            updated = dict(old, identity=identity, storage_id=whole)
+            if 'programs' in owner:
+                owner['programs'][1] = updated
+            else:
+                owner['program'] = updated
 
 
 def split_programs(
@@ -716,13 +738,19 @@ def split_programs(
 ) -> dict[str, dict]:
     """Give the states' splits by their whole program's id; their per-pixel programs and prologues join `programs`."""
     found = {}
-    for rec in states:
-        if 'split' not in rec:
-            continue
-        fs, prologue = rec['split']['programs']
+
+    def add(whole: dict, split: dict | None) -> None:
+        if not split:
+            return
+        fs, prologue = split['programs']
         ids = [_pid(fs, pid_cache), _pid(prologue, pid_cache)]
         programs.update(zip(ids, (fs, prologue), strict=True))
-        found[_pid(rec['programs'][1], pid_cache)] = splits.of_record(rec['split']['record'], *ids)
+        found[_pid(whole, pid_cache)] = splits.of_record(split['record'], *ids)
+
+    for rec in states:
+        add(rec['programs'][1], rec.get('split'))
+        for v in rec.get('variants', ()):
+            add(v['program'], v.get('split'))
     return found
 
 

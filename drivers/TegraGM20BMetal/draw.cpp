@@ -129,7 +129,11 @@ void RenderEncoder::cutBatch()
 
 bool RenderEncoder::drawnWhole(const Pipeline &pl) const
 {
-    return amplifies() || (pl.viewportIndex && views_.viewports > 1);
+    if (pl.viewportIndex && views_.viewports > 1)
+        return true;
+    if (!amplifies())
+        return false;
+    return !instancedAmplification(pl) || (pl.rec->amplificationViewportWord && views_.viewports > 1);
 }
 
 void RenderEncoder::wholeDraw(const Pipeline &pl, bool indexed, uint32_t first, uint32_t count, uint32_t instances,
@@ -267,7 +271,7 @@ bool RenderEncoder::draw(uint32_t primitive, uint32_t first, uint32_t count, uin
         wholeDraw(*pl, false, first, count, instances, first, baseInstance);
         finishDraw(count, drawnInstances);
     } else {
-        emitDraw(false, first, count, instances, first, baseInstance);
+        emitDraw(false, first, count, drawnInstances, first, baseInstance);
     }
     if (split)
         laterSamples();
@@ -514,6 +518,8 @@ bool RenderEncoder::drawIndexed(uint32_t primitive, uint32_t count, uint32_t ind
         indexLimit = fetchEnd - offset;
     }
     cb_->use(*ib, false);
+    if (ib->gpuVolatile)
+        cb_->noteVolatileShaderInput();
     // Never scan potentially GPU-produced indices to choose a CPU cache range. Cached vertex bindings are
     // cleaned conservatively below; WC vertices need no clean.
     const uint8_t *at = ib->cpu + offset;
@@ -596,7 +602,7 @@ bool RenderEncoder::drawIndexed(uint32_t primitive, uint32_t count, uint32_t ind
         wholeDraw(*pl, true, 0, count, instances, uint32_t(baseVertex), baseInstance);
         finishDraw(count, drawnInstances);
     } else {
-        emitDraw(true, 0, count, instances, uint32_t(baseVertex), baseInstance);
+        emitDraw(true, 0, count, drawnInstances, uint32_t(baseVertex), baseInstance);
     }
     if (split)
         laterSamples();
@@ -640,6 +646,8 @@ bool RenderEncoder::indirect(uint32_t primitive, bool indexed, const Buffer *arg
         return skippedDraw();
     if (inside) {
         cb_->use(*arguments, false);
+        if (arguments->gpuVolatile)
+            cb_->noteVolatileShaderInput();
         if (arguments->hostVisible && !arguments->wc && arguments->cpu)
             cb_->clean(arguments->cpu + offset, inside * 4);
     }
@@ -780,11 +788,15 @@ bool RenderEncoder::executeSlots(const IcbExecute &x, const char **why)
     if (patches && !icbPatchLayout(why))
         return false;
     cb_->use(*x.slots, false);
+    if (x.slots->gpuVolatile)
+        cb_->noteVolatileShaderInput();
     if (x.slots->hostVisible && !x.slots->wc && x.slots->cpu)
         cb_->clean(x.slots->cpu + offset, bytes);
     for (size_t i = 0; i < x.bufferCount; i++) {
         const Buffer &b = *x.buffers[i];
         cb_->use(b, false);
+        if (b.gpuVolatile)
+            cb_->noteVolatileShaderInput();
         if (b.hostVisible && !b.wc && b.cpu)
             cb_->clean(b.cpu, b.length);
     }

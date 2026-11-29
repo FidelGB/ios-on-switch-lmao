@@ -343,7 +343,7 @@ TEST(CompilerInput, RejectsWrongFormatMagicKindAndRefusal)
     gm20b::RuntimeRecord decoded;
     std::string why;
 
-    for (uint32_t badFormat : {uint32_t{0}, uint32_t{18}, uint32_t{21}}) {
+    for (uint32_t badFormat : {uint32_t{0}, uint32_t{18}, gm20b::kEntryFormat + 1}) {
         std::string entry = gm20b::encodeEntry(cache, &src, {});
         memcpy(entry.data() + sizeof(gm20b::kEntryMagic), &badFormat, sizeof(badFormat));
         EXPECT_FALSE(bench::compiler::decodeEntryCompat(entry, cache, decoded, why));

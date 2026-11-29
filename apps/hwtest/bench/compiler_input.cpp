@@ -9,7 +9,8 @@
 namespace bench::compiler {
 namespace {
 
-constexpr uint32_t kLegacyEntryFormat = 19;
+constexpr uint32_t kLegacyEntryFormat19 = 19;
+constexpr uint32_t kLegacyEntryFormat20 = 20;
 constexpr uint8_t kSplitPresent = 2;
 constexpr size_t kPackPipelineV34Bytes = offsetof(gm20b::PackPipeline, guestBaseWord);
 
@@ -20,7 +21,7 @@ static_assert(sizeof(gm20b::PackPipeline::guestBaseWord) + sizeof(gm20b::PackPip
               "PackPipeline tail fields changed; update format-19/Pack-v34 SWRAWREC compatibility");
 static_assert(sizeof(gm20b::PackSplit) == 322,
               "PackSplit layout changed; update format-19/Pack-v34 SWRAWREC compatibility");
-static_assert(gm20b::kEntryFormat == 20, "SWRAWREC entry format changed; update format-19 compatibility");
+static_assert(gm20b::kEntryFormat == 21, "SWRAWREC entry format changed; update legacy entry compatibility");
 
 class SpanReader {
 public:
@@ -105,12 +106,14 @@ bool skipProgram(SpanReader &r)
            r.skipList(sizeof(uint16_t)) && r.skip(2);
 }
 
-bool upgradeRecordV34(SpanReader &r, gm20b::Writer &w, bool allowTwin, std::string &why)
+bool upgradeRecordLegacy(SpanReader &r, gm20b::Writer &w, uint32_t format, bool allowTwin, std::string &why)
 {
-    const char *const label = allowTwin ? "format-19 record" : "format-19 strideTwin record";
+    const std::string label =
+        "format-" + std::to_string(format) + (allowTwin ? " record" : " strideTwin record");
     gm20b::PackPipeline pipeline{};
-    if (!r.bytes(&pipeline, kPackPipelineV34Bytes)) {
-        why = std::string(label) + " truncated inside PackPipeline";
+    const size_t pipelineBytes = format == kLegacyEntryFormat19 ? kPackPipelineV34Bytes : sizeof(gm20b::PackPipeline);
+    if (!r.bytes(&pipeline, pipelineBytes)) {
+        why = label + " truncated inside PackPipeline";
         return false;
     }
     // Format-19 (Pack v34) records predate PackPipeline::guestBaseWord/guestBaseSlot; leave them zeroed.
@@ -118,60 +121,65 @@ bool upgradeRecordV34(SpanReader &r, gm20b::Writer &w, bool allowTwin, std::stri
 
     const size_t bodyStart = r.at();
     if (!r.skipText() || !skipProgram(r) || !skipProgram(r)) {
-        why = std::string(label) + " truncated in programs";
+        why = label + " truncated in programs";
         return false;
     }
     if (gm20b::tessellates(pipeline) && (!skipProgram(r) || !skipProgram(r))) {
-        why = std::string(label) + " truncated in tessellation programs";
+        why = label + " truncated in tessellation programs";
         return false;
     }
     if (!r.skipList(sizeof(uint32_t)) || !r.skipList(sizeof(std::pair<uint32_t, uint32_t>)) ||
         !r.skipList(sizeof(std::pair<uint32_t, uint32_t>)) || !r.skipList(sizeof(std::array<uint32_t, 8>))) {
-        why = std::string(label) + " truncated in state lists";
+        why = label + " truncated in state lists";
         return false;
     }
     const uint8_t split = r.value<uint8_t>();
     if (!r.ok()) {
-        why = std::string(label) + " truncated before split flags";
+        why = label + " truncated before split flags";
         return false;
     }
     if ((split & kSplitPresent) && (!r.skip(sizeof(gm20b::PackSplit)) || !skipProgram(r) || !skipProgram(r))) {
-        why = std::string(label) + " truncated in split payload";
+        why = label + " truncated in split payload";
         return false;
     }
     const uint32_t variants = r.value<uint32_t>();
     if (!r.ok()) {
-        why = std::string(label) + " truncated before variant count";
+        why = label + " truncated before variant count";
         return false;
     }
     const uint32_t expectedVariants = static_cast<uint32_t>(pipeline.variantCount[0]) + pipeline.variantCount[1];
     if (variants != expectedVariants) {
-        why = std::string(label) + " variant count mismatch (" + std::to_string(variants) + " vs " +
+        why = label + " variant count mismatch (" + std::to_string(variants) + " vs " +
               std::to_string(expectedVariants) + ")";
         return false;
     }
+    w.bytes(r.data() + bodyStart, r.at() - bodyStart);
     for (uint32_t i = 0; i < variants; ++i) {
+        const size_t varStart = r.at();
         if (!r.skip(sizeof(uint32_t)) || !skipProgram(r)) {
-            why = std::string(label) + " truncated in variant " + std::to_string(i);
+            why = label + " truncated in variant " + std::to_string(i);
             return false;
         }
+        w.bytes(r.data() + varStart, r.at() - varStart);
+        w.value(uint8_t(0));
     }
+    const size_t tailStart = r.at();
     if (!r.skipList(sizeof(uint32_t)) || !r.skipList(sizeof(uint32_t))) {
-        why = std::string(label) + " truncated in spill/far lists";
+        why = label + " truncated in spill/far lists";
         return false;
     }
     const uint8_t hasTwin = r.value<uint8_t>();
     if (!r.ok()) {
-        why = std::string(label) + " truncated before strideTwin flag";
+        why = label + " truncated before strideTwin flag";
         return false;
     }
-    w.bytes(r.data() + bodyStart, r.at() - bodyStart);
+    w.bytes(r.data() + tailStart, r.at() - tailStart);
     if (hasTwin) {
         if (!allowTwin) {
-            why = "format-19 strideTwin record cannot nest another strideTwin";
+            why = label + " cannot nest another strideTwin";
             return false;
         }
-        return upgradeRecordV34(r, w, false, why);
+        return upgradeRecordLegacy(r, w, format, false, why);
     }
     return true;
 }
@@ -242,31 +250,36 @@ bool decodeEntryCompat(std::string_view entry, const gm20b::CacheKey &cache, gm2
         gm20b::Reader r(entry);
         uint32_t kind = 0;
         if (!gm20b::readEntryHead(entry, r, cache, kind))
-            why = "SWRAWREC format-20 entry header or key mismatch";
+            why = "SWRAWREC format-" + std::to_string(gm20b::kEntryFormat) + " entry header or key mismatch";
         else if (kind != gm20b::kKindRecord)
-            why = "SWRAWREC format-20 entry kind is not a render record (" + std::to_string(kind) + ")";
+            why = "SWRAWREC format-" + std::to_string(gm20b::kEntryFormat) + " entry kind is not a render record (" +
+                  std::to_string(kind) + ")";
         else
-            why = "SWRAWREC format-20 render record is truncated or invalid";
+            why = "SWRAWREC format-" + std::to_string(gm20b::kEntryFormat) + " render record is truncated or invalid";
         return false;
     }
 
-    if (format != kLegacyEntryFormat) {
+    if (format != kLegacyEntryFormat19 && format != kLegacyEntryFormat20) {
         why = "unsupported SWRAWREC entry format " + std::to_string(format);
         return false;
     }
 
-    // Staged 24B119 .swab fixtures embed format-19 entries: a trailing 8-byte FNV-1a sum and 728-byte Pack-v34
-    // PackPipeline headers on both the primary record and any nested strideTwin.
-    if (entry.size() < sizeof(gm20b::kEntryMagic) + sizeof(uint32_t) + sizeof(uint64_t)) {
-        why = "format-19 SWRAWREC entry truncated before FNV-1a checksum";
-        return false;
-    }
-    uint64_t sum = 0;
-    memcpy(&sum, entry.data() + entry.size() - sizeof(sum), sizeof(sum));
-    const std::string_view payload = entry.substr(0, entry.size() - sizeof(sum));
-    if (sum != gm20b::Pack::fnv(payload.data(), payload.size())) {
-        why = "format-19 SWRAWREC entry FNV-1a checksum mismatch";
-        return false;
+    const std::string tag = "format-" + std::to_string(format);
+    std::string_view payload = entry;
+    if (format == kLegacyEntryFormat19) {
+        // Staged 24B119 .swab fixtures embed format-19 entries: a trailing 8-byte FNV-1a sum and 728-byte Pack-v34
+        // PackPipeline headers on both the primary record and any nested strideTwin.
+        if (entry.size() < sizeof(gm20b::kEntryMagic) + sizeof(uint32_t) + sizeof(uint64_t)) {
+            why = "format-19 SWRAWREC entry truncated before FNV-1a checksum";
+            return false;
+        }
+        uint64_t sum = 0;
+        memcpy(&sum, entry.data() + entry.size() - sizeof(sum), sizeof(sum));
+        payload = entry.substr(0, entry.size() - sizeof(sum));
+        if (sum != gm20b::Pack::fnv(payload.data(), payload.size())) {
+            why = "format-19 SWRAWREC entry FNV-1a checksum mismatch";
+            return false;
+        }
     }
 
     SpanReader r(payload);
@@ -279,30 +292,30 @@ bool decodeEntryCompat(std::string_view entry, const gm20b::CacheKey &cache, gm2
     r.bytes(fragmentAir, sizeof(fragmentAir));
     const std::string_view entryKey = r.textView();
     if (!r.ok()) {
-        why = "format-19 SWRAWREC entry header truncated";
+        why = tag + " SWRAWREC entry header truncated";
         return false;
     }
     if (kind != gm20b::kKindRecord) {
-        why = "format-19 SWRAWREC entry kind is not a render record (" + std::to_string(kind) + ")";
+        why = tag + " SWRAWREC entry kind is not a render record (" + std::to_string(kind) + ")";
         return false;
     }
     if (stack != cache.stack || memcmp(vertexAir, cache.vertexAir, sizeof(vertexAir)) != 0 ||
         memcmp(fragmentAir, cache.fragmentAir, sizeof(fragmentAir)) != 0 || entryKey != cache.key) {
-        why = "format-19 SWRAWREC entry cache key mismatch";
+        why = tag + " SWRAWREC entry cache key mismatch";
         return false;
     }
 
     gm20b::Writer upgraded;
-    upgraded.out.reserve(payload.size() + 2 * (sizeof(gm20b::PackPipeline) - kPackPipelineV34Bytes));
+    upgraded.out.reserve(payload.size() + 2 * (sizeof(gm20b::PackPipeline) - kPackPipelineV34Bytes) + 16);
     gm20b::writeEntryHead(upgraded, cache, gm20b::kKindRecord);
-    if (!upgradeRecordV34(r, upgraded, true, why))
+    if (!upgradeRecordLegacy(r, upgraded, format, true, why))
         return false;
     if (r.at() != payload.size()) {
-        why = "format-19 SWRAWREC entry has trailing bytes (" + std::to_string(payload.size() - r.at()) + ")";
+        why = tag + " SWRAWREC entry has trailing bytes (" + std::to_string(payload.size() - r.at()) + ")";
         return false;
     }
     if (gm20b::decodeEntry(upgraded.out, cache, record, refusal) != gm20b::RecordCache::Found::Record) {
-        why = "upgraded format-19 SWRAWREC record failed validation";
+        why = "upgraded " + tag + " SWRAWREC record failed validation";
         return false;
     }
     return true;

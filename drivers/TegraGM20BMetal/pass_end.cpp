@@ -350,8 +350,10 @@ void RenderEncoder::end()
                 sampleWords(p, t.samples, d.root_.va, pass_.positions, rot_);
                 zetaLayout = true;
             }
-            if (d.zcullOn_)
+            if (d.zcullOn_ && cb_->zcullRegion_ != 1) {
                 zcullOffWords(p);
+                cb_->zcullRegion_ = 1;
+            }
             const Rect r = planeRect(0, 0, frame.width, frame.height);
             kit(p, switch_gm20b_render_area, 0u, r.x1, r.y1);
             zetaTargetWords(p, &t, zetaLayers);
@@ -440,12 +442,15 @@ void RenderEncoder::end()
                          criterion, regionFormat, zFormat);
         if (zcull_.load)
             p.m(kLoadZcull, 0);
+        cb_->zcullRegion_ = 2;
         SWITCH_METAL_DIAGNOSTIC(cb_->zcullCounts_.passes++; cb_->zcullCounts_.loads += zcull_.load);
     };
-    if (zcull_.candidate && !zcullAfterTir)
+    if (zcull_.candidate && !zcullAfterTir) {
         zcullWords();
-    else if (!zcull_.candidate && d.zcullOn_)
+    } else if (!zcull_.candidate && d.zcullOn_ && cb_->zcullRegion_ != 1) {
         zcullOffWords(p);
+        cb_->zcullRegion_ = 1;
+    }
     // the backing's layers past a shorter zeta's own, which no copy fills, hold what an M4 Max tests there
     // (m2v-pass-forms/probe/layerprobe.mm): a loaded depth above 1.0 (a float zeta's 2.0) or Depth16Unorm's 1.0, a loaded
     // stencil 0xff; a DontCare aspect its clear value, as Apple's DontCare depth and stencil test against

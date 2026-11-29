@@ -108,6 +108,13 @@ CommandBuffer *Device::begin()
     cb.heaps_.clear();
     cb.scratch_->surfaces.clear();
     cb.scratch_->zcullPlanes.clear();
+    cb.scratch_->splitPlan.clear();
+    cb.scratch_->splitPlanScannedTo = 0;
+    if (cb.scratch_->zcullChannelGen != channelGeneration()) {
+        cb.scratch_->zcullChannelGen = channelGeneration();
+        cb.scratch_->zcullRegionCommitted = 0;
+    }
+    cb.zcullRegion_ = cb.scratch_->zcullRegionCommitted;
     cb.zcullOwner_ = ++zcullOwners_;
     cb.zcullTo_ = nullptr;
     cb.zcullKept_ = 0;
@@ -151,6 +158,8 @@ CommandBuffer *Device::begin()
     cb.visibility_ = JobVisibility::Legacy;
     cb.externalWrites_ = false;
     cb.volatileWrites_ = false;
+    cb.volatileShaderInput_ = false;
+    cb.volatileTexInput_ = false;
     cb.publication_ = {};
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     cb.forceWholePrograms_ = cb.inlineStates_ = false;
@@ -566,9 +575,13 @@ bool CommandBuffer::commit(uint32_t &seqno)
         const bool hostDirty = invalidates || memberHostWritten_ || tablesDirty || controlL2Invalidate ||
                                arenaKindInvalidate_ || !scratch_->dirty.merged().empty() || !heaps_.empty();
         const bool externalSurface = !scratch_->surfaces.uses().empty();
-        if (shaderInvalidate_ && (newChannel || entryNeedsShaderData_ || hostDirty || externalSurface))
+        // VOL=1 bypasses L2 only, never the SM's constant (IMC) or L1 caches; recycled setBytes chunks,
+        // upload_ ring writes, and VOL=1 Shared buffers must invalidate SM caches even when L2 MEM_OP is skipped.
+        const bool uploadUsed = d.upload_.head != uploadStart_ || !d.upload_.outgrown.empty();
+        const bool smShaderData = volatileShaderInput_ || uploadUsed;
+        if (shaderInvalidate_ && (newChannel || entryNeedsShaderData_ || hostDirty || externalSurface || smShaderData))
             *shaderInvalidate_ |= kEntryShaderData;
-        if (newChannel || entryNeedsTexData_ || hostDirty || externalSurface)
+        if (newChannel || entryNeedsTexData_ || hostDirty || externalSurface || volatileTexInput_)
             *texDataInvalidate_ = Push::hdr(4, SUBC_3D, NVB197_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 0);
     }
     if (const uint64_t perWarp = d.slmPerWarp_.load(std::memory_order_acquire); perWarp != d.slmChannel_) {
@@ -807,6 +820,8 @@ bool CommandBuffer::commit(uint32_t &seqno)
     d.rasterHeld_ = rasterHeld_;
     d.extrasLive_ = extrasLive_;
     d.heldSegment_ = heldSegment_;
+    scratch_->zcullChannelGen = d.channelGeneration();
+    scratch_->zcullRegionCommitted = zcullRegion_;
     const uint64_t now = backings_.empty() ? 0 : compClock();
     for (Texture *b : backings_) {
         Device::Backing &k = Device::backingOf(*b);

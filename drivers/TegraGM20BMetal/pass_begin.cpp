@@ -133,7 +133,6 @@ void RenderEncoder::remake()
     written_.clearRopLayers();
     planned_.reset();
     bodies_.clear();
-    splitPlan_.clear();
     rects_.clear();
     initialClears_.clear();
     tiles_.clear();

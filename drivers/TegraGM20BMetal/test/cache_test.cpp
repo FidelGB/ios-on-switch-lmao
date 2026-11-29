@@ -103,6 +103,22 @@ gm20b::RuntimeRecord madeUp(uint32_t n)
         v.program = r.programs[1];
         v.program.id += "-aligned";
         v.program.gprs = 16;
+        if (n % 4 == 0) {
+            v.split = true;
+            v.splitRecord.thresholdPixels = 800 + n;
+            v.splitRecord.frontierBytes = 64;
+            v.splitRecord.frontierCbuf = 3;
+            v.splitRecord.uboCount = 1;
+            v.splitRecord.uboCbuf[0] = 1;
+            v.splitRecord.prologueCbufs = 3;
+            v.splitRecord.qmd[n % 64] = n + 3;
+            v.splitRecord.cost = {1, 0, 4000, 4000, 80 + n, 60 + n, 6 + n, 2 + n, 10};
+            for (int k = 0; k < 2; k++) {
+                v.splitPrograms[k].id = "vsplit" + std::to_string(n * 2 + k);
+                v.splitPrograms[k].image.assign(80 + 32 * (n + 1), uint8_t(n + 13 + 7 * k));
+                v.splitPrograms[k].cbufTypes = {4, 1};
+            }
+        }
     }
     r.programs[1].data.assign(256, 0x5A);
     r.programs[1].cbufTypes = {1, 2, 3};

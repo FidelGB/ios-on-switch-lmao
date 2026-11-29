@@ -7846,12 +7846,29 @@ rust_test(
     srcs = ["//drivers/TegraGM20BMetal:translate/NativeMetalTessModes.rs"],
     edition = "2024",
 )
-
 facade_test(
     name = "facade_runtime_pacing_test",
     srcs = [
         "facade_compute.h",
         "facade_drawn.h",
         "facade_runtime_pacing_test.cpp",
+    ],
+)
+
+device_test(
+    name = "entry_sm_cache_test",
+    srcs = [
+        "entry_sm_cache_test.cpp",
+    ],
+)
+
+device_test(
+    name = "split_plan_cb_test",
+    srcs = [
+        "split_plan_cb_test.cpp",
+        "//drivers/TegraGM20BMetal:gm20b_cache.cpp",
+        "//drivers/TegraGM20BMetal:kernel_cache.cpp",
+        "//kits/SwitchSeedPack:SwitchSeedPack.h",
+        "//kits/SwitchSeedPack:SwitchSeedStore.h",
     ],
 )

@@ -333,4 +333,115 @@ TEST(PassHazard, DisjointDepthImagesStayIndependentWhileOverlappingDepthDrains)
     EXPECT_FALSE(gm20b::passesIndependent(chain, sameDepth));
 }
 
+TEST(PassHazard, BlockLinearMipChainUsesPixelBarrierAcrossDisjointLevelsAndDrainsOnWar)
+{
+    struct MockLevel {
+        uint64_t offset = 0;
+    };
+
+    struct MockTexture {
+        struct Import {
+            uint64_t base = 0, bytes = 0;
+        };
+
+        struct Chain {
+            struct {
+                uint64_t bytes = 0;
+                uint32_t levels = 4, layers = 1;
+                MockLevel level[4] = {{0x00000}, {0x80000}, {0xc0000}, {0xe0000}};
+            } layout;
+        };
+
+        struct {
+            uint64_t bytes = 0;
+        } span;
+
+        struct {
+            bool gpuVolatile = false;
+        } storage;
+
+        uint64_t va = 0, layerBytes = 0;
+        uint32_t format = 0, width = 0, height = 0, pitch = 0, depth = 1, layers = 1;
+        uint8_t samples = 1;
+        bool comptags = false, blockLinear = false, memoryless = false, zeta = false, planar = false;
+        const Import *import = nullptr;
+        const Chain *chain = nullptr;
+    };
+
+    MockTexture::Chain chainLayout;
+    chainLayout.layout.bytes = 0x100000;
+
+    MockTexture mip;
+    mip.va = 0x10000;
+    mip.format = gm20b::kHazardRgba16f;
+    mip.width = 320;
+    mip.height = 180;
+    mip.pitch = 320 * 8;
+    mip.blockLinear = true;
+    mip.chain = &chainLayout;
+
+    const HazardImage wholeMip = gm20b::hazardImage(mip);
+    EXPECT_TRUE(wholeMip.plain);
+    EXPECT_EQ(wholeMip.bytes, 0x100000u);
+
+    MockTexture pitchMip = mip;
+    pitchMip.blockLinear = false;
+    EXPECT_FALSE(gm20b::hazardImage(pitchMip).plain);
+
+    MockTexture volMip = mip;
+    volMip.storage.gpuVolatile = true;
+    EXPECT_FALSE(gm20b::hazardImage(volMip).plain);
+
+    MockTexture msaaMip = mip;
+    msaaMip.samples = 4;
+    EXPECT_FALSE(gm20b::hazardImage(msaaMip).plain);
+
+    MockTexture layeredMip = mip;
+    layeredMip.layers = 2;
+    EXPECT_FALSE(gm20b::hazardImage(layeredMip).plain);
+
+    MockTexture zetaMip = mip;
+    zetaMip.zeta = true;
+    EXPECT_FALSE(gm20b::hazardImage(zetaMip).plain);
+
+    EXPECT_EQ(gm20b::mipLevelRangeBytes(chainLayout.layout, 0, 1), 0x80000u);
+    EXPECT_EQ(gm20b::mipLevelRangeBytes(chainLayout.layout, 1, 1), 0x40000u);
+    EXPECT_EQ(gm20b::mipLevelRangeBytes(chainLayout.layout, 2, 1), 0x20000u);
+    EXPECT_EQ(gm20b::mipLevelRangeBytes(chainLayout.layout, 3, 1), 0x20000u);
+    EXPECT_EQ(gm20b::mipLevelRangeBytes(chainLayout.layout, 1, 2), 0x60000u);
+
+    auto levelImg = [&](uint32_t level) {
+        HazardImage img = wholeMip;
+        img.va = mip.va + chainLayout.layout.level[level].offset;
+        img.bytes = gm20b::mipLevelRangeBytes(chainLayout.layout, level, 1);
+        return img;
+    };
+
+    PassChain pc;
+    PassUses p0 = pass(320, 180);
+    p0.write(levelImg(0));
+    gm20b::advanceChain(pc, p0, true);
+
+    for (uint32_t l = 1; l < 4; ++l) {
+        PassUses pl = pass(320 >> l, 180 >> l);
+        pl.write(levelImg(l));
+        pl.sample(levelImg(l - 1), false);
+        EXPECT_EQ(gm20b::drainCause(pc, pl), gm20b::DrainCause::None) << "level " << l;
+        EXPECT_TRUE(gm20b::pixelBarrierHolds(pc, pl)) << "level " << l;
+        gm20b::advanceChain(pc, pl, false);
+    }
+
+    PassUses composite = pass(1280, 720);
+    composite.write(image(0x900000, gm20b::kHazardBgra8, 1280, 720));
+    composite.sample(wholeMip, false);
+    EXPECT_EQ(gm20b::drainCause(pc, composite), gm20b::DrainCause::None);
+    EXPECT_TRUE(gm20b::pixelBarrierHolds(pc, composite));
+    gm20b::advanceChain(pc, composite, false);
+
+    PassUses overwriteL0 = pass(320, 180);
+    overwriteL0.write(levelImg(0));
+    EXPECT_EQ(gm20b::drainCause(pc, overwriteL0), gm20b::DrainCause::WriteSampled);
+    EXPECT_FALSE(gm20b::pixelBarrierHolds(pc, overwriteL0));
+}
+
 }  // namespace

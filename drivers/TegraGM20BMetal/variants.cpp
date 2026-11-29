@@ -229,8 +229,36 @@ void Device::offerCompletedVariants(Completed &c, const RuntimeRecord &r)
             stats.heapFull++;
             return true;
         }
-        t->chosen[combo] = &buildCombination(*t, c.pipeline, c.record, placed, variantSetReads(*t, v, f), c.blob.data(),
-                                             c.keyString.c_str(), spills, far, nullptr);
+        Pipeline &made = buildCombination(*t, c.pipeline, c.record, placed, variantSetReads(*t, v, f), c.blob.data(),
+                                          c.keyString.c_str(), spills, far, nullptr);
+        const auto attachSplit = [&](const PackSplit &splitRecord, const CapturedProgram (&splitPrograms)[2]) {
+            const CapturedProgram &prologue = splitPrograms[1];
+            if (prologue.image.size() <= 80 || splitPrograms[0].image.size() < sizeof CompletedProgram::header)
+                return;
+            SplitSource source;
+            source.rec = splitRecord;
+            source.fsSlot = programSlot(splitPrograms[0], source.fsInfo);
+            source.prologueSlot.assign(prologue.image.begin() + 80, prologue.image.end());
+            source.prologueSlot.resize((source.prologueSlot.size() + 0xFF) & ~size_t(0xFF));
+            source.prologueDataAt = uint32_t(source.prologueSlot.size());
+            source.prologueDataBytes = uint32_t(prologue.data.size());
+            source.prologueSlot.insert(source.prologueSlot.end(), prologue.data.begin(), prologue.data.end());
+            source.pp = &c.record;
+            source.blob = c.blob.data();
+            source.far = c.far.empty() ? nullptr : c.far.data();
+            source.keyString = c.keyString.c_str();
+            source.vs = placed[0];
+            source.caTransform = made.caTransform;
+            offerSplit(made, std::move(source));
+        };
+        if (f < t->count[1]) {
+            const RuntimeRecord::Variant &fv = r.variants[t->variants[1][f].program];
+            if (fv.split)
+                attachSplit(fv.splitRecord, fv.splitPrograms);
+        } else if (r.split) {
+            attachSplit(r.splitRecord, r.splitPrograms);
+        }
+        t->chosen[combo] = &made;
         return true;
     });
     publishVariants(c.pipeline, std::move(t));
