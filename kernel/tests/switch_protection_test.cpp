@@ -4,11 +4,13 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cerrno>
 #include <cstring>
 #include <fstream>
 #include <sstream>
 #include <string>
 
+#include <switch/protection.h>
 #include <switch/protection_rules.h>
 
 using testing::HasSubstr;
@@ -286,6 +288,100 @@ TEST(SwitchProtection, RawEncryptedOpenClearsEncryptedModeOnData)
     ASSERT_NE(lookup_restore, std::string::npos);
     EXPECT_LT(lookup_strip, lookup_call);
     EXPECT_LT(lookup_call, lookup_restore);
+}
+
+TEST(SwitchProtection, ClassKeybagFsctlSucceedsForUnlockedAndReturnsEnotsupOtherwise)
+{
+    EXPECT_EQ(SWITCH_APFSIOC_VOLUME_CLASSKB_OP, 0x80284a5au);
+
+    int error = -1;
+    EXPECT_TRUE(switch_protection_fsctl_decide(true, SWITCH_APFSIOC_VOLUME_CLASSKB_OP, true,
+                                               SWITCH_APFSIOC_CLASSKB_OP_WAIT_UNLOCKED, ENOTSUP, EINVAL, &error));
+    EXPECT_EQ(error, 0);
+
+    error = -1;
+    EXPECT_TRUE(switch_protection_fsctl_decide(true, SWITCH_APFSIOC_VOLUME_CLASSKB_OP, true,
+                                               SWITCH_APFSIOC_CLASSKB_OP_WAIT_LOCKED, ENOTSUP, EINVAL, &error));
+    EXPECT_EQ(error, ENOTSUP);
+
+    for (const uint32_t unknown_op : {0u, 1u, 6u, 99u}) {
+        error = -1;
+        EXPECT_TRUE(switch_protection_fsctl_decide(true, SWITCH_APFSIOC_VOLUME_CLASSKB_OP, true, unknown_op, ENOTSUP,
+                                                   EINVAL, &error))
+            << unknown_op;
+        EXPECT_EQ(error, ENOTSUP) << unknown_op;
+    }
+
+    error = -1;
+    EXPECT_TRUE(switch_protection_fsctl_decide(true, SWITCH_APFSIOC_VOLUME_CLASSKB_OP, false,
+                                               SWITCH_APFSIOC_CLASSKB_OP_WAIT_UNLOCKED, ENOTSUP, EINVAL, &error));
+    EXPECT_EQ(error, EINVAL);
+
+    error = -1;
+    EXPECT_FALSE(switch_protection_fsctl_decide(false, SWITCH_APFSIOC_VOLUME_CLASSKB_OP, true,
+                                                SWITCH_APFSIOC_CLASSKB_OP_WAIT_UNLOCKED, ENOTSUP, EINVAL, &error));
+    EXPECT_EQ(error, -1);
+
+    error = -1;
+    EXPECT_FALSE(switch_protection_fsctl_decide(true, 0x80284a5bu, true, SWITCH_APFSIOC_CLASSKB_OP_WAIT_UNLOCKED,
+                                                ENOTSUP, EINVAL, &error));
+    EXPECT_EQ(error, -1);
+
+    const std::string fsctl = Body(Text(VFS_SYSCALLS_12377), "\nfsctl_internal(proc_t p,");
+    const size_t copyin = fsctl.find("error = copyin(udata, data, size);");
+    const size_t reject = fsctl.find("case F_RELEASE_BG_ACCESS:");
+    const size_t hook = fsctl.find("if (switch_protection_fsctl(vp, cmd, data, &error)) {\n\t\t\tbreak;");
+    const size_t ioctl = fsctl.find("error = VNOP_IOCTL(vp, cmd, data, (int)options, ctx);", hook);
+    const size_t diag = fsctl.find("switch_fsctl_failed(vp, cmd, data, error, ctx);", ioctl);
+    ASSERT_NE(copyin, std::string::npos);
+    ASSERT_NE(reject, std::string::npos);
+    ASSERT_NE(hook, std::string::npos);
+    ASSERT_NE(ioctl, std::string::npos);
+    ASSERT_NE(diag, std::string::npos);
+    EXPECT_LT(copyin, reject);
+    EXPECT_LT(reject, hook);
+    EXPECT_LT(hook, ioctl);
+    EXPECT_LT(ioctl, diag);
+}
+
+TEST(SwitchProtection, BackgroundAccessFcntlRunsAfterAuthorizationAndCopyinOnData)
+{
+    int error = -1;
+    EXPECT_TRUE(switch_protection_bg_access_decide(true, &error));
+    EXPECT_EQ(error, 0);
+
+    error = -1;
+    EXPECT_FALSE(switch_protection_bg_access_decide(false, &error));
+    EXPECT_EQ(error, -1);
+
+    const std::string source = Text(KERN_DESCRIP_12377);
+    const size_t start = source.find("\tcase F_ASSERT_BG_ACCESS:");
+    ASSERT_NE(start, std::string::npos);
+    const std::string body = source.substr(start, source.find("\tcase F_DIRLSEEK: {", start) - start);
+    const size_t platform = body.find("if (!csproc_get_platform_binary(p))");
+    const size_t isreg = body.find("if (!vnode_isreg(vp))");
+    const size_t auth =
+        body.find("vnode_authorize(vp, NULLVP, (KAUTH_VNODE_ACCESS | KAUTH_VNODE_READ_DATA), &context)");
+    const size_t copyin = body.find("copyin(argp, (caddr_t)&args, sizeof(args))");
+    const size_t assert_hook = body.find("if (!switch_protection_bg_access(vp, &error)) {", copyin);
+    const size_t assert_ioctl = body.find("VNOP_IOCTL(vp, F_ASSERT_BG_ACCESS,", assert_hook);
+    const size_t release_hook = body.find("if (!switch_protection_bg_access(vp, &error)) {", assert_ioctl);
+    const size_t release_ioctl = body.find("VNOP_IOCTL(vp, F_RELEASE_BG_ACCESS,", release_hook);
+    ASSERT_NE(platform, std::string::npos);
+    ASSERT_NE(isreg, std::string::npos);
+    ASSERT_NE(auth, std::string::npos);
+    ASSERT_NE(copyin, std::string::npos);
+    ASSERT_NE(assert_hook, std::string::npos);
+    ASSERT_NE(assert_ioctl, std::string::npos);
+    ASSERT_NE(release_hook, std::string::npos);
+    ASSERT_NE(release_ioctl, std::string::npos);
+    EXPECT_LT(platform, isreg);
+    EXPECT_LT(isreg, auth);
+    EXPECT_LT(auth, copyin);
+    EXPECT_LT(copyin, assert_hook);
+    EXPECT_LT(assert_hook, assert_ioctl);
+    EXPECT_LT(assert_ioctl, release_hook);
+    EXPECT_LT(release_hook, release_ioctl);
 }
 
 }  // namespace

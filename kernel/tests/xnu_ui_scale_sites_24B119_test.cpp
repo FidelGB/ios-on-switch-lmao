@@ -608,7 +608,7 @@ TEST(XnuUiScaleSites24B119, TableReloadUsesEffectiveFocusAndKeepsItsResetAndDrag
     EXPECT_TRUE(site->every_scale);
     ASSERT_EQ(site->edits, 2u);
     EXPECT_EQ(site->slot, 3u);
-    EXPECT_EQ(switch_ui_scale_sites::TextSlots("../xnu-12377.121.6/osfmk/vm/vm_shared_region.c"), 4u);
+    EXPECT_EQ(switch_ui_scale_sites::TextSlots("../xnu-12377.121.6/osfmk/vm/vm_shared_region.c"), 5u);
     EXPECT_EQ(switch_ui_scale_sites::TextSlots("../xnu-10063.141.1/osfmk/vm/vm_shared_region.c"), 5u);
     const switch_us_edit &first = site->edit[0], &second = site->edit[1];
     EXPECT_EQ(AddressOf(*site, first, 0), 0x184c56508u);
@@ -647,6 +647,70 @@ TEST(XnuUiScaleSites24B119, TableReloadUsesEffectiveFocusAndKeepsItsResetAndDrag
     EXPECT_EQ(BranchTarget(AddressOf(*site, second, 28), Word(second.stock + 28)), 0x188053c80u);
 }
 
+TEST(XnuUiScaleSites24B119, KeyboardLayoutClassUsesSmallPadForIPadBelow730AndKeepsIPhoneCompact)
+{
+    const switch_us_site *site = Named("UIKitCore iPad keyboard layout class below 730 points");
+    ASSERT_NE(site, nullptr);
+    EXPECT_TRUE(site->every_scale);
+    EXPECT_EQ(site->slot, 4u);
+    ASSERT_EQ(site->edits, 2u);
+    EXPECT_EQ(site->page_vmaddr, 0x184aa4000u);
+    EXPECT_EQ(site->page_fileoff, 0x46a4000u);
+    EXPECT_EQ(site->chunk_offset, 0u);
+
+    const switch_us_edit &idiom_branch = site->edit[0], &width_branch = site->edit[1];
+    EXPECT_EQ(idiom_branch.kind, SWITCH_US_FIXED);
+    EXPECT_EQ(width_branch.kind, SWITCH_US_FIXED);
+    EXPECT_EQ(AddressOf(*site, idiom_branch, 0), 0x184aa47b4u);
+    EXPECT_EQ(AddressOf(*site, width_branch, 0), 0x184aa47f8u);
+    ASSERT_EQ(idiom_branch.length, 16u);
+    ASSERT_EQ(idiom_branch.at, 8u);
+    ASSERT_EQ(idiom_branch.size, 4u);
+    ASSERT_EQ(width_branch.length, 16u);
+    ASSERT_EQ(width_branch.at, 12u);
+    ASSERT_EQ(width_branch.size, 4u);
+
+    // Edit 0: mov x0, x19; bl idiom; cbz x0, 0x184aa47d0; mov x0, x19 -> cbz x0, 0x184aa4784 (returns 2)
+    EXPECT_EQ(Word(idiom_branch.stock), 0xaa1303e0u);
+    EXPECT_EQ(Word(idiom_branch.stock + 4) >> 26, 0x25u);
+    EXPECT_EQ(Word(idiom_branch.stock + 8) & 0xff00001fu, 0xb4000000u);
+    EXPECT_EQ(BranchTarget(AddressOf(*site, idiom_branch, 8), Word(idiom_branch.stock + 8)), 0x184aa47d0u);
+    EXPECT_EQ(Word(idiom_branch.stock + 12), 0xaa1303e0u);
+    EXPECT_EQ(Word(idiom_branch.patched) & 0xff00001fu, 0xb4000000u);
+    EXPECT_EQ(BranchTarget(AddressOf(*site, idiom_branch, 8), Word(idiom_branch.patched)), 0x184aa4784u);
+
+    // Edit 1: adrp x8; ldr d0, [x8, #0xf18] (730.0); fcmp d9, d0; b.mi 0x184aa4784 -> nop (falls through to < 815 -> 4)
+    EXPECT_EQ(Word(width_branch.stock + 8), 0x1e602120u);
+    EXPECT_EQ(Word(width_branch.stock + 12) & 0xff00001fu, 0x54000004u);
+    EXPECT_EQ(BranchTarget(AddressOf(*site, width_branch, 12), Word(width_branch.stock + 12)), 0x184aa4784u);
+    EXPECT_EQ(Word(width_branch.patched), 0xd503201fu);
+
+    auto layout_class = [](int idiom, double min_side, bool patched) -> int {
+        if (idiom == 0 && patched) {
+            return 2;
+        }
+        if (idiom != 0 && idiom != 1) {
+            return 0;
+        }
+        if (!patched && min_side < 730.0) {
+            return 2;
+        }
+        if (min_side < 815.0) {
+            return 4;
+        }
+        return 8;
+    };
+    for (const char *name : {"1", "1.25", "1.6"}) {
+        const switch_ui_scale *scale = switch_ui_scale_named(name);
+        ASSERT_NE(scale, nullptr);
+        const double min_side = 720.0 * scale->den / scale->num;
+        EXPECT_EQ(layout_class(1, min_side, false), 2) << name;
+        EXPECT_EQ(layout_class(1, min_side, true), 4) << name;
+        EXPECT_EQ(layout_class(0, min_side, true), 2) << name;
+    }
+    EXPECT_EQ(layout_class(1, 834.0, true), layout_class(1, 834.0, false));
+}
+
 TEST(XnuUiScaleSites24B119, OnlyHardwareAndCompatibilitySitesApplyAtScaleOne)
 {
     for (size_t i = 0; i < kCache.count; i++) {
@@ -660,6 +724,7 @@ TEST(XnuUiScaleSites24B119, OnlyHardwareAndCompatibilitySitesApplyAtScaleOne)
                                  name == "SpringBoard iPad native canvas selection" ||
                                  name == "SpringBoard iPad native canvas eligibility" ||
                                  name == "UIKitCore table reload focus request only when effective focus is allowed" ||
+                                 name == "UIKitCore iPad keyboard layout class below 730 points" ||
                                  name == "CoreMotion motion capabilities of J181 without its motion coprocessor";
         EXPECT_EQ(kCache.sites[i].every_scale, every_scale) << name;
     }

@@ -13820,6 +13820,9 @@ unlock:
 			error = EINVAL;
 			goto outdrop;
 		}
+		if (switch_protection_fsctl(vp, cmd, data, &error)) {
+			break;
+		}
 		/* Invoke the filesystem-specific code */
 		error = VNOP_IOCTL(vp, cmd, data, (int)options, ctx);
 		switch_fsctl_failed(vp, cmd, data, error, ctx);

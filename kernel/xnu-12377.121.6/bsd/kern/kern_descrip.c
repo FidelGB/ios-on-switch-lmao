@@ -5407,10 +5407,14 @@ dropboth:
 				goto outdrop;
 			}
 
-			error = VNOP_IOCTL(vp, F_ASSERT_BG_ACCESS, (caddr_t)&args, 0, &context);
+			if (!switch_protection_bg_access(vp, &error)) {
+				error = VNOP_IOCTL(vp, F_ASSERT_BG_ACCESS, (caddr_t)&args, 0, &context);
+			}
 		} else {
 			// cmd == F_RELEASE_BG_ACCESS
-			error = VNOP_IOCTL(vp, F_RELEASE_BG_ACCESS, (caddr_t)NULL, 0, &context);
+			if (!switch_protection_bg_access(vp, &error)) {
+				error = VNOP_IOCTL(vp, F_RELEASE_BG_ACCESS, (caddr_t)NULL, 0, &context);
+			}
 		}
 
 		vnode_put(vp);

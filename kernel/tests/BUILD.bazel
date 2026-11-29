@@ -1196,6 +1196,12 @@ host_test(
 )
 
 copy_file(
+    name = "switch_protection_header",
+    src = "//kernel/switch:include/switch/protection.h",
+    out = "switch/protection.h",
+)
+
+copy_file(
     name = "switch_protection_rules",
     src = "//kernel/switch:include/switch/protection_rules.h",
     out = "switch/protection_rules.h",
@@ -1204,6 +1210,7 @@ copy_file(
 host_test(
     name = "switch_protection_test",
     srcs = [
+        "switch/protection.h",
         "switch/protection_rules.h",
         "switch_protection_test.cpp",
     ],
@@ -2546,9 +2553,11 @@ host_test(
     data = [
         "//drivers/SwitchPower:SwitchPerfGovernor.cpp",
         "//kernel/xnu-10063.141.1/bsd:kern/kern_exec.c",
+        "//kernel/xnu-10063.141.1/osfmk:kern/sched_clutch.c",
         "//kernel/xnu-10063.141.1/osfmk:kern/thread_group.c",
         "//kernel/xnu-10063.141.1/osfmk:kern/work_interval.c",
         "//kernel/xnu-12377.121.6/bsd:kern/kern_exec.c",
+        "//kernel/xnu-12377.121.6/osfmk:kern/sched_clutch.c",
         "//kernel/xnu-12377.121.6/osfmk:kern/thread_group.c",
         "//kernel/xnu-12377.121.6/osfmk:kern/work_interval.c",
     ],

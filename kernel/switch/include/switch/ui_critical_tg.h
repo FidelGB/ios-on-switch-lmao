@@ -65,6 +65,48 @@ static inline uint32_t switch_ui_critical_promote_flags(uint32_t current_flags, 
     return add;
 }
 
+/*
+ * Without CLPC/sched_edge cluster steering on single-pset T210, sched_clutch
+ * otherwise ignores THREAD_GROUP_FLAGS_CRITICAL and lets UI-critical coalitions
+ * drop to interactivity score 0 behind freshly woken boot daemons.
+ */
+static inline uint8_t switch_ui_critical_interactivity_floor(uint32_t tg_flags, uint32_t critical_flag, int bucket,
+                                                             int fg_bucket, int in_bucket, int df_bucket,
+                                                             uint8_t interactive_pri, uint8_t score)
+{
+    if ((tg_flags & critical_flag) == 0u || bucket > df_bucket) {
+        return score;
+    }
+    uint8_t floor = score;
+    if (bucket == fg_bucket || bucket == in_bucket) {
+        const uint32_t max_score = (uint32_t)interactive_pri * 2u;
+        floor = max_score > UINT8_MAX ? UINT8_MAX : (uint8_t)max_score;
+    } else if (bucket == df_bucket) {
+        floor = interactive_pri;
+    }
+    return score < floor ? floor : score;
+}
+
+/*
+ * Bound the bucket_load term in clutch starvation ageout so dozens of runnable
+ * boot buckets on a 4-core CPU cannot stretch each ageout step past ~200 ms.
+ */
+static inline int switch_sched_clutch_ageout_load(int bucket_load, int cpu_count)
+{
+    if (bucket_load <= 0) {
+        return 0;
+    }
+    const int max_load = cpu_count > 0 ? cpu_count * 2 : 2;
+    return bucket_load > max_load ? max_load : bucket_load;
+}
+
+static inline uint64_t switch_sched_clutch_interactivity_delta(uint64_t pending_delta, uint64_t thread_quantum,
+                                                               int bucket_load, int cpu_count)
+{
+    const int effective_load = switch_sched_clutch_ageout_load(bucket_load, cpu_count);
+    return pending_delta + ((uint64_t)effective_load * thread_quantum);
+}
+
 #ifdef __cplusplus
 }
 #endif

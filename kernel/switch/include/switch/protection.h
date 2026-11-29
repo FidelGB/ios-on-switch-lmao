@@ -96,6 +96,39 @@ int switch_protection_listxattr(struct vnode *vp, struct uio *uio, size_t *size,
 /* O_DP_GETRAWENCRYPTED on the Data volume: clear FENCRYPTED since there are no per-file keys on disk. */
 int switch_protection_open_mode(struct vnode *vp, int fmode);
 
+#define SWITCH_APFSIOC_VOLUME_CLASSKB_OP        0x80284a5au
+#define SWITCH_APFSIOC_CLASSKB_OP_WAIT_LOCKED   4u
+#define SWITCH_APFSIOC_CLASSKB_OP_WAIT_UNLOCKED 5u
+
+static inline bool switch_protection_fsctl_decide(bool on_data, unsigned long cmd, bool has_data, uint32_t op,
+                                                  int enotsup, int einval, int *error)
+{
+    if (!on_data || cmd != SWITCH_APFSIOC_VOLUME_CLASSKB_OP) {
+        return false;
+    }
+    if (!has_data) {
+        *error = einval;
+        return true;
+    }
+    *error = op == SWITCH_APFSIOC_CLASSKB_OP_WAIT_UNLOCKED ? 0 : enotsup;
+    return true;
+}
+
+static inline bool switch_protection_bg_access_decide(bool on_data, int *error)
+{
+    if (!on_data) {
+        return false;
+    }
+    *error = 0;
+    return true;
+}
+
+/* APFSIOC_VOLUME_CLASSKB_OP ('J' 90) on the Data volume: unlocked immediately, lock waits unsupported. */
+bool switch_protection_fsctl(struct vnode *vp, unsigned long cmd, const void *data, int *error);
+
+/* F_ASSERT_BG_ACCESS / F_RELEASE_BG_ACCESS on the Data volume after platform-binary, regular-file and read checks. */
+bool switch_protection_bg_access(struct vnode *vp, int *error);
+
 __END_DECLS
 
 #endif /* SWITCH_PROTECTION_H */

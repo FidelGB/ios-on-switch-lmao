@@ -83,6 +83,48 @@ TEST(SwitchUiCriticalTg, PromotionPreservesExclusiveFlagInvariants)
     }
 }
 
+TEST(SwitchUiCriticalTg, CriticalInteractivityFloorProtectsUiBucketsOnly)
+{
+    constexpr int kFg = 1;
+    constexpr int kIn = 2;
+    constexpr int kDf = 3;
+    constexpr int kUt = 4;
+    constexpr int kBg = 5;
+    constexpr uint8_t kPri = 8;
+
+    for (const uint32_t flags : {kTgDefault, kTgEfficient, kTgApplication, kTgBestEffort, kTgStrictTimers}) {
+        for (const int bucket : {kFg, kIn, kDf, kUt, kBg}) {
+            EXPECT_EQ(switch_ui_critical_interactivity_floor(flags, kTgCritical, bucket, kFg, kIn, kDf, kPri, 0), 0u);
+            EXPECT_EQ(switch_ui_critical_interactivity_floor(flags, kTgCritical, bucket, kFg, kIn, kDf, kPri, 5), 5u);
+        }
+    }
+
+    const uint32_t critical = kTgCritical | kTgStrictTimers;
+    EXPECT_EQ(switch_ui_critical_interactivity_floor(critical, kTgCritical, kFg, kFg, kIn, kDf, kPri, 0), 16u);
+    EXPECT_EQ(switch_ui_critical_interactivity_floor(critical, kTgCritical, kIn, kFg, kIn, kDf, kPri, 4), 16u);
+    EXPECT_EQ(switch_ui_critical_interactivity_floor(critical, kTgCritical, kDf, kFg, kIn, kDf, kPri, 0), 8u);
+    EXPECT_EQ(switch_ui_critical_interactivity_floor(critical, kTgCritical, kDf, kFg, kIn, kDf, kPri, 12), 12u);
+    EXPECT_EQ(switch_ui_critical_interactivity_floor(critical, kTgCritical, kUt, kFg, kIn, kDf, kPri, 0), 0u);
+    EXPECT_EQ(switch_ui_critical_interactivity_floor(critical, kTgCritical, kBg, kFg, kIn, kDf, kPri, 0), 0u);
+    EXPECT_EQ(switch_ui_critical_interactivity_floor(critical, kTgCritical, kFg, kFg, kIn, kDf, 200, 0), 255u);
+}
+
+TEST(SwitchUiCriticalTg, ClutchAgeoutLoadCapsInteractivityDeltaUnderBootStorm)
+{
+    EXPECT_EQ(switch_sched_clutch_ageout_load(-3, 4), 0);
+    EXPECT_EQ(switch_sched_clutch_ageout_load(0, 4), 0);
+    EXPECT_EQ(switch_sched_clutch_ageout_load(1, 4), 1);
+    EXPECT_EQ(switch_sched_clutch_ageout_load(8, 4), 8);
+    EXPECT_EQ(switch_sched_clutch_ageout_load(95, 4), 8);
+    EXPECT_EQ(switch_sched_clutch_ageout_load(95, 0), 2);
+
+    // DF: 75 ms pending delta + 6 ms quantum; 95 boot buckets would stretch to 645 ms uncapped.
+    EXPECT_EQ(switch_sched_clutch_interactivity_delta(75000, 6000, 1, 4), 81000u);
+    EXPECT_EQ(switch_sched_clutch_interactivity_delta(75000, 6000, 8, 4), 123000u);
+    EXPECT_EQ(switch_sched_clutch_interactivity_delta(75000, 6000, 95, 4), 123000u);
+    EXPECT_LE(switch_sched_clutch_interactivity_delta(75000, 6000, 95, 4), 200000u);
+}
+
 TEST(SwitchUiCriticalTg, BothXnuTreesWireThreadGroupWorkIntervalAndExecHooks)
 {
     for (const char *tree : {"../xnu-10063.141.1", "../xnu-12377.121.6"}) {
@@ -107,6 +149,13 @@ TEST(SwitchUiCriticalTg, BothXnuTreesWireThreadGroupWorkIntervalAndExecHooks)
         const std::string exec = SourceText(std::string(tree) + "/bsd/kern/kern_exec.c");
         EXPECT_TRUE(CodeText(exec).has("switch_ui_critical_exec_path("));
         EXPECT_TRUE(CodeText(exec).has("switch_task_mark_ui_critical("));
+
+        const std::string clutch = SourceText(std::string(tree) + "/osfmk/kern/sched_clutch.c");
+        EXPECT_TRUE(CodeText(clutch).has("#include <switch/ui_critical_tg.h>"));
+        EXPECT_NE(clutch.find("switch_sched_clutch_interactivity_delta("), std::string::npos);
+        EXPECT_NE(clutch.find("switch_ui_critical_interactivity_floor("), std::string::npos);
+        const size_t first_ageout = clutch.find("switch_sched_clutch_interactivity_delta(");
+        EXPECT_NE(clutch.find("switch_sched_clutch_interactivity_delta(", first_ageout + 1), std::string::npos);
     }
 
     const std::string gov = SourceText("../../drivers/SwitchPower/SwitchPerfGovernor.cpp");

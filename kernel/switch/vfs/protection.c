@@ -23,6 +23,7 @@
 #include <sys/content_protection.h>
 #include <sys/cprotect.h>
 #include <sys/fcntl.h>
+#include <sys/ioccom.h>
 #include <sys/kauth.h>
 #include <sys/mount_internal.h>
 #include <sys/stat.h>
@@ -42,6 +43,7 @@ _Static_assert(SWITCH_PROTECTION_DIR_NONE == PROTECTION_CLASS_DIR_NONE, "class v
 _Static_assert(SWITCH_PROTECTION_C == PROTECTION_CLASS_C, "class values");
 _Static_assert(SWITCH_PROTECTION_D == PROTECTION_CLASS_D, "class values");
 _Static_assert(PROTECTION_CLASS_MAX <= 7, "class bits");
+_Static_assert(SWITCH_APFSIOC_VOLUME_CLASSKB_OP == _IOW('J', 90, char[40]), "classkb ioctl");
 
 #define SWITCH_PROTECTION_EPOCH                 "/private/var/Switch/protection-epoch"
 #define SWITCH_PROTECTION_CACHE_SIZE            2048u
@@ -816,4 +818,21 @@ int switch_protection_open_mode(vnode_t vp, int fmode)
         return fmode & ~FENCRYPTED;
     }
     return fmode;
+}
+
+bool switch_protection_fsctl(vnode_t vp, unsigned long cmd, const void *data, int *error)
+{
+    if (cmd != SWITCH_APFSIOC_VOLUME_CLASSKB_OP || !switch_protection_volume(vp)) {
+        return false;
+    }
+    uint32_t op = 0;
+    if (data != NULL) {
+        memcpy(&op, data, sizeof(op));
+    }
+    return switch_protection_fsctl_decide(true, cmd, data != NULL, op, ENOTSUP, EINVAL, error);
+}
+
+bool switch_protection_bg_access(vnode_t vp, int *error)
+{
+    return switch_protection_bg_access_decide(switch_protection_volume(vp), error);
 }

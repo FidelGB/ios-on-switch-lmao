@@ -54,6 +54,7 @@
 #include <kern/processor.h>
 #include <kern/sched_prim.h>
 #include <kern/sched_rt.h>
+#include <switch/ui_critical_tg.h>
 
 #if CONFIG_SCHED_EDGE
 #include <kern/sched_amp_common.h>
@@ -2549,12 +2550,16 @@ sched_clutch_bucket_group_pending_ageout(
 		 * this clutch bucket group's interactivity score, at least when the entire root
 		 * bucket is getting a large enough share of CPU.
 		 */
-		uint64_t interactivity_delta = sched_clutch_bucket_group_pending_delta[clutch_bucket_group->scbg_bucket] + (bucket_load * sched_clutch_thread_quantum[clutch_bucket_group->scbg_bucket]);
+		uint64_t interactivity_delta = switch_sched_clutch_interactivity_delta(
+		    sched_clutch_bucket_group_pending_delta[clutch_bucket_group->scbg_bucket],
+		    sched_clutch_thread_quantum[clutch_bucket_group->scbg_bucket],
+		    bucket_load, (int)processor_avail_count);
 		if (pending_delta < interactivity_delta) {
 		        os_atomic_rmw_loop_give_up();
 		}
-		cpu_usage_shift = (pending_delta / interactivity_delta);
-		new_pending_data.scct_timestamp = old_pending_ts + (cpu_usage_shift * interactivity_delta);
+		uint64_t shifts = pending_delta / interactivity_delta;
+		cpu_usage_shift = shifts > UINT8_MAX ? UINT8_MAX : (uint8_t)shifts;
+		new_pending_data.scct_timestamp = old_pending_ts + (shifts * interactivity_delta);
 		new_pending_data.scct_count = old_pending_data.scct_count;
 	});
 	return cpu_usage_shift;
@@ -2634,12 +2639,16 @@ sched_clutch_bucket_group_pending_ageout(
 	 * this clutch bucket group's interactivity score, at least when the entire root
 	 * bucket is getting a large enough share of CPU.
 	 */
-	uint64_t interactivity_delta = sched_clutch_bucket_group_pending_delta[clutch_bucket_group->scbg_bucket] + (bucket_load * sched_clutch_thread_quantum[clutch_bucket_group->scbg_bucket]);
+	uint64_t interactivity_delta = switch_sched_clutch_interactivity_delta(
+	    sched_clutch_bucket_group_pending_delta[clutch_bucket_group->scbg_bucket],
+	    sched_clutch_thread_quantum[clutch_bucket_group->scbg_bucket],
+	    bucket_load, (int)processor_avail_count);
 	if (pending_delta < interactivity_delta) {
 		return 0;
 	}
-	uint8_t cpu_usage_shift = (pending_delta / interactivity_delta);
-	clutch_bucket_group->scbg_pending_data.scct_timestamp = old_pending_ts + (cpu_usage_shift * interactivity_delta);
+	uint64_t shifts = pending_delta / interactivity_delta;
+	uint8_t cpu_usage_shift = shifts > UINT8_MAX ? UINT8_MAX : (uint8_t)shifts;
+	clutch_bucket_group->scbg_pending_data.scct_timestamp = old_pending_ts + (shifts * interactivity_delta);
 	return cpu_usage_shift;
 }
 
@@ -2663,6 +2672,12 @@ sched_clutch_bucket_group_interactivity_score_calculate(
 	/* Adjust CPU stats based on the calculated shift and to make sure only recent behavior is used */
 	sched_clutch_bucket_group_cpu_adjust(clutch_bucket_group, pending_intervals);
 	uint8_t interactivity_score = sched_clutch_interactivity_from_cpu_data(clutch_bucket_group);
+	struct thread_group *tg = clutch_bucket_group->scbg_clutch != NULL ? clutch_bucket_group->scbg_clutch->sc_tg : NULL;
+	uint32_t tg_flags = tg != NULL ? thread_group_get_flags(tg) : 0;
+	interactivity_score = switch_ui_critical_interactivity_floor(
+	    tg_flags, THREAD_GROUP_FLAGS_CRITICAL, clutch_bucket_group->scbg_bucket,
+	    TH_BUCKET_SHARE_FG, TH_BUCKET_SHARE_IN, TH_BUCKET_SHARE_DF,
+	    sched_clutch_bucket_group_interactive_pri, interactivity_score);
 	/* Write back any interactivity score update */
 #if CONFIG_SCHED_EDGE
 	sched_clutch_counter_time_t old_interactivity_data;
@@ -2677,14 +2692,20 @@ sched_clutch_bucket_group_interactivity_score_calculate(
 		        new_interactivity_data.scct_count = interactivity_score;
 		}
 	});
-	return (uint8_t)new_interactivity_data.scct_count;
+	return switch_ui_critical_interactivity_floor(
+	    tg_flags, THREAD_GROUP_FLAGS_CRITICAL, clutch_bucket_group->scbg_bucket,
+	    TH_BUCKET_SHARE_FG, TH_BUCKET_SHARE_IN, TH_BUCKET_SHARE_DF,
+	    sched_clutch_bucket_group_interactive_pri, (uint8_t)new_interactivity_data.scct_count);
 #else /* !CONFIG_SCHED_EDGE */
 	sched_clutch_hierarchy_locked_assert(&sched_boot_pset->pset_clutch_root);
 	if (timestamp > clutch_bucket_group->scbg_interactivity_data.scct_timestamp) {
 		clutch_bucket_group->scbg_interactivity_data.scct_count = interactivity_score;
 		clutch_bucket_group->scbg_interactivity_data.scct_timestamp = timestamp;
 	}
-	return (uint8_t)clutch_bucket_group->scbg_interactivity_data.scct_count;
+	return switch_ui_critical_interactivity_floor(
+	    tg_flags, THREAD_GROUP_FLAGS_CRITICAL, clutch_bucket_group->scbg_bucket,
+	    TH_BUCKET_SHARE_FG, TH_BUCKET_SHARE_IN, TH_BUCKET_SHARE_DF,
+	    sched_clutch_bucket_group_interactive_pri, (uint8_t)clutch_bucket_group->scbg_interactivity_data.scct_count);
 #endif /* !CONFIG_SCHED_EDGE */
 }
 
