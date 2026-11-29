@@ -33,15 +33,31 @@ def switch_a3_header(elf: bytes, binary: bytes, *, candidate: bool = False) -> s
     symbols = switch_a3_symbols(elf)
     begin = symbols['switch_a3_island_start']
     end = symbols['switch_a3_island_end']
-    maximum = 16384 if candidate else 8192
+    maximum = 45056 if candidate else 8192
     if begin != 0x20E7DC or not 0 < end - begin <= maximum or end & 3:
         raise ValueError('payload exceeds the pinned persistent island')
     if not 0 < len(binary) <= end - begin:
         raise ValueError('payload binary exceeds its reserved memory')
     names = ('heap_init', 'attach', 'rx_entry', 'state')
     if candidate:
-        names += ('tx_entry', 'tx_radio_status', 'pm_status_entry', 'channel_gate',
-                  'pm_prepare_entry', 'pm_submit_entry', 'pm_set_entry')
+        names += (
+            'tx_entry',
+            'tx_radio_status',
+            'pm_status_entry',
+            'channel_gate',
+            'pm_prepare_entry',
+            'pm_submit_entry',
+            'pm_set_entry',
+            'early_attach',
+            'auth_tx_hook',
+            'eapol_rx_hook',
+            'rsn_build_hook',
+            'rsn_calc_hook',
+            'rsn_parse_hook',
+            'chanim_close_guard',
+            'en0_pktfetch_hook',
+            'en0_rx_hook',
+        )
     entries = {name: symbols['switch_a3_' + name] & ~1 for name in names}
     if any(not begin <= value < end for value in entries.values()) or entries['state'] + 64 > end:
         raise ValueError('payload entry or state lies outside reserved memory')

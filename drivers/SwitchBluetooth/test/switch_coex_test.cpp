@@ -243,6 +243,13 @@ TEST_F(Coex, LeScanShapingWhileAwdlActive)
     Bytes shortCmd = {0x00, 0x40, 0x00};
     EXPECT_EQ(coex_le_scan_shape(1, 0x200b, shortCmd.data(), (uint32_t)shortCmd.size()), 0);
     EXPECT_EQ(coex_le_scan_shape(1, 0x200c, p75.data(), (uint32_t)p75.size()), 0);
+
+    EXPECT_EQ(coex_le_scan_should_clamp(0, 0), 0);
+    EXPECT_EQ(coex_le_scan_should_clamp(0, 5320), 0);
+    EXPECT_EQ(coex_le_scan_should_clamp(0, 2437), 1);
+    EXPECT_EQ(coex_le_scan_should_clamp(1, 0), 1);
+    EXPECT_EQ(coex_le_scan_should_clamp(1, 5320), 1);
+    EXPECT_EQ(coex_le_scan_should_clamp(1, 2437), 1);
 }
 
 // --- Bluetooth: classic scans --------------------------------------------------------------------------------------
@@ -400,6 +407,14 @@ TEST_F(Coex, Pm2SleepReturnAndPolicy)
     EXPECT_EQ(coex_pm(1, 1), 2u);
     EXPECT_EQ(coex_pm(1, 0), 0u);  // the firmware refused the sleep return: stay at PM 0
     EXPECT_EQ(coex_pm(0, 1), 0u);  // Bluetooth off
+    EXPECT_EQ(station_pm(0, 0, 0), 0u);
+    EXPECT_EQ(station_pm(0, 1, 0), 0u);
+    EXPECT_EQ(station_pm(1, 0, 0), 0u);
+    EXPECT_EQ(station_pm(1, 1, 0), 0u);
+    EXPECT_EQ(station_pm(0, 0, 1), 0u);
+    EXPECT_EQ(station_pm(0, 1, 1), 2u);
+    EXPECT_EQ(station_pm(1, 0, 1), 2u);
+    EXPECT_EQ(station_pm(1, 1, 1), 2u);
 }
 
 // The NVRAM's btcdyn_* as dctl_prof_t: version 1, flags 0x3, levels 99/0/22/24, hysteresis 5, mode 5, 0 mode switch
@@ -462,24 +477,31 @@ TEST_F(Coex, DynamicCoexistenceOffAndTdmWithLinks)
     EXPECT_FALSE(btc_profile_static(other.data(), 50));  // another version: left alone
     EXPECT_EQ(other[1], 3);
     EXPECT_FALSE(btc_profile_static(profile.data(), 40));  // short
-    EXPECT_EQ(coex_mode(0, 5), 5u);                        // no link: the firmware's own (hybrid)
-    EXPECT_EQ(coex_mode(1, 5), 1u);                        // a Joy-Con: full TDM
-    EXPECT_EQ(coex_mode(3, 5), 1u);                        // two Joy-Cons and the AirPods
+    EXPECT_EQ(coex_mode(0, 2437, 5), 5u);
+    EXPECT_EQ(coex_mode(1, 2437, 5), 1u);
+    EXPECT_EQ(coex_mode(3, 2412, 5), 1u);
+    EXPECT_EQ(coex_mode(1, 5320, 5), 5u);
+    EXPECT_EQ(coex_mode(3, 5745, 5), 5u);
+    EXPECT_EQ(coex_mode(2, 0, 5), 5u);
 }
 
 TEST_F(Coex, DynamicCoexistenceOnlyWithoutLinks)
 {
     const Bytes nvram = btcdynProfile();
-    Bytes idle(50, 0xAA), linked(50, 0xAA);
-    EXPECT_TRUE(btc_profile_for(nvram.data(), nvram.size(), 0, idle.data()));
-    EXPECT_EQ(idle, Bytes(nvram.begin(), nvram.begin() + 50));  // the NVRAM's, flags 0x3
-    EXPECT_TRUE(btc_profile_for(nvram.data(), nvram.size(), 2, linked.data()));
-    EXPECT_EQ(linked[1], 0);
-    linked[1] = nvram[1];
-    EXPECT_EQ(linked, idle);  // only the flags differ
+    Bytes idle(50, 0xAA), linked2g(50, 0xAA), linked5g(50, 0xAA), linkedUnassoc(50, 0xAA);
+    EXPECT_TRUE(btc_profile_for(nvram.data(), nvram.size(), 0, 2437, idle.data()));
+    EXPECT_EQ(idle, Bytes(nvram.begin(), nvram.begin() + 50));
+    EXPECT_TRUE(btc_profile_for(nvram.data(), nvram.size(), 2, 2437, linked2g.data()));
+    EXPECT_EQ(linked2g[1], 0);
+    linked2g[1] = nvram[1];
+    EXPECT_EQ(linked2g, idle);
+    EXPECT_TRUE(btc_profile_for(nvram.data(), nvram.size(), 2, 5320, linked5g.data()));
+    EXPECT_EQ(linked5g, idle);
+    EXPECT_TRUE(btc_profile_for(nvram.data(), nvram.size(), 2, 0, linkedUnassoc.data()));
+    EXPECT_EQ(linkedUnassoc, idle);
     Bytes other = cat(Bytes{2, 3}, Bytes(48, 0)), out(50, 0xAA);
-    EXPECT_FALSE(btc_profile_for(other.data(), other.size(), 1, out.data()));
-    EXPECT_FALSE(btc_profile_for(nvram.data(), 40, 1, out.data()));
+    EXPECT_FALSE(btc_profile_for(other.data(), other.size(), 1, 2437, out.data()));
+    EXPECT_FALSE(btc_profile_for(nvram.data(), 40, 1, 2437, out.data()));
     EXPECT_EQ(out, Bytes(50, 0xAA));
 }
 

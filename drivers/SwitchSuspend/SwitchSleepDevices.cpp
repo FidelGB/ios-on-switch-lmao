@@ -98,7 +98,12 @@ SwitchSleepWakeFlags switch_sleep_devices()
     const bool btWake = switch_bluetooth_suspend();
     switch_power_journal("SwitchSuspend: sleep bluetooth: %llu us", switch_ns_since(at) / 1000);
     tegra_apbdma_suspend();
-    switch_sleep_timed(SWITCH_STEP_SLEEP_WIFI, switch_wlan_suspend);
+    switch_sleep_mark(SWITCH_STEP_SLEEP_WIFI);
+    const uint64_t wifiAt = mach_absolute_time();
+    const bool wifiWake = switch_wlan_suspend();
+    const uint64_t wifiUs = switch_ns_since(wifiAt) / 1000;
+    switch_power_journal("SwitchSuspend: sleep wifi: %llu.%03llu ms%s", wifiUs / 1000, wifiUs % 1000,
+                         wifiWake ? " (WoWLAN armed)" : "");
     switch_sleep_timed(SWITCH_STEP_SLEEP_HOST1X,
                        tegra_nvdec_suspend);  // NVDEC, NVENC, VIC, NVJPG quiesced, then host1x
     switch_sleep_timed(SWITCH_STEP_SLEEP_AUDIO, switch_audio_suspend);
@@ -109,7 +114,7 @@ SwitchSleepWakeFlags switch_sleep_devices()
     });  // synchronous flush to Data while SD is still up
     switch_sleep_timed(SWITCH_STEP_SLEEP_RTC, switch_rtc_suspend);
     switch_sleep_timed(SWITCH_STEP_SLEEP_BATTERY, switch_battery_suspend);  // the gauge's alert: charge-zone edges only
-    return {btWake, false};
+    return {btWake, wifiWake};
 }
 
 void switch_sleep_storage()

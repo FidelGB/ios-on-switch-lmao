@@ -336,6 +336,7 @@ static void test_apple_discovery(void)
 {
     const uint8_t peer[6] = {2, 0, 0, 0, 0, 2};
     struct awdl_core *core = o_core(1, 1, "receiver", 1000000);
+
     const struct {
         const uint8_t *frame;
         size_t length;
@@ -346,6 +347,7 @@ static void test_apple_discovery(void)
         {switch_apple_psf, sizeof switch_apple_psf - 4, 1084690, AWDL_SUBTYPE_PSF, 6, 0x09d3},
         {switch_apple_mif, sizeof switch_apple_mif - 4, 1379390, AWDL_SUBTYPE_MIF, 38, 0x09e5},
     };
+
     for (size_t i = 0; i < sizeof recorded / sizeof recorded[0]; ++i) {
         struct awdl_af af;
         OCHECK(awdl_af_parse(recorded[i].frame, recorded[i].length - 1, &af) < 0);

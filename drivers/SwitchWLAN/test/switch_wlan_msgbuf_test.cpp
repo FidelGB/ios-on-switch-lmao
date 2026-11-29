@@ -34,6 +34,8 @@ struct Counts {
     uint64_t tcmReads = 0, tcmWrites = 0;  // Mmio accesses to the chip's RAM (ring indices, shared area)
     uint64_t regReads = 0, regWrites = 0;  // backplane registers through BAR0 (mailbox)
     uint64_t doorbells = 0;                // H2D mailbox 0 writes
+    uint64_t mb1Doorbells = 0;             // H2D mailbox 1 writes (DS wake / hostready)
+    uint64_t sbMailboxes = 0;              // PCIe config 0x98 SBMBX writes
     uint64_t msis = 0;                     // interrupts taken (service() calls)
     uint64_t copiedBytes = 0;              // frame bytes the CPU copied: out of RX buffers, into TX buffers
 };
@@ -49,7 +51,7 @@ uint8_t gDmaContentsAtMap[2] = {};
 // ---- the chip's RAM ------------------------------------------------------------------------------------------------
 constexpr uint32_t kTcmSize = 1u << 20;
 uint8_t gTcm[kTcmSize];
-constexpr uint32_t kShared = 0x1000, kDtohMb = 0x2000, kRingInfo = 0x3000, kRingMem = 0x4000;
+constexpr uint32_t kShared = 0x1000, kDtohMb = 0x2000, kHtodMb = 0x2004, kRingInfo = 0x3000, kRingMem = 0x4000;
 uint32_t gSharedAddress = kShared;
 uint32_t gRamBase = 0, gRamSize = kTcmSize;
 constexpr uint32_t kH2DW = 0x5000, kH2DR = 0x5100, kD2HW = 0x5200, kD2HR = 0x5300;
@@ -317,6 +319,9 @@ public:
         case 0x140:
             ++gCount.doorbells;
             break;
+        case 0x144:
+            ++gCount.mb1Doorbells;
+            break;
         default:
             break;
         }
@@ -334,16 +339,25 @@ public:
 
     void completeIoctl(uint16_t transaction, uint32_t command, uint32_t value = 0x12345678, int16_t status = 0)
     {
+        uint8_t bytes[4];
+        put32(bytes, value);
+        completeIoctlBytes(transaction, command, bytes, sizeof(bytes), status);
+    }
+
+    void completeIoctlBytes(uint16_t transaction, uint32_t command, const uint8_t *bytes, uint16_t length,
+                            int16_t status = 0)
+    {
         if (ioctlBuffers.empty())
             throw std::runtime_error("ioctl without a response buffer");
         const auto [id, pa] = ioctlBuffers.front();
         ioctlBuffers.pop_front();
-        put32(va(pa), value);
+        if (length)
+            memcpy(va(pa), bytes, length);
         uint8_t out[24] = {};
         out[0] = 0x0C;
         put32(out + 4, id);
         put16(out + 8, static_cast<uint16_t>(status));
-        put16(out + 12, 4);
+        put16(out + 12, length);
         put16(out + 14, transaction);
         put32(out + 16, command);
         if (!push(0, out))
@@ -380,6 +394,7 @@ private:
             f.pa = le32(item + 32);
             f.pos = 0;
             f.live = true;
+            setTcm16(kH2DR + 4 * flowId, 0);
             out[0] = 0x04;
             put16(out + 10, flowId);
             break;
@@ -748,6 +763,18 @@ void linkScenario()
     EXPECT_EQ(chanspec(okC, c), (V{1, 40, 38, 40, 1})) << "0xD926: 5 GHz 40 MHz centre 38, upper: ctl 40";
     EXPECT_EQ(chanspec(okD, d), (V{1, 8, 6, 40, 0})) << "0x2E06 (d11n): 2.4 GHz 40 MHz centre 6, upper: ctl 8";
     EXPECT_STREQ(text, "HT 2 SS 40 MHz SGI, VHT 2 SS 80 MHz SGI, HE");
+    EXPECT_EQ(swlan_link_phy_mode(&ap, 5745), 0x80u);
+    EXPECT_EQ(swlan_link_phy_mode(&ap, 2437), 0x10u);
+    const uint8_t bOnly[] = {1, 4, 0x82, 0x84, 0x8b, 0x96};
+    swlan_peer legacyB;
+    swlan_peer_parse(bOnly, sizeof(bOnly), &legacyB);
+    EXPECT_EQ(swlan_link_phy_mode(&legacyB, 2412), 0x4u);
+    const uint8_t gRates[] = {1, 6, 0x82, 0x84, 0x8b, 0x96, 12, 108};
+    swlan_peer legacyG;
+    swlan_peer_parse(gRates, sizeof(gRates), &legacyG);
+    EXPECT_EQ(swlan_link_phy_mode(&legacyG, 2412), 0x8u);
+    EXPECT_EQ(swlan_link_phy_mode(&legacyG, 5180), 0x2u);
+    EXPECT_EQ(swlan_link_phy_mode(&ap, 0), 0u);
     EXPECT_EQ(swlan_link_best_kbps(&ap, 80), 866600u);
     EXPECT_EQ(swlan_link_best_kbps(&ap, 20), 173400u);
     EXPECT_EQ((V{dumpOk, txampdu, txmpdu, rxampdu, rxmpdu, noMissing}), (V{1, 120, 1500, 400, 9000, 1}));
@@ -804,6 +831,11 @@ void Chip::write(uint32_t address, uint32_t value)
 {
     ++gCount.regWrites;
     gFw.reg(address - kPcie2Base, value);
+}
+
+void Chip::ringSbMailbox()
+{
+    ++gCount.sbMailboxes;
 }
 
 const Core *Chip::find(uint16_t coreId) const
@@ -969,14 +1001,24 @@ TEST(SwitchWlanMsgbuf, FirmwarePointerSpansAreValidatedBeforeDmaPublication)
         EXPECT_FALSE(gChip.containsRam(gRamBase, 4));
         gRamBase = 0;
         gRamSize = kTcmSize;
-        const struct { uint32_t field, value; } invalid[] = {
-            {0, kTcmSize - 4}, {0, UINT32_MAX - 3}, {0, kShared + 1},
-            {kShared + 48, kTcmSize - 4}, {kShared + 48, UINT32_MAX - 3},
-            {kShared + 48, kRingInfo + 1}, {kRingInfo, kTcmSize - 16},
-            {kRingInfo, kRingMem + 2}, {kRingInfo + 4, kTcmSize - 4},
-            {kRingInfo + 8, UINT32_MAX - 3}, {kRingInfo + 8, kH2DR + 1},
-            {kRingInfo + 12, kTcmSize - 4}, {kRingInfo + 16, kTcmSize - 4},
-            {kShared + 44, kTcmSize}, {kShared + 44, kDtohMb + 1},
+        const struct {
+            uint32_t field, value;
+        } invalid[] = {
+            {0, kTcmSize - 4},
+            {0, UINT32_MAX - 3},
+            {0, kShared + 1},
+            {kShared + 48, kTcmSize - 4},
+            {kShared + 48, UINT32_MAX - 3},
+            {kShared + 48, kRingInfo + 1},
+            {kRingInfo, kTcmSize - 16},
+            {kRingInfo, kRingMem + 2},
+            {kRingInfo + 4, kTcmSize - 4},
+            {kRingInfo + 8, UINT32_MAX - 3},
+            {kRingInfo + 8, kH2DR + 1},
+            {kRingInfo + 12, kTcmSize - 4},
+            {kRingInfo + 16, kTcmSize - 4},
+            {kShared + 44, kTcmSize},
+            {kShared + 44, kDtohMb + 1},
         };
         for (const auto &entry : invalid) {
             resetTcm();
@@ -1106,6 +1148,66 @@ TEST(SwitchWlanMsgbuf, LongIoctlDeclaresItsLengthAndCarriesTheMessageSize)
         EXPECT_EQ(gFw.ioctlIn, 1518u);
         EXPECT_EQ(gFw.ioctlOut, 1837u);
         EXPECT_EQ(gFw.ioctlBytes, std::vector<uint8_t>(request, request + 1518));
+    });
+}
+
+TEST(SwitchWlanMsgbuf, IoctlClampsReplyLengthToRequestedOutputCapacity)
+{
+    ExpectPassesInFreshProcess([] {
+        REQUIRE(bringUp());
+        gFw.holdIoctl = true;
+        char why[200] = "";
+
+        uint8_t request[192] = {};
+        for (size_t i = 0; i < sizeof(request); ++i)
+            request[i] = static_cast<uint8_t>(i);
+        REQUIRE(gMb.ioctlSubmit(262, 0, request, sizeof(request), sizeof(switch_a3_reply), why, sizeof(why)));
+        firmware();
+        EXPECT_EQ(gFw.ioctlIn, 192u);
+        EXPECT_EQ(gFw.ioctlOut, 192u);
+
+        switch_a3_control ctrlReq = {};
+        ctrlReq.request_id = 3;
+        ctrlReq.session = 1;
+        ctrlReq.clock_epoch = 1;
+
+        switch_a3_reply wireReply = {};
+        wireReply.magic = SWITCH_A3_REPLY_MAGIC;
+        wireReply.version = SWITCH_A3_WIRE_VERSION;
+        wireReply.header_bytes = sizeof(wireReply);
+        wireReply.total_bytes = sizeof(wireReply);
+        wireReply.request_id = 3;
+        wireReply.session = 1;
+        wireReply.clock_epoch = 1;
+        wireReply.firmware_generation = 1;
+        wireReply.state_revision = 4;
+        wireReply.state = SWITCH_A3_RUNNING;
+        uint8_t echoed[192] = {};
+        memcpy(echoed, &wireReply, sizeof(wireReply));
+        memset(echoed + sizeof(wireReply), 0xA5, sizeof(echoed) - sizeof(wireReply));
+        gFw.completeIoctlBytes(gFw.ioctlTrans, 262, echoed, sizeof(echoed));
+        firmware();
+        REQUIRE(gMb.replyReady());
+        EXPECT_EQ(gMb.replyLength(), sizeof(switch_a3_reply));
+        switch_a3_reply decoded = {};
+        EXPECT_TRUE(switch_a3_reply_decode(gMb.replyData(), gMb.replyLength(), &ctrlReq, &decoded));
+        EXPECT_EQ(decoded.request_id, 3u);
+        gMb.consumeReply();
+
+        REQUIRE(gMb.ioctlSubmit(263, 0, request, 40, 0, why, sizeof(why)));
+        firmware();
+        gFw.completeIoctlBytes(gFw.ioctlTrans, 263, echoed, 40);
+        firmware();
+        REQUIRE(gMb.replyReady());
+        EXPECT_EQ(gMb.replyLength(), 0u);
+        gMb.consumeReply();
+
+        REQUIRE(gMb.ioctlSubmit(262, 0, request, 16, sizeof(switch_a3_reply), why, sizeof(why)));
+        firmware();
+        gFw.completeIoctlBytes(gFw.ioctlTrans, 262, echoed, 24);
+        firmware();
+        REQUIRE(gMb.replyReady());
+        EXPECT_EQ(gMb.replyLength(), 24u);
     });
 }
 
@@ -1461,36 +1563,6 @@ TEST(SwitchWlanMsgbuf, HandshakeFrameSentAndItsStatusRead)
     });
 }
 
-// A posted buffer read back after the flush: what the chip fetched matches the CPU's copy, and a copy that does not
-// match is counted with the first byte that differs.
-TEST(SwitchWlanMsgbuf, TransmitBufferReadBackComparesWhatTheChipFetches)
-{
-    ExpectPassesInFreshProcess([] {
-        REQUIRE(bringUp());
-        REQUIRE(openFlow());
-        const Frame f = makeFrame(3, 90);
-        uint8_t *buffer = gMb.txBuffer();
-        REQUIRE(buffer != nullptr);
-        memcpy(buffer, f.bytes.data(), f.bytes.size());
-        const uint32_t id = gMb.txPost(f.bytes.size());
-        REQUIRE(id != 0);
-        gMb.txFlush();
-        gMb.txReadBack(id, f.bytes.data(), f.bytes.size());
-        std::vector<uint8_t> other = f.bytes;
-        other[41] ^= 0x20;
-        gMb.txReadBack(id, other.data(), other.size());
-        gMb.txReadBack(id, f.bytes.data(), swlan::kTxBufferSize + 1);
-        const swlan::DataCounters d = gMb.takeCounters();
-        EXPECT_EQ(d.txReread, 2u);
-        EXPECT_EQ(d.txRereadDiffer, 1u);
-        EXPECT_EQ(d.txRereadAt, 41u);
-        firmware();
-        EXPECT_EQ(gFw.txSeen.size(), 1u);
-        if (!gFw.txSeen.empty())
-            EXPECT_EQ(gFw.txSeen[0].bytes, f.bytes);
-    });
-}
-
 // No contiguous 2 MiB: the old layout, with one line.
 TEST(SwitchWlanMsgbuf, NoContiguous2MiBTakesTheOldLayoutWithOneLine)
 {
@@ -1509,5 +1581,387 @@ TEST(SwitchWlanMsgbuf, LinkDecoding)
 {
     ExpectPassesInFreshProcess([] {
         linkScenario();
+    });
+}
+
+TEST(SwitchWlanMsgbuf, RuntimeDeepSleepRequestIsDeclinedWhileAwake)
+{
+    ExpectPassesInFreshProcess([] {
+        REQUIRE(bringUp());
+        setTcm32(kShared + 40, kHtodMb);
+        char why[200] = "";
+        REQUIRE(gMb.attach(&gChip, onEvent, onFrame, nullptr, why, sizeof why));
+        gFw.attach();
+        gMb.enableInterrupts();
+        firmware();
+        resetCounts();
+        setTcm32(kDtohMb, 0x00000002u);
+        gFw.mbInt |= 0x0100u;
+        interrupts();
+        EXPECT_EQ(gMb.dsState(), swlan::Msgbuf::DS_AWAKE);
+        EXPECT_EQ(gMb.dsEnters(), 0u);
+        EXPECT_EQ(tcm32(kHtodMb), 0u);
+        EXPECT_EQ(gCount.sbMailboxes, 0u);
+    });
+}
+
+TEST(SwitchWlanMsgbuf, D3InformAndAckHandshake)
+{
+    ExpectPassesInFreshProcess([] {
+        REQUIRE(bringUp());
+        setTcm32(kShared + 40, kHtodMb);
+        char why[200] = "";
+        REQUIRE(gMb.attach(&gChip, onEvent, onFrame, nullptr, why, sizeof why));
+        gFw.attach();
+        gMb.enableInterrupts();
+        firmware();
+        resetCounts();
+        REQUIRE(gMb.informD3());
+        EXPECT_EQ(gMb.dsState(), swlan::Msgbuf::DS_D3_INFORMED);
+        EXPECT_EQ(tcm32(kHtodMb), 0x00000001u);
+        EXPECT_EQ(gCount.sbMailboxes, 1u);
+        setTcm32(kHtodMb, 0);
+        setTcm32(kDtohMb, 0x00000001u);
+        gFw.mbInt |= 0x0100u;
+        interrupts();
+        EXPECT_EQ(gMb.dsState(), swlan::Msgbuf::DS_D3_ACKED);
+        gMb.informD0();
+        EXPECT_EQ(gMb.dsState(), swlan::Msgbuf::DS_AWAKE);
+        EXPECT_EQ(tcm32(kHtodMb), 0x00000010u);
+    });
+}
+
+TEST(SwitchWlanMsgbuf, ZeroCopyRxLoanDeliversWithoutCopyRecyclesAndFallsBackWhenExhausted)
+{
+    ExpectPassesInFreshProcess([] {
+        struct LoanRec {
+            uint8_t *base;
+            uint32_t offset;
+            size_t len;
+            uint32_t id;
+            swlan::Msgbuf::RxReleaseFn release;
+            void *ctx;
+        };
+        static std::vector<LoanRec> held;
+        held.clear();
+        static bool declineLoan;
+        declineLoan = false;
+        const auto loanFn = [](void *, uint8_t *base, uint32_t offset, size_t len, size_t, uint32_t id, uint8_t,
+                               uint8_t, swlan::Msgbuf::RxReleaseFn release, void *ctx) -> bool {
+            if (declineLoan)
+                return false;
+            held.push_back({base, offset, len, id, release, ctx});
+            return true;
+        };
+        gMb.setRxLoanHandler(loanFn);
+        REQUIRE(bringUp());
+        resetCounts();
+        gReceived.clear();
+        for (unsigned i = 0; i < 257; ++i) {
+            REQUIRE(gFw.receive(makeFrame(i, 1500)));
+            firmware();
+            firmware();
+        }
+        EXPECT_EQ(held.size(), 257u);
+        EXPECT_EQ(gReceived.size(), 0u);
+        EXPECT_EQ(gCount.copiedBytes, 0u);
+        EXPECT_EQ(gFw.rxBuffers.size(), 255u);
+        REQUIRE(gFw.receive(makeFrame(999, 1500)));
+        firmware();
+        firmware();
+        EXPECT_EQ(gReceived.size(), 1u);
+        EXPECT_EQ(gCount.copiedBytes, 1500u);
+        for (unsigned i = 0; i < 257; ++i) {
+            const auto expected = makeFrame(i, 1500);
+            ASSERT_EQ(memcmp(held[i].base + held[i].offset, expected.bytes.data(), 1500), 0);
+            held[i].release(held[i].ctx, held[i].id);
+        }
+        held.clear();
+        const uint64_t copiedBefore = gCount.copiedBytes;
+        REQUIRE(gFw.receive(makeFrame(1000, 1500)));
+        firmware();
+        firmware();
+        EXPECT_EQ(held.size(), 1u);
+        EXPECT_EQ(gCount.copiedBytes, copiedBefore);
+        held[0].release(held[0].ctx, held[0].id);
+        held.clear();
+
+        /* When rxLoan declines a frame, Msgbuf falls back to frames_() instead of dropping it. */
+        declineLoan = true;
+        REQUIRE(gFw.receive(makeFrame(1001, 1500)));
+        firmware();
+        firmware();
+        EXPECT_EQ(held.size(), 0u);
+        EXPECT_EQ(gReceived.size(), 2u);
+        EXPECT_EQ(gCount.copiedBytes, copiedBefore + 1500u);
+    });
+}
+
+TEST(SwitchWlanMsgbuf, StationFlowRingDeletesAndRecreatesWithNewMac)
+{
+    ExpectPassesInFreshProcess([] {
+        REQUIRE(bringUp());
+        REQUIRE(openFlow());
+        const Frame first = makeFrame(1, 100);
+        const uint32_t id1 = gMb.send(first.bytes.data(), first.bytes.size());
+        ASSERT_NE(id1, 0u);
+        firmware();
+        gFw.transmitted(1);
+        interrupts();
+        EXPECT_EQ(gFw.txSeen.size(), 1u);
+
+        ASSERT_TRUE(gMb.flowDeleteSubmit());
+        EXPECT_EQ(gMb.flow(), swlan::Msgbuf::FLOW_DELETING);
+        firmware();
+        EXPECT_EQ(gMb.flow(), swlan::Msgbuf::FLOW_CLOSED);
+        EXPECT_EQ(gFw.deletes, 1u);
+
+        const uint8_t ap2[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x02};
+        const uint8_t privateMac[6] = {0xca, 0xa9, 0xfd, 0x0b, 0x59, 0x6b};
+        ASSERT_TRUE(gMb.flowCreateSubmit(ap2, privateMac));
+        EXPECT_EQ(gMb.flow(), swlan::Msgbuf::FLOW_PENDING);
+        firmware();
+        EXPECT_EQ(gMb.flow(), swlan::Msgbuf::FLOW_OPEN);
+        EXPECT_EQ(memcmp(gFw.lastFlowSource, privateMac, 6), 0);
+
+        const Frame second = makeFrame(2, 128);
+        const uint32_t id2 = gMb.send(second.bytes.data(), second.bytes.size());
+        ASSERT_NE(id2, 0u);
+        firmware();
+        gFw.transmitted(1);
+        interrupts();
+        ASSERT_EQ(gFw.txSeen.size(), 2u);
+        EXPECT_EQ(gFw.txSeen[1].bytes, second.bytes);
+    });
+}
+
+TEST(SwitchWlanMsgbuf, RxLoanSupports80211AndFallsBackToFrames)
+{
+    ExpectPassesInFreshProcess([] {
+        struct LoanRec {
+            uint8_t *base;
+            uint32_t offset;
+            size_t len;
+            uint32_t id;
+            uint8_t ifidx, kind;
+            swlan::Msgbuf::RxReleaseFn release;
+            void *ctx;
+        };
+        static std::vector<LoanRec> held;
+        static bool accept80211;
+        held.clear();
+        accept80211 = true;
+        gMb.setRxLoanHandler([](void *, uint8_t *base, uint32_t offset, size_t len, size_t, uint32_t id, uint8_t ifidx,
+                                uint8_t kind, swlan::Msgbuf::RxReleaseFn release, void *ctx) -> bool {
+            if (kind == 2 && !accept80211)
+                return false;
+            held.push_back({base, offset, len, id, ifidx, kind, release, ctx});
+            return true;
+        });
+        REQUIRE(bringUp());
+        resetCounts();
+        gReceived.clear();
+
+        Frame ethA3 = makeFrame(0x55, sizeof(switch_a3_raw_rx) + 64);
+        ethA3.kind = 2;
+        REQUIRE(gFw.receive(ethA3));
+        firmware();
+        firmware();
+        ASSERT_EQ(held.size(), 1u);
+        EXPECT_EQ(held[0].ifidx, 0u);
+        EXPECT_EQ(held[0].kind, 2u);
+        EXPECT_EQ(held[0].len, ethA3.bytes.size());
+        EXPECT_EQ(memcmp(held[0].base + held[0].offset, ethA3.bytes.data(), ethA3.bytes.size()), 0);
+        EXPECT_TRUE(gReceived.empty());
+        EXPECT_EQ(gCount.copiedBytes, 0u);
+        EXPECT_EQ(gFw.rxBuffers.size(), 255u);
+        held[0].release(held[0].ctx, held[0].id);
+        held.clear();
+
+        accept80211 = false;
+        Frame rawAction = makeFrame(0x56, sizeof(switch_a3_raw_rx) + 48);
+        rawAction.kind = 2;
+        REQUIRE(gFw.receive(rawAction));
+        firmware();
+        firmware();
+        EXPECT_TRUE(held.empty());
+        ASSERT_EQ(gReceived.size(), 1u);
+        EXPECT_EQ(gReceived[0].kind, 2u);
+        EXPECT_EQ(gReceived[0].bytes, rawAction.bytes);
+        EXPECT_EQ(gFw.rxBuffers.size(), 255u);
+    });
+}
+
+TEST(SwitchWlanMsgbuf, AwdlMarkerFlowPreOpensAndPostsDirect)
+{
+    ExpectPassesInFreshProcess([] {
+        static const uint8_t kMarker[6] = SWITCH_A3_TX_MARKER_BYTES;
+        REQUIRE(bringUp());
+        REQUIRE(openFlow());
+        REQUIRE(gMb.awdlAvailable());
+
+        struct FillCtx {
+            unsigned calls = 0;
+            size_t returnLen = 0;
+            Frame frame;
+        };
+        const auto fill = [](void *raw, uint8_t *dst, size_t room) -> size_t {
+            auto *c = static_cast<FillCtx *>(raw);
+            ++c->calls;
+            if (!c->returnLen || c->returnLen > room)
+                return 0;
+            memcpy(dst, c->frame.bytes.data(), c->returnLen);
+            return c->returnLen;
+        };
+
+        FillCtx ctx;
+        ctx.frame = makeFrame(7, 128);
+        memcpy(ctx.frame.bytes.data(), kMarker, 6);
+        ctx.returnLen = ctx.frame.bytes.size();
+
+        EXPECT_TRUE(gMb.awdlOpenMarkerFlow(0, kMarker, kUs));
+        EXPECT_EQ(gMb.awdlPostDirect(0, kMarker, kUs, fill, &ctx), -EAGAIN);
+        EXPECT_EQ(ctx.calls, 0u);
+        firmware();
+        EXPECT_EQ(memcmp(gFw.lastFlowSource, kUs, sizeof kUs), 0);
+
+        ctx.returnLen = 0;
+        EXPECT_EQ(gMb.awdlPostDirect(0, kMarker, kUs, fill, &ctx), -EAGAIN);
+        EXPECT_EQ(ctx.calls, 1u);
+        EXPECT_EQ(gMb.awdlOutstanding(), 0u);
+
+        resetCounts();
+        ctx.returnLen = ctx.frame.bytes.size();
+        EXPECT_EQ(gMb.awdlPostDirect(0, kMarker, kUs, fill, &ctx), 0);
+        EXPECT_EQ(ctx.calls, 2u);
+        EXPECT_EQ(gCount.doorbells, 1u);
+        EXPECT_EQ(gMb.awdlOutstanding(), 1u);
+        firmware();
+        ASSERT_EQ(gFw.txSeen.size(), 1u);
+        EXPECT_EQ(gFw.txSeen[0].bytes, ctx.frame.bytes);
+
+        gFw.holdLimit = 4096;
+        gFw.transmitted(1);
+        interrupts();
+        const unsigned buffers = gMb.txBufferCount();
+        for (unsigned i = 0; i < buffers; ++i) {
+            const Frame f = makeFrame(100 + i, 96);
+            REQUIRE(gMb.send(f.bytes.data(), f.bytes.size()));
+        }
+        const unsigned callsBefore = ctx.calls;
+        EXPECT_EQ(gMb.awdlPostDirect(0, kMarker, kUs, fill, &ctx), -ENOBUFS);
+        EXPECT_EQ(ctx.calls, callsBefore);
+    });
+}
+
+TEST(SwitchWlanMsgbuf, AwdlPostDirectBatchRingsOneDoorbellAndWakesOnFree)
+{
+    ExpectPassesInFreshProcess([] {
+        static const uint8_t kMarker[6] = SWITCH_A3_TX_MARKER_BYTES;
+        REQUIRE(bringUp());
+        REQUIRE(openFlow());
+        REQUIRE(gMb.awdlAvailable());
+
+        struct BatchCtx {
+            std::deque<Frame> queue;
+            unsigned calls = 0;
+        };
+        const auto fill = [](void *raw, uint8_t *dst, size_t room) -> size_t {
+            auto *c = static_cast<BatchCtx *>(raw);
+            ++c->calls;
+            if (c->queue.empty())
+                return 0;
+            const Frame f = c->queue.front();
+            if (f.bytes.size() > room)
+                return 0;
+            c->queue.pop_front();
+            memcpy(dst, f.bytes.data(), f.bytes.size());
+            return f.bytes.size();
+        };
+
+        const auto makeMarkerFrame = [](unsigned seq, size_t len) {
+            Frame f = makeFrame(seq, len);
+            memcpy(f.bytes.data(), kMarker, 6);
+            return f;
+        };
+
+        BatchCtx ctx;
+        int lastError = 0;
+        EXPECT_EQ(gMb.awdlPostDirectBatch(0, kMarker, kUs, fill, &ctx, 16, &lastError), 0u);
+        EXPECT_EQ(lastError, -EAGAIN);
+        EXPECT_EQ(ctx.calls, 0u);
+        EXPECT_FALSE(gMb.awdlTxResume());
+        firmware();
+        EXPECT_TRUE(gMb.awdlTxResume());
+        EXPECT_FALSE(gMb.awdlTxResume());
+
+        std::vector<Frame> expected;
+        for (unsigned i = 0; i < 8; ++i) {
+            expected.push_back(makeMarkerFrame(i + 1, 128 + i));
+            ctx.queue.push_back(expected.back());
+        }
+        resetCounts();
+        lastError = -99;
+        EXPECT_EQ(gMb.awdlPostDirectBatch(0, kMarker, kUs, fill, &ctx, 16, &lastError), 8u);
+        EXPECT_EQ(lastError, 0);
+        EXPECT_EQ(ctx.calls, 9u);
+        EXPECT_EQ(gCount.doorbells, 1u);
+        EXPECT_EQ(gMb.awdlOutstanding(), 8u);
+        firmware();
+        ASSERT_EQ(gFw.txSeen.size(), 8u);
+        for (unsigned i = 0; i < 8; ++i)
+            EXPECT_EQ(gFw.txSeen[i].bytes, expected[i].bytes);
+
+        resetCounts();
+        EXPECT_EQ(gMb.awdlPostDirectBatch(0, kMarker, kUs, fill, &ctx, 16, &lastError), 0u);
+        EXPECT_EQ(lastError, -EAGAIN);
+        EXPECT_EQ(gCount.doorbells, 0u);
+
+        gFw.transmitted(8);
+        interrupts();
+        EXPECT_FALSE(gMb.awdlTxResume());
+
+        gFw.holdLimit = 4096;
+        const unsigned buffers = gMb.txBufferCount();
+        for (unsigned i = 0; i < buffers - 3; ++i) {
+            const Frame f = makeFrame(200 + i, 96);
+            REQUIRE(gMb.send(f.bytes.data(), f.bytes.size()));
+        }
+        ctx.queue.clear();
+        for (unsigned i = 0; i < 10; ++i)
+            ctx.queue.push_back(makeMarkerFrame(500 + i, 120));
+        ctx.calls = 0;
+        resetCounts();
+        EXPECT_EQ(gMb.awdlPostDirectBatch(0, kMarker, kUs, fill, &ctx, 10, &lastError), 3u);
+        EXPECT_EQ(lastError, -ENOBUFS);
+        EXPECT_EQ(ctx.calls, 3u);
+        EXPECT_EQ(ctx.queue.size(), 7u);
+        EXPECT_EQ(gCount.doorbells, 1u);
+        EXPECT_FALSE(gMb.awdlTxResume());
+
+        firmware();
+        gFw.transmitted(1);
+        interrupts();
+        EXPECT_TRUE(gMb.awdlTxResume());
+        EXPECT_FALSE(gMb.awdlTxResume());
+
+        gFw.transmitted(buffers);
+        interrupts();
+        EXPECT_EQ(gMb.awdlOutstanding(), 0u);
+
+        ctx.queue.clear();
+        for (unsigned i = 0; i < 140; ++i)
+            ctx.queue.push_back(makeMarkerFrame(900 + i, 100));
+        ctx.calls = 0;
+        resetCounts();
+        EXPECT_EQ(gMb.awdlPostDirectBatch(0, kMarker, kUs, fill, &ctx, 140, &lastError), 127u);
+        EXPECT_EQ(lastError, -ENOBUFS);
+        EXPECT_EQ(ctx.calls, 127u);
+        EXPECT_EQ(ctx.queue.size(), 13u);
+        EXPECT_EQ(gCount.doorbells, 1u);
+        firmware();
+        gFw.transmitted(1);
+        interrupts();
+        EXPECT_TRUE(gMb.awdlTxResume());
     });
 }

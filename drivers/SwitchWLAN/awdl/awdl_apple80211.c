@@ -280,7 +280,8 @@ static int switch_awdl_service_request(struct a80211_awdl *f, const void *data, 
     if (request.version != 1 || request.delete_request > 1 || request.data_len != length - sizeof request)
         return EINVAL;
     const uint8_t zero[6] = {0};
-    if (request.aw_offset || request.token || request.expect_fragmented_response || memcmp(request.peer, zero, sizeof zero))
+    if (request.aw_offset || request.token || request.expect_fragmented_response ||
+        memcmp(request.peer, zero, sizeof zero))
         return EOPNOTSUPP;
     if (!request.data_len) {
         if (!request.delete_request)
@@ -418,6 +419,8 @@ int a80211_awdl_request(struct a80211_awdl *f, int set, int32_t type, int32_t *v
             const uint32_t unique_bytes =
                 t.unique_id_length < sizeof t.unique_id ? t.unique_id_length : sizeof t.unique_id - 1;
             t.unique_id[unique_bytes] = 0;
+            const int is_peer =
+                (t.address[0] | t.address[1] | t.address[2] | t.address[3] | t.address[4] | t.address[5]) != 0;
             if (t.active) {
 #if defined(SWITCH_IPSW_KIND_24B119)
                 const int start = switch_awdl_request_activity(f, now);
@@ -425,12 +428,23 @@ int a80211_awdl_request(struct a80211_awdl *f, int set, int32_t type, int32_t *v
                     return start;
 #endif
                 f->traffic_registrations++;
-                if (f->traffic_registrations == 1)
-                    switch_awdl_core_set_traffic(f->core, 1, now);
+                // Wildcard registrations (e.g. catspolicy on 00:00:00:00:00:00) keep AWDL active
+                // without escalating off-channel airtime to the peer-traffic slot mask.
+                if (is_peer) {
+                    f->peer_traffic_registrations++;
+                    if (f->peer_traffic_registrations == 1)
+                        switch_awdl_core_set_traffic(f->core, 1, now);
+                }
             } else if (f->traffic_registrations) {
                 f->traffic_registrations--;
-                if (!f->traffic_registrations)
+                if (is_peer && f->peer_traffic_registrations) {
+                    f->peer_traffic_registrations--;
+                    if (!f->peer_traffic_registrations)
+                        switch_awdl_core_set_traffic(f->core, 0, now);
+                } else if (!f->traffic_registrations && f->peer_traffic_registrations) {
+                    f->peer_traffic_registrations = 0;
                     switch_awdl_core_set_traffic(f->core, 0, now);
+                }
 #if defined(SWITCH_IPSW_KIND_24B119)
                 switch_awdl_stop_if_idle(f, now);
 #endif
@@ -604,9 +618,13 @@ void a80211_awdl_peer(struct a80211_awdl *f, const uint8_t addr[6], int present,
 
 #if defined(SWITCH_IPSW_KIND_24B119)
 size_t switch_a80211_awdl_action_rx(void *out, size_t capacity, const uint8_t *frame, size_t length,
-                                   const struct awdl_rx_meta *meta)
+                                    const struct awdl_rx_meta *meta)
 {
-    enum { mac_header = 24, event_header = 72 };
+    enum {
+        mac_header = 24,
+        event_header = 72
+    };
+
     if (length < mac_header + 16 || length > AWDL_MAX_FRAME || capacity < event_header + length - mac_header)
         return 0;
     const struct awdl_chan channel = awdl_chan_of_freq(meta->freq_mhz);

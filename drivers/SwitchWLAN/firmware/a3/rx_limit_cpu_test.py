@@ -38,7 +38,7 @@ class ReceiveLimit(unittest.TestCase):
                     if len(fields) == 3:
                         symbols[fields[2]] = int(fields[0], 16)
                 results = switch_cpu.switch_run_arm(qemu, elf, path, symbols, switch_limit_results)
-                self.assertEqual(results, (0, 3 if candidate else 4, 4))
+                self.assertEqual(results, (0, 16 if candidate else 17, 17))
 
 
 if __name__ == '__main__':

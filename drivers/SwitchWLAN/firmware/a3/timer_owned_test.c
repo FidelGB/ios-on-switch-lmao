@@ -112,8 +112,8 @@ static uint32_t switch_test(unsigned scenario)
         }
         if (scenario >= 11) {
             switch_clock_error = -35;
-            SWITCH_REQUIRE(switch_a3_timer_arm_owned(&switch_timers[0], switch_wlc, 150, 2, 3,
-                                                     switch_callback, &switch_timers[0]) == -35);
+            SWITCH_REQUIRE(switch_a3_timer_arm_owned(&switch_timers[0], switch_wlc, 150, 2, 3, switch_callback,
+                                                     &switch_timers[0]) == -35);
             SWITCH_REQUIRE(switch_timers[0].fault == SWITCH_A3_FAULT_CLOCK_UNSTABLE);
         }
         return 0;

@@ -23,6 +23,8 @@ using SInt32 = int32_t;
 using IOReturn = int;
 using IOOptionBits = uint32_t;
 using errno_t = int;
+using caddr_t = char *;
+using u_int = unsigned int;
 
 constexpr IOReturn kIOReturnSuccess = 0;
 constexpr IOReturn kIOReturnNoResources = static_cast<IOReturn>(0xe00002be);
@@ -81,6 +83,10 @@ class IOWorkLoop;
 // ---- mbufs: a packet is a chain of buffers of kMbufRoom bytes, linked to the next packet by nextpkt ------------------
 struct mbuf {
     unsigned char room[2048];
+    unsigned char *ext = nullptr;
+    size_t extSize = 0;
+    void (*extFree)(caddr_t, u_int, caddr_t) = nullptr;
+    caddr_t extArg = nullptr;
     size_t lead = 0, len = 0;
     mbuf *next = nullptr, *nextpkt = nullptr;
     size_t pktlen = 0;
@@ -89,7 +95,8 @@ struct mbuf {
 using mbuf_t = mbuf *;
 
 enum {
-    MBUF_DONTWAIT = 1
+    MBUF_DONTWAIT = 1,
+    MBUF_TYPE_DATA = 1
 };
 
 inline size_t gMbufRoom = 2048;  // a buffer's size (the test makes it small to force chains)
@@ -111,14 +118,37 @@ inline errno_t mbuf_allocpacket(int, size_t length, unsigned *, mbuf_t *out)
     return 0;
 }
 
+inline errno_t mbuf_gethdr(int, int, mbuf_t *out)
+{
+    if (gMbufExhausted)
+        return 12;
+    *out = new mbuf;
+    ++gMbufLive;
+    return 0;
+}
+
+inline errno_t mbuf_attachcluster(int, int, mbuf_t *mbuf, caddr_t extbuf, void (*extfree)(caddr_t, u_int, caddr_t),
+                                  size_t extsize, caddr_t extarg)
+{
+    if (!mbuf || !*mbuf || !extbuf || !extfree || !extsize)
+        return 22;
+    (*mbuf)->ext = reinterpret_cast<unsigned char *>(extbuf);
+    (*mbuf)->extSize = extsize;
+    (*mbuf)->extFree = extfree;
+    (*mbuf)->extArg = extarg;
+    (*mbuf)->lead = 0;
+    (*mbuf)->len = 0;
+    return 0;
+}
+
 inline mbuf_t mbuf_next(mbuf_t m)
 {
     return m->next;
 }
 
-inline size_t mbuf_maxlen(mbuf_t)
+inline size_t mbuf_maxlen(mbuf_t m)
 {
-    return gMbufRoom;
+    return m->ext ? m->extSize : gMbufRoom;
 }
 
 inline size_t mbuf_leadingspace(mbuf_t m)
@@ -128,17 +158,18 @@ inline size_t mbuf_leadingspace(mbuf_t m)
 
 inline void *mbuf_datastart(mbuf_t m)
 {
-    return m->room;
+    return m->ext ? m->ext : m->room;
 }
 
 inline void *mbuf_data(mbuf_t m)
 {
-    return m->room + m->lead;
+    return (m->ext ? m->ext : m->room) + m->lead;
 }
 
 inline errno_t mbuf_setdata(mbuf_t m, void *data, size_t len)
 {
-    m->lead = static_cast<size_t>(static_cast<unsigned char *>(data) - m->room);
+    unsigned char *base = m->ext ? m->ext : m->room;
+    m->lead = static_cast<size_t>(static_cast<unsigned char *>(data) - base);
     m->len = len;
     return 0;
 }
@@ -173,6 +204,8 @@ inline void mbuf_freem(mbuf_t m)
 {
     while (m) {
         mbuf_t n = m->next;
+        if (m->extFree)
+            m->extFree(reinterpret_cast<caddr_t>(m->ext), static_cast<u_int>(m->extSize), m->extArg);
         delete m;
         --gMbufLive;
         m = n;
@@ -210,9 +243,30 @@ inline errno_t mbuf_copydata(mbuf_t m, size_t offset, size_t length, void *out)
 }
 
 // ---- the ifnet ------------------------------------------------------------------------------------------------------
+struct sockaddr {
+    uint8_t sa_len;
+    uint8_t sa_family;
+    char sa_data[14];
+};
+
+struct ifreq {
+    char ifr_name[16];
+
+    union {
+        struct sockaddr ifru_addr;
+        int ifru_intval;
+        uint32_t ifru_tcp_kao_max;
+    } ifr_ifru;
+};
+
+#define ifr_addr        ifr_ifru.ifru_addr
+#define ifr_intval      ifr_ifru.ifru_intval
+#define ifr_tcp_kao_max ifr_ifru.ifru_tcp_kao_max
+
 struct ifnet {
-    unsigned starts = 0, purges = 0;
+    unsigned starts = 0, purges = 0, lladdrSets = 0;
     uint32_t errorsOut = 0;
+    uint8_t lladdr[6] = {};
 };
 
 using ifnet_t = ifnet *;
@@ -226,6 +280,15 @@ inline errno_t ifnet_start(ifnet_t ifp)
 inline errno_t ifnet_purge(ifnet_t ifp)
 {
     ++ifp->purges;
+    return 0;
+}
+
+inline errno_t ifnet_set_lladdr(ifnet_t ifp, const void *lladdr, size_t len)
+{
+    if (!ifp || !lladdr || len != 6)
+        return 22;
+    memcpy(ifp->lladdr, lladdr, 6);
+    ++ifp->lladdrSets;
     return 0;
 }
 

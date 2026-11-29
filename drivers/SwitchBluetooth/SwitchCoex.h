@@ -83,6 +83,11 @@ enum {
     SWITCH_COEX_LE_MAX_INTERVAL = 0x4000u,
 };
 
+static inline bool switch_coex_le_scan_should_clamp(bool awdl_active, uint32_t infra_freq_mhz)
+{
+    return awdl_active || (infra_freq_mhz >= 2412u && infra_freq_mhz <= 2484u);
+}
+
 static inline bool switch_coex_le_scan_clamp(bool awdl_active, uint8_t type, uint16_t *interval, uint16_t *window)
 {
     if (!awdl_active || !interval || !window || !*interval || !*window)

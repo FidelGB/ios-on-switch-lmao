@@ -32,7 +32,7 @@ uint64_t switch_awdl_radio_clock_deadline(const struct switch_awdl_radio_clock *
 int switch_awdl_radio_clock_try_renew(struct switch_awdl_radio_clock *clock, uint64_t now_ns);
 void switch_awdl_radio_clock_clear(struct switch_awdl_radio_clock *clock);
 uint64_t switch_awdl_radio_clock_tolerance_us(uint32_t previous_uncertainty_ns, uint32_t uncertainty_ns,
-                                             uint64_t elapsed_ns);
+                                              uint64_t elapsed_ns);
 int switch_awdl_radio_clock_request_begin(struct switch_awdl_radio_clock_request *request, int independent);
 void switch_awdl_radio_clock_request_complete(struct switch_awdl_radio_clock_request *request, int error);
 

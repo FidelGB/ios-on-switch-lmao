@@ -10,10 +10,13 @@ lint_files()
 
 exports_files([
     "abi.h",
+    "awdl_fullmac_wire.h",
     "beacon.h",
     "diagnostic.h",
+    "en0_offload_wire.h",
     "fault.h",
     "image.h",
+    "sec_wire.h",
     "wire.h",
 ])
 
@@ -40,6 +43,7 @@ _PAYLOAD_SRCS = [
     "rx_symbols.S",
     "timer.c",
     "timer_symbols.S",
+    "util.c",
 ]
 
 _PAYLOAD_HDRS = [
@@ -54,6 +58,7 @@ _PAYLOAD_HDRS = [
     "rx.h",
     "rx_status.h",
     "timer.h",
+    "util.h",
     "wire.h",
 ]
 
@@ -75,29 +80,60 @@ switch_wlan_a3_payload(
 )
 
 _CANDIDATE_SRCS = [
+    "awdl_fullmac.c",
+    "awdl_fullmac_frame.c",
     "beacon.c",
     "candidate_control.c",
     "channel.c",
     "channel_gate.S",
     "channel_symbols.S",
+    "crypto_rom.c",
+    "crypto_symbols.S",
     "diagnostic.c",
+    "en0_offload.c",
+    "en0_offload_hooks.S",
+    "en0_offload_symbols.S",
     "excursion.c",
     "excursion_symbols.S",
+    "mfp.c",
+    "mfp_symbols.S",
+    "p256.c",
     "pm_status.S",
     "pm.S",
     "pm_symbols.S",
+    "reclaim.c",
+    "reclaim_symbols.S",
     "rom_candidate.c",
+    "sae.c",
     "scheduler.c",
+    "security.c",
+    "security_symbols.S",
+    "supplicant.c",
     "tx.S",
     "tx.c",
     "tx_timing.c",
     "tx_symbols.S",
+    "util_symbols.S",
+    "wowl.c",
 ]
 
 _CANDIDATE_HDRS = [
+    "awdl_fullmac.h",
+    "awdl_fullmac_internal.h",
+    "awdl_fullmac_wire.h",
     "channel.h",
+    "crypto_rom.h",
+    "en0_offload.h",
+    "en0_offload_wire.h",
     "excursion.h",
+    "mfp.h",
+    "p256.h",
+    "reclaim.h",
+    "sae.h",
     "scheduler.h",
+    "sec_wire.h",
+    "security.h",
+    "supplicant.h",
     "tx.h",
     "tx_timing.h",
 ]
@@ -110,11 +146,21 @@ _CANDIDATE_ROOTS = [
     "switch_a3_pm_set_entry",
     "switch_a3_tx_entry",
     "switch_a3_tx_radio_status",
+    "switch_a3_early_attach",
+    "switch_a3_auth_tx_hook",
+    "switch_a3_eapol_rx_hook",
+    "switch_a3_rsn_build_hook",
+    "switch_a3_rsn_calc_hook",
+    "switch_a3_rsn_parse_hook",
+    "switch_a3_chanim_close_guard",
+    "switch_a3_en0_pktfetch_hook",
+    "switch_a3_en0_rx_hook",
 ]
 
 _CANDIDATE_BASE = [source for source in _PAYLOAD_SRCS if source not in [
     "control.c",
     "rom.c",
+    "util.c",
 ]]
 
 switch_wlan_a3_payload(
@@ -258,6 +304,7 @@ switch_wlan_a3_test_image(
     srcs = [
         "rx.c",
         "clock.c",
+        "util.c",
         "rx.S",
         "rx_symbols.S",
     ],
@@ -270,6 +317,7 @@ switch_wlan_a3_test_image(
     srcs = [
         "rx.c",
         "clock.c",
+        "util.c",
         "rx.S",
         "rx_test.c",
         "rx_test_start.S",
@@ -277,6 +325,7 @@ switch_wlan_a3_test_image(
     hdrs = _TEST_HDRS + ["//drivers/SwitchWLAN/awdl/test:switch_apple_frames.h"],
     copts = _TEST_COPTS + [
         "-std=c11",
+        "-DSWITCH_A3_FULLMAC_AWDL=1",
         "-Wl,-Ttext=0x10000,--entry=switch_rx_test_start,--build-id=none",
     ],
 )
@@ -336,12 +385,14 @@ _CONTROL_TESTS = {
         "diagnostic.c",
         "candidate_control.c",
         "scheduler.c",
+        "util.c",
         "candidate_control_test.c",
     ],
     "scheduler_cpu": [
         "diagnostic.c",
         "scheduler.c",
         "timer.c",
+        "util.c",
         "scheduler_test.c",
     ],
     "timer_native_cpu": [
@@ -353,10 +404,63 @@ _CONTROL_TESTS = {
         "timer.c",
         "timer_owned_test.c",
     ],
+    "reclaim_cpu": [
+        "reclaim.c",
+        "reclaim_test.c",
+    ],
+    "p256_cpu": [
+        "p256.c",
+        "util.c",
+        "p256_test.c",
+    ],
+    "sae_cpu": [
+        "crypto_rom.c",
+        "crypto_test_stubs.c",
+        "p256.c",
+        "sae.c",
+        "util.c",
+        "sae_test.c",
+    ],
+    "supplicant_cpu": [
+        "crypto_rom.c",
+        "crypto_test_stubs.c",
+        "supplicant.c",
+        "util.c",
+        "supplicant_test.c",
+    ],
+    "mfp_cpu": [
+        "mfp.c",
+        "mfp_test.c",
+    ],
+    "security_cpu": [
+        "security.c",
+        "util.c",
+        "security_test.c",
+    ],
+    "awdl_fullmac_cpu": [
+        "awdl_fullmac.c",
+        "awdl_fullmac_frame.c",
+        "tx_timing.c",
+        "util.c",
+        "awdl_fullmac_test.c",
+    ],
+    "en0_offload_cpu": [
+        "en0_offload.c",
+        "en0_offload_hooks.S",
+        "util.c",
+        "en0_offload_test.c",
+    ],
 }
 
 _CONTROL_LINK_COPTS = {
-    "candidate_control_lto_cpu": ["-flto"],
+    "candidate_control_cpu": ["-DSWITCH_A3_FULLMAC_AWDL=1"],
+    "candidate_control_lto_cpu": [
+        "-flto",
+        "-DSWITCH_A3_FULLMAC_AWDL=1",
+    ],
+    "reclaim_cpu": [
+        "-Wl,--defsym=switch_a3_init_start=0x220000,--defsym=switch_a3_island_end=0x220400",
+    ],
     "timer_native_cpu": ["-Wl,--section-start=.switch_native_timeout=0x5444c"],
 }
 
@@ -429,6 +533,13 @@ py_test(
         ],
     )
     for image in [
+        "awdl_fullmac_cpu",
+        "mfp_cpu",
+        "p256_cpu",
+        "sae_cpu",
+        "security_cpu",
+        "supplicant_cpu",
+        "reclaim_cpu",
         "scheduler_cpu",
         "timer_native_cpu",
         "timer_owned_cpu",
@@ -484,6 +595,7 @@ switch_wlan_a3_test_image(
         "tx_symbols.S",
         "tx_timing.c",
         "clock.c",
+        "util.c",
         "rx_symbols.S",
         "tx_link_test.S",
     ],
@@ -503,6 +615,7 @@ switch_wlan_a3_test_image(
             "diagnostic.c",
             "tx.c",
             "rx.c",
+            "util.c",
             "tx.S",
             "tx_timing.c",
             "tx_test.c",
@@ -517,6 +630,7 @@ switch_wlan_a3_test_image(
             "-ffunction-sections",
             "-fdata-sections",
             "-DDEVELOPMENT=1",
+            "-DSWITCH_A3_FULLMAC_AWDL=1",
             "-Wl,-Ttext=0x10000,--entry=switch_tx_test_start,--build-id=none,--gc-sections",
         ],
     )
@@ -606,6 +720,7 @@ py_test(
         "pm_symbols.S",
         "pm_test.c",
         "pm_test_start.S",
+        "util.h",
         "wire.h",
         _FIRMWARE,
     ],
@@ -725,6 +840,7 @@ py_test(
         srcs = [
             "diagnostic.c",
             "rx.c",
+            "util.c",
             "rx_limit_test.c",
             "rx_limit_test_start.S",
         ],
@@ -763,6 +879,7 @@ py_test(
         name = "beacon_cpu" + suffix,
         srcs = [
             "beacon.c",
+            "util.c",
             "beacon_test.c",
             "beacon_test_start.S",
         ],
@@ -778,11 +895,58 @@ py_test(
 ]
 
 py_test(
+    name = "en0_offload_cpu_test",
+    srcs = [
+        "control_cpu_test.py",
+        "en0_offload_cpu_test.py",
+    ],
+    data = [
+        ":en0_offload_cpu_dev0",
+        ":en0_offload_cpu_dev1",
+        _FIRMWARE,
+    ],
+    tags = ["no-sandbox"],
+    deps = [
+        "//drivers/SwitchWLAN/firmware/tools:a3_cpu_harness",
+        "//drivers/SwitchWLAN/firmware/tools:arm_tools",
+    ],
+)
+
+py_test(
     name = "beacon_cpu_test",
     srcs = ["beacon_cpu_test.py"],
     data = [
         ":beacon_cpu",
         ":beacon_cpu_lto",
+    ],
+    tags = ["no-sandbox"],
+    deps = [
+        "//drivers/SwitchWLAN/firmware/tools:a3_cpu_harness",
+        "//drivers/SwitchWLAN/firmware/tools:arm_tools",
+    ],
+)
+
+switch_wlan_a3_test_image(
+    name = "reclaim_mpu_cpu",
+    srcs = [
+        "reclaim.c",
+        "reclaim_symbols.S",
+        "reclaim_mpu_test_start.S",
+    ],
+    hdrs = _TEST_HDRS,
+    copts = _TEST_COPTS + [
+        "-std=c11",
+        "-DDEVELOPMENT=1",
+        "-Wl,-Ttext=0x300000,--entry=switch_mpu_test_start,--build-id=none,--defsym=switch_a3_init_start=0x220000,--defsym=switch_a3_island_end=0x220400",
+    ],
+)
+
+py_test(
+    name = "reclaim_mpu_cpu_test",
+    srcs = ["reclaim_mpu_cpu_test.py"],
+    data = [
+        ":reclaim_mpu_cpu",
+        _FIRMWARE,
     ],
     tags = ["no-sandbox"],
     deps = [

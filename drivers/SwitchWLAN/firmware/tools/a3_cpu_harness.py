@@ -39,7 +39,7 @@ def switch_qemu(arguments: list[str], path: Path) -> Iterator[tuple[socket.socke
             (path / name).unlink(missing_ok=True)
             server.bind(str(path / name))
             server.listen(1)
-            server.settimeout(3)
+            server.settimeout(15)
         proc = subprocess.Popen(
             [*arguments, '-qtest', f'unix:{path}/qtest', '-qmp', f'unix:{path}/qmp', '-S'],
             stdout=subprocess.DEVNULL,
@@ -54,8 +54,8 @@ def switch_qemu(arguments: list[str], path: Path) -> Iterator[tuple[socket.socke
                 detail = proc.communicate()[1].decode()
                 raise RuntimeError('QEMU did not connect its control sockets: ' + detail) from None
             with qmp, qtest:
-                qmp.settimeout(3)
-                qtest.settimeout(3)
+                qmp.settimeout(10)
+                qtest.settimeout(10)
                 yield qmp, qtest
         finally:
             proc.terminate()

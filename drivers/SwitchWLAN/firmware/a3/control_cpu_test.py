@@ -12,26 +12,30 @@ from drivers.SwitchWLAN.firmware.tools.arm_tools import switch_tool
 
 
 def switch_control_results(
-    qmp: socket.socket, qtest: socket.socket, symbols: dict[str, int], count: int = 14
+    qmp: socket.socket, qtest: socket.socket, symbols: dict[str, int], count: int = 14, timeout_s: float = 0.5
 ) -> tuple[int, ...]:
     with qmp.makefile('rwb', buffering=0) as control, qtest.makefile('rwb', buffering=0) as memory:
         json.loads(control.readline())
         switch_cpu.switch_qmp_command(control, 'qmp_capabilities')
-        switch_cpu.switch_qmp_command(control, 'cont')
-        time.sleep(0.1)
-        switch_cpu.switch_qmp_command(control, 'stop')
-        results = switch_cpu.switch_read_words(memory, symbols['switch_control_test_results'], count)
-        if switch_cpu.switch_read_words(memory, symbols['switch_control_test_done'], 1) != (0x53574133,):
-            registers = switch_cpu.switch_qmp_command(
-                control, 'human-monitor-command', {'command-line': 'info registers'}
-            )
-            raise AssertionError(f'ARM control tests did not finish; results={results}; {registers}')
-        return results
+        deadline = time.monotonic() + timeout_s
+        while True:
+            switch_cpu.switch_qmp_command(control, 'cont')
+            time.sleep(0.05)
+            switch_cpu.switch_qmp_command(control, 'stop')
+            if switch_cpu.switch_read_words(memory, symbols['switch_control_test_done'], 1) == (0x53574133,):
+                return switch_cpu.switch_read_words(memory, symbols['switch_control_test_results'], count)
+            if time.monotonic() >= deadline:
+                results = switch_cpu.switch_read_words(memory, symbols['switch_control_test_results'], count)
+                registers = switch_cpu.switch_qmp_command(
+                    control, 'human-monitor-command', {'command-line': 'info registers'}
+                )
+                raise AssertionError(f'ARM control tests did not finish; results={results}; {registers}')
 
 
 class ControlCPU(unittest.TestCase):
     switch_image = 'control_cpu'
     switch_cases = 14
+    switch_timeout = 0.5
 
     def test_control_protocol_in_development_and_release(self):
         qemu, nm = switch_tool('qemu-system-arm'), switch_tool('arm-none-eabi-nm')
@@ -48,7 +52,11 @@ class ControlCPU(unittest.TestCase):
                     if len(fields) == 3:
                         symbols[fields[2]] = int(fields[0], 16)
                 results = switch_cpu.switch_run_arm(
-                    qemu, elf, path, symbols, functools.partial(switch_control_results, count=self.switch_cases)
+                    qemu,
+                    elf,
+                    path,
+                    symbols,
+                    functools.partial(switch_control_results, count=self.switch_cases, timeout_s=self.switch_timeout),
                 )
                 self.assertEqual(results, (0,) * self.switch_cases, f'failing control test line numbers: {results}')
 

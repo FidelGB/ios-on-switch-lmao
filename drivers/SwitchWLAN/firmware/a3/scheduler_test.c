@@ -22,7 +22,7 @@ static struct switch_a3_timer *switch_due;
 static struct switch_a3_excursion_request switch_request;
 static switch_a3_excursion_callback switch_callback;
 static void *switch_context;
-uint32_t switch_control_test_results[39];
+uint32_t switch_control_test_results[41];
 volatile uint32_t switch_control_test_done;
 
 #define SWITCH_REQUIRE(condition) \
@@ -43,6 +43,20 @@ void *memcpy(void *destination, const void *source, size_t bytes)
     for (size_t index = 0; index < bytes; ++index)
         ((uint8_t *)destination)[index] = ((const uint8_t *)source)[index];
     return destination;
+}
+
+static uint64_t switch_test_heap[128];
+static size_t switch_test_heap_used;
+
+void *switch_a3_malloc_zero(uint32_t length)
+{
+    const size_t words = (length + 7u) / 8u;
+    if (switch_test_heap_used + words > sizeof switch_test_heap / sizeof switch_test_heap[0])
+        return 0;
+    void *result = &switch_test_heap[switch_test_heap_used];
+    switch_test_heap_used += words;
+    memset(result, 0, length);
+    return result;
 }
 
 int switch_a3_clock_read(void *wlc, uint64_t *tsf)
@@ -185,7 +199,7 @@ uint32_t switch_a3_excursion_pending(void)
 
 #if DEVELOPMENT || DEBUG
 void switch_a3_control_record(uint16_t reason, int error, const struct switch_a3_owner *owner,
-                               const struct switch_a3_timer *timer, const uint64_t *actual, uint32_t channels)
+                              const struct switch_a3_timer *timer, const uint64_t *actual, uint32_t channels)
 {
     (void)error;
     (void)owner;
@@ -381,8 +395,12 @@ static uint32_t switch_test(unsigned scenario)
             schedule.slots[1].chanspec = 0x1006;
         SWITCH_REQUIRE(!switch_start(&schedule) && switch_native_arms == 1);
         if (scenario == 25) {
+            /* Observed beacons on a healthy running home window must not spuriously re-arm the scheduler timer. */
             switch_a3_scheduler_observed(switch_wlc);
             switch_a3_scheduler_observed(switch_wlc);
+            SWITCH_REQUIRE(switch_native_arms == 1);
+            /* Adjusting the synced AWDL anchor must defer and re-step immediately when not in an excursion. */
+            switch_a3_scheduler_adjust_anchor(schedule.anchor_tsf + 4096u);
             SWITCH_REQUIRE(switch_native_arms == 2);
             SWITCH_REQUIRE(!switch_a3_scheduler_stop() && !switch_timer_callback);
             switch_fire(switch_timer_due);
@@ -509,8 +527,8 @@ static uint32_t switch_test(unsigned scenario)
 static uint32_t switch_test_phase(void)
 {
     static const uint32_t periods[] = {3, 65536, 200000, 0x7fffffff};
-    static const uint64_t elapsed[] = {0, 1, 65535, UINT32_MAX, UINT64_C(0x100000000),
-                                       UINT64_C(0x3000083e8), UINT64_C(0xfffffffe00000000)};
+    static const uint64_t elapsed[] = {
+        0, 1, 65535, UINT32_MAX, UINT64_C(0x100000000), UINT64_C(0x3000083e8), UINT64_C(0xfffffffe00000000)};
     for (unsigned p = 0; p < sizeof periods / sizeof periods[0]; ++p)
         for (unsigned e = 0; e < sizeof elapsed / sizeof elapsed[0]; ++e) {
             struct switch_a3_schedule schedule = switch_reset();
@@ -618,6 +636,93 @@ static uint32_t switch_test_beacon_reentry(void)
     return 0;
 }
 
+static uint32_t switch_test_sub16ms_window(void)
+{
+    struct switch_a3_schedule schedule = switch_reset();
+    schedule.slots[0].chanspec = 0x1006;
+    schedule.period_us = 200000;
+    schedule.slots[0].dwell_us = 160000;
+    schedule.slots[1].dwell_us = 40000;
+    *((uint8_t *)switch_bsscfg + 8) = 1;
+    /* 12 ms usable before the 10-TU TBTT guard must enter the away slot instead of skipping. */
+    switch_tbtt = switch_now + 10240u + 12000u;
+    SWITCH_REQUIRE(!switch_start(&schedule) && switch_starts == 1 && switch_native_pending &&
+                   switch_request.expiry_tsf == switch_tbtt - 10240u);
+
+    /* Sub-8 ms sliver before TBTT must still defer past the beacon. */
+    schedule = switch_reset();
+    schedule.slots[0].chanspec = 0x1006;
+    schedule.period_us = 200000;
+    schedule.slots[0].dwell_us = 160000;
+    schedule.slots[1].dwell_us = 40000;
+    *((uint8_t *)switch_bsscfg + 8) = 1;
+    switch_tbtt = switch_now + 10240u + 8000u;
+    SWITCH_REQUIRE(!switch_start(&schedule) && !switch_starts && switch_due->snapshot.armed &&
+                   switch_due->snapshot.requested_tsf == switch_tbtt + 5000u);
+    return 0;
+}
+
+static uint32_t switch_test_dtim_multicast_and_dfs_home(void)
+{
+    struct switch_a3_schedule schedule = switch_reset();
+    schedule.slots[0].chanspec = 0x1006;
+    schedule.period_us = 200000;
+    schedule.slots[0].dwell_us = 160000;
+    schedule.slots[1].dwell_us = 40000;
+    *((uint8_t *)switch_bsscfg + 8) = 1;
+    switch_beacon_error = -11;
+    SWITCH_REQUIRE(!switch_start(&schedule) && !switch_starts && switch_due->snapshot.armed);
+    SWITCH_REQUIRE(switch_due->snapshot.requested_tsf == switch_now + 8192u);
+    switch_beacon_error = 0;
+    switch_fire(switch_timer_due);
+    SWITCH_REQUIRE(switch_starts == 1 && switch_native_pending);
+
+    schedule = switch_reset();
+    switch_phy = switch_home = 0xd040;
+    schedule.infra_chanspec = 0xd040;
+    schedule.slots[0].chanspec = 0xd040;
+    SWITCH_REQUIRE(switch_start(&schedule) == -23);
+    *((uint8_t *)switch_bsscfg + 8) = 1;
+    SWITCH_REQUIRE(!switch_start(&schedule) && !switch_starts);
+    uint64_t until = 0;
+    SWITCH_REQUIRE(!switch_a3_scheduler_admit(switch_wlc, 0xd040, &until) && until == 33768);
+    schedule.slot_count = SWITCH_A3_MAX_SLOTS;
+    schedule.period_us = SWITCH_A3_MAX_SLOTS * 65536u;
+    for (unsigned i = 0; i < SWITCH_A3_MAX_SLOTS; ++i) {
+        schedule.slots[i].chanspec = i == 0 ? 0x1006 : 0;
+        schedule.slots[i].dwell_us = 65536u;
+    }
+    SWITCH_REQUIRE(!switch_a3_scheduler_stop());
+    SWITCH_REQUIRE(!switch_start(&schedule));
+    uint16_t updated[SWITCH_A3_MAX_SLOTS];
+    for (unsigned i = 0; i < SWITCH_A3_MAX_SLOTS; ++i)
+        updated[i] = i == 0 ? 0x1006 : 0xd040;
+    SWITCH_REQUIRE(!switch_a3_scheduler_update_slots(switch_wlc, updated));
+    return 0;
+}
+
+static uint32_t switch_test_short_slot_boundary(void)
+{
+    struct switch_a3_schedule schedule = switch_reset();
+    schedule.slots[0].chanspec = 0x1006;
+    schedule.period_us = 200000;
+    schedule.slots[0].dwell_us = 160000;
+    schedule.slots[1].dwell_us = 40000;
+    switch_now = schedule.anchor_tsf + schedule.slots[0].dwell_us - 7999u;
+    SWITCH_REQUIRE(!switch_start(&schedule) && !switch_starts && switch_due->snapshot.armed &&
+                   switch_due->snapshot.requested_tsf == schedule.anchor_tsf + schedule.slots[0].dwell_us);
+
+    schedule = switch_reset();
+    schedule.slots[0].chanspec = 0x1006;
+    schedule.period_us = 200000;
+    schedule.slots[0].dwell_us = 160000;
+    schedule.slots[1].dwell_us = 40000;
+    switch_now = schedule.anchor_tsf + schedule.slots[0].dwell_us - 8000u;
+    SWITCH_REQUIRE(!switch_start(&schedule) && switch_starts == 1 && switch_native_pending &&
+                   switch_request.expiry_tsf == schedule.anchor_tsf + schedule.slots[0].dwell_us);
+    return switch_test_dtim_multicast_and_dfs_home();
+}
+
 void switch_control_test_run(void)
 {
     for (unsigned index = 0; index < 29; ++index)
@@ -628,6 +733,8 @@ void switch_control_test_run(void)
     switch_control_test_results[35] = switch_test_adjacent_windows();
     switch_control_test_results[36] = switch_test_pm_retry();
     switch_control_test_results[37] = switch_test_beacon_reentry();
-    switch_control_test_results[38] = switch_test(29);
+    switch_control_test_results[38] = switch_test_sub16ms_window();
+    switch_control_test_results[39] = switch_test_short_slot_boundary();
+    switch_control_test_results[40] = switch_test(29);
     switch_control_test_done = 0x53574133;
 }

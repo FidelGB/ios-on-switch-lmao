@@ -97,13 +97,13 @@ constexpr uint32_t kPartPcie = 3;             // TEGRA_POWERGATE_PCIE
 constexpr uint32_t kDpdPexPads = 7u << 4;     // PEX_BIAS, PEX_CLK1, PEX_CLK2 (Linux pmc.c)
 constexpr unsigned kDpdPexPad[] = {4, 5, 6};  // the same, as the kit's pad numbers
 
-
 // Pinmux pads (hekate bdk/soc/pinmux.h; nxk PADS) and their fields.
 enum : uint32_t {
     PIN_PEX_WAKE = 0x040,
     PIN_PEX_L1_RST = 0x044,
     PIN_PEX_L1_CLKREQ = 0x048,
-    PIN_WIFI_RST = 0x1B8
+    PIN_WIFI_RST = 0x1B8,
+    PIN_WIFI_WAKE = 0x1BC
 };
 
 constexpr uint32_t kPinPm = 3u, kPinPupd = 3u << 2, kPinTristate = 1u << 4, kPinPark = 1u << 5;
@@ -276,8 +276,9 @@ void TegraPcie::rpModify(uint32_t offset, uint32_t clear, uint32_t set) const
 
 // PCIe/XUSB rail: MAX77620 LDO1 at 1.05 V (25 mV steps from 0.8 V, mode bits 7:6 = 3 normal; hekate max7762x,
 // nxk power `pcie_power`). XUSB shares it and is normally on already; only switched on if it is off.
-bool TegraPcie::rail(char *why, size_t whyLength)
+bool TegraPcie::rail(bool &turnedOn, char *why, size_t whyLength)
 {
+    turnedOn = false;
     constexpr uint8_t kPmic = 0x3C;
     constexpr uint8_t kLdo1Cfg = 0x25;
     constexpr uint8_t kModeNormal = 3u << 6;
@@ -289,7 +290,8 @@ bool TegraPcie::rail(char *why, size_t whyLength)
     if (!err && !(value & kModeNormal)) {
         const uint8_t on = kModeNormal | kLdo1_1V05;
         err = tegra_i2c_write(5, kPmic, kLdo1Cfg, &on, 1);
-        IOSleep(1);
+        if (!err)
+            turnedOn = true;
         IOLog("SwitchWLAN: PMIC LDO1 was off (cfg %02x), switched on at 1.05 V\n", value);
     }
     if (err)
@@ -486,18 +488,22 @@ void TegraPcie::pads()
 // The chip from cold, with PERST# asserted (AFI_PEX1_CTRL.RST is 0 out of reset): WL_REG_ON low 10 ms, high, then
 // PCIe T_PVPERL (power stable 100 ms before PERST# lifts). Replaces brcmfmac's ChipCommon watchdog reset: the chip
 // starts from whatever the boot chain left (it is "powered on by default"), and this puts it in a known state.
-void TegraPcie::moduleReset()
+void TegraPcie::moduleResetLow()
 {
     const uint32_t bit = 1u << kWlRegOn;
     const uint32_t enable = bit << 8;
-    gpio_.w32(kGpioH + kGpioMskOut, enable);  // value 0 first, so the pin never glitches high
+    gpio_.w32(kGpioH + kGpioMskOut, enable);
     gpio_.w32(kGpioH + kGpioMskOe, enable | bit);
     gpio_.w32(kGpioH + kGpioMskCnf, enable | bit);
     (void)gpio_.r32(kGpioH + kGpioMskOut);
-    IOSleep(10);
+}
+
+void TegraPcie::moduleResetHigh()
+{
+    const uint32_t bit = 1u << kWlRegOn;
+    const uint32_t enable = bit << 8;
     gpio_.w32(kGpioH + kGpioMskOut, enable | bit);
     (void)gpio_.r32(kGpioH + kGpioMskOut);
-    IOSleep(100);
 }
 
 // tegra_pcie_enable_controller + tegra_pcie_setup_translations, port 1 only, PCIEXCLK still held.
@@ -538,19 +544,15 @@ void TegraPcie::controller()
     pcie_.w32(kAfi + AFI_MSI_BAR_SZ, 0);
 }
 
-void TegraPcie::portReset()
-{
-    pcie_.modify(kAfi + AFI_PEX1_CTRL, kPexRst, 0);
-    IOSleep(2);
-    pcie_.modify(kAfi + AFI_PEX1_CTRL, 0, kPexRst);
-}
-
-// tegra_pcie_port_enable + tegra_pcie_enable_rp_features + tegra_pcie_apply_sw_war (B01 flags) + the B01
-// RP prods. REFCLK is forced on (CLKREQ_EN | OVERRIDE_EN, nxk): the link does not depend on the chip's CLKREQ#.
-void TegraPcie::portEnable()
+void TegraPcie::portEnableBegin()
 {
     pcie_.modify(kAfi + AFI_PEX1_CTRL, 0, kPexRefclkEn | kPexClkreqEn | kPexOverrideEn);
-    portReset();
+    pcie_.modify(kAfi + AFI_PEX1_CTRL, kPexRst, 0);
+}
+
+void TegraPcie::portEnableFinish()
+{
+    pcie_.modify(kAfi + AFI_PEX1_CTRL, 0, kPexRst);
     rpModify(RP_ECTL_1_R1, 0x3F, 0x27);  // TX_DRV_AMP_1C (prod_c_rp)
     rpModify(RP_ECTL_1_R2, 0x3F, 0x27);
     rpModify(RP_VEND_XP, 0, kVendXpOppAck | kVendXpOppUpdateFc);
@@ -575,19 +577,6 @@ void TegraPcie::portEnable()
     rpModify(RP_L1_PM_SS_CYA, 0xFFu << 8, 0x1Eu << 8);
     rpModify(RP_L1_PM_SS_CYA, (3u << 16) | (0x1Fu << 19), (1u << 16) | (7u << 19));
     rpModify(RP_PRIV_MISC, kPrivMiscPrsntMask, kPrivMiscPrsnt);  // presence detection overridden: present
-}
-
-// tegra_pcie_port_check_link: data link up, then DL_LINK_ACTIVE, each up to ~200 ms, three tries with a PERST#
-// pulse between them.
-bool TegraPcie::portLink()
-{
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        if (pcie_.waitMs(kRp + RP_VEND_XP, kVendXpDlUp, kVendXpDlUp, 200) &&
-            pcie_.waitMs(kRp + RP_LINK_CONTROL_STATUS, kLinkDlActive, kLinkDlActive, 200))
-            return true;
-        portReset();
-    }
-    return false;
 }
 
 // AFI configuration window 0 aimed at the page holding `address` (tegra_pcie_conf_offset, bus 1 device 0; nxk
@@ -692,6 +681,14 @@ bool TegraPcie::enumerate(Endpoint &ep, char *why, size_t whyLength)
     return true;
 }
 
+void TegraPcie::suspendForWow()
+{
+    if (!mapped_)
+        return;
+    pcie_.modify(kAfi + AFI_PEX1_CTRL, kPexOverrideEn, 0);
+    switch_uphy_announce(false);
+}
+
 void TegraPcie::linkReport(char *out, size_t length)
 {
     snprintf(out, length,
@@ -713,64 +710,175 @@ void TegraPcie::describe(char *out, size_t length)
              rpRead(RP_VEND_XP), epConfigRead(CFG_COMMAND));
 }
 
-bool TegraPcie::bringUp(Endpoint &ep, char *why, size_t whyLength)
+StepStatus TegraPcie::startBringUp(Endpoint &ep, char *why, size_t whyLength, uint32_t &waitMs)
 {
+    mode_ = kModeBringUp;
+    phase_ = kPhaseIdle;
     if (!map()) {
         snprintf(why, whyLength, "register mapping failed");
-        return false;
+        return StepStatus::kFailed;
     }
-    // powerUp holds the UPHY in reset and uphy() recalibrates its PLL: SuperSpeed's lane is clamped first.
     switch_uphy_announce(false);
-    if (!rail(why, whyLength))
-        return false;
-    // MSELECT: wrap transactions for normal non-cacheable/GRE mappings, no error responses (tegra_pcie_enable_wrap;
-    // hekate's L4T launcher sets the same bits).
-    mselect_.modify(0, 1u << 24, 1u << 28);
-    if (!powerUp(why, whyLength) || !uphyManagementClock(why, whyLength))
-        return false;
-    // First AFI/root-port access: powered, clocked and out of reset by now. A hang right after this line means the
-    // partition or clocks are not what their status registers said.
-    IOLog("SwitchWLAN: PCIe controller powered (PLLE %08x, partition on), probing the root port\n",
-          car_.r32(PLLE_MISC));
-    const uint32_t rpId = rpRead(CFG_ID);
-    if ((rpId & 0xFFFF) != 0x10DE) {
-        snprintf(why, whyLength, "no NVIDIA root port at port 1 (read %08x)", rpId);
-        return false;
+    bool turnedOn = false;
+    if (!rail(turnedOn, why, whyLength))
+        return StepStatus::kFailed;
+    phase_ = kPhaseRailWait;
+    if (turnedOn) {
+        waitMs = 1;
+        return StepStatus::kWaitMs;
     }
-    pads();
-    moduleReset();
-    if (!uphy(why, whyLength))
-        return false;
-    controller();
-    portEnable();
-    IODelay(100);  // clocks latch before PCIEXCLK leaves reset (tegra_pcie_check_ports)
-    car_.w32(RST_DEV_U_CLR, kUPcieX);
-    (void)car_.r32(RST_DEV_U);
-    IOSleep(20);  // receiver detection takes at most 20 ms
-    if (!portLink()) {
-        char report[320];
-        linkReport(report, sizeof(report));
-        snprintf(why, whyLength, "no link on port 1 [%s]", report);
-        return false;
-    }
-    return enumerate(ep, why, whyLength);
+    return step(ep, why, whyLength, waitMs);
 }
 
-bool TegraPcie::restart(Endpoint &ep, char *why, size_t whyLength)
+StepStatus TegraPcie::startResumeFromWow(Endpoint &ep, char *why, size_t whyLength, uint32_t &waitMs)
 {
-    pcie_.modify(kAfi + AFI_PEX1_CTRL, kPexRst, 0);  // PERST# asserted while the chip powers off and on
+    mode_ = kModeWowResume;
+    phase_ = kPhaseIdle;
+    if (!map()) {
+        snprintf(why, whyLength, "register mapping failed");
+        return StepStatus::kFailed;
+    }
+    switch_uphy_announce(false);
+    bool turnedOn = false;
+    if (!rail(turnedOn, why, whyLength))
+        return StepStatus::kFailed;
+    phase_ = kPhaseRailWait;
+    if (turnedOn) {
+        waitMs = 1;
+        return StepStatus::kWaitMs;
+    }
+    return step(ep, why, whyLength, waitMs);
+}
+
+StepStatus TegraPcie::startRestart(Endpoint &, char *, size_t, uint32_t &waitMs)
+{
+    mode_ = kModeRestart;
+    pcie_.modify(kAfi + AFI_PEX1_CTRL, kPexRst, 0);
     (void)pcie_.r32(kAfi + AFI_PEX1_CTRL);
-    moduleReset();
-    pcie_.modify(kAfi + AFI_PEX1_CTRL, 0, kPexRst);
-    IOSleep(20);
-    if (!portLink()) {
+    moduleResetLow();
+    phase_ = kPhaseModResetLow;
+    waitMs = 10;
+    return StepStatus::kWaitMs;
+}
+
+StepStatus TegraPcie::step(Endpoint &ep, char *why, size_t whyLength, uint32_t &waitMs)
+{
+    for (;;) {
+        switch (phase_) {
+        case kPhaseRailWait: {
+            mselect_.modify(0, 1u << 24, 1u << 28);
+            if (!powerUp(why, whyLength) || !uphyManagementClock(why, whyLength))
+                return StepStatus::kFailed;
+            if (mode_ == kModeBringUp) {
+                IOLog("SwitchWLAN: PCIe controller powered (PLLE %08x, partition on), probing the root port\n",
+                      car_.r32(PLLE_MISC));
+            }
+            const uint32_t rpId = rpRead(CFG_ID);
+            if ((rpId & 0xFFFF) != 0x10DE) {
+                snprintf(why, whyLength, "no NVIDIA root port at port 1%s (read %08x)",
+                         mode_ == kModeWowResume ? " after WoW" : "", rpId);
+                return StepStatus::kFailed;
+            }
+            pads();
+            if (mode_ == kModeBringUp) {
+                moduleResetLow();
+                phase_ = kPhaseModResetLow;
+                waitMs = 10;
+                return StepStatus::kWaitMs;
+            }
+            if (!uphy(why, whyLength))
+                return StepStatus::kFailed;
+            controller();
+            portEnableBegin();
+            phase_ = kPhasePortEnableRst;
+            waitMs = 2;
+            return StepStatus::kWaitMs;
+        }
+        case kPhaseModResetLow:
+            moduleResetHigh();
+            phase_ = kPhaseModResetHigh;
+            waitMs = 100;
+            return StepStatus::kWaitMs;
+        case kPhaseModResetHigh:
+            if (mode_ == kModeRestart) {
+                pcie_.modify(kAfi + AFI_PEX1_CTRL, 0, kPexRst);
+                phase_ = kPhaseRxDetectWait;
+                waitMs = 20;
+                return StepStatus::kWaitMs;
+            }
+            if (!uphy(why, whyLength))
+                return StepStatus::kFailed;
+            controller();
+            portEnableBegin();
+            phase_ = kPhasePortEnableRst;
+            waitMs = 2;
+            return StepStatus::kWaitMs;
+        case kPhasePortEnableRst:
+            portEnableFinish();
+            IODelay(100);
+            car_.w32(RST_DEV_U_CLR, kUPcieX);
+            (void)car_.r32(RST_DEV_U);
+            phase_ = kPhaseRxDetectWait;
+            waitMs = 20;
+            return StepStatus::kWaitMs;
+        case kPhaseRxDetectWait:
+            linkAttempt_ = 0;
+            linkDeadlineNs_ = nowNs() + 200000000ULL;
+            phase_ = kPhaseLinkDlUp;
+            continue;
+        case kPhaseLinkDlUp:
+            if ((pcie_.r32(kRp + RP_VEND_XP) & kVendXpDlUp) == kVendXpDlUp) {
+                linkDeadlineNs_ = nowNs() + 200000000ULL;
+                phase_ = kPhaseLinkDlActive;
+                continue;
+            }
+            if (nowNs() < linkDeadlineNs_) {
+                waitMs = 2;
+                return StepStatus::kWaitMs;
+            }
+            if (++linkAttempt_ < 3) {
+                pcie_.modify(kAfi + AFI_PEX1_CTRL, kPexRst, 0);
+                phase_ = kPhaseLinkRetryRst;
+                waitMs = 2;
+                return StepStatus::kWaitMs;
+            }
+            break;
+        case kPhaseLinkDlActive:
+            if ((pcie_.r32(kRp + RP_LINK_CONTROL_STATUS) & kLinkDlActive) == kLinkDlActive) {
+                if (mode_ == kModeRestart)
+                    cfgPage_ = ~0u;
+                phase_ = kPhaseIdle;
+                return enumerate(ep, why, whyLength) ? StepStatus::kDone : StepStatus::kFailed;
+            }
+            if (nowNs() < linkDeadlineNs_) {
+                waitMs = 2;
+                return StepStatus::kWaitMs;
+            }
+            if (++linkAttempt_ < 3) {
+                pcie_.modify(kAfi + AFI_PEX1_CTRL, kPexRst, 0);
+                phase_ = kPhaseLinkRetryRst;
+                waitMs = 2;
+                return StepStatus::kWaitMs;
+            }
+            break;
+        case kPhaseLinkRetryRst:
+            pcie_.modify(kAfi + AFI_PEX1_CTRL, 0, kPexRst);
+            linkDeadlineNs_ = nowNs() + 200000000ULL;
+            phase_ = kPhaseLinkDlUp;
+            continue;
+        default:
+            snprintf(why, whyLength, "PCIe state machine invalid (%u)", phase_);
+            return StepStatus::kFailed;
+        }
         char report[320];
         linkReport(report, sizeof(report));
-        snprintf(why, whyLength, "no link after the chip reset [%s]", report);
-        return false;
+        const char *label = mode_ == kModeRestart     ? "no link after the chip reset"
+                            : mode_ == kModeWowResume ? "no link on port 1 after WoW"
+                                                      : "no link on port 1";
+        snprintf(why, whyLength, "%s [%s]", label, report);
+        phase_ = kPhaseIdle;
+        return StepStatus::kFailed;
     }
-    cfgPage_ = ~0u;
-    return enumerate(ep, why, whyLength);
 }
 
 bool TegraPcie::endpointDecodes()

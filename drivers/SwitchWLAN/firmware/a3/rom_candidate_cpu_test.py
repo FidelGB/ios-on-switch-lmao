@@ -34,6 +34,7 @@ class CandidateROM(unittest.TestCase):
         for table, rom, source, target, branch, prefix in (
             (0x182834, 0x6A6B8, 0x181D78, 0x1CFC88, '65f1e6ba', 'f8b5837905460e460468002b78d08788'),
             (0x18245C, 0x44DAC, 0x181AE8, 0x1A7B94, '62f1f2be', '38b5d0f844310446d0f88850dbb9d0f8'),
+            (0x18278C, 0x28A80, 0x181D08, 0x197754, '6ef168be', '2de9f7430a9f06460c4691461d461bb9'),
         ):
             with self.subTest(rom=hex(rom)):
                 self.assertEqual(struct.unpack_from('<3I', image, table - 0x180000), (rom, 4, source))
@@ -64,7 +65,7 @@ class CandidateROM(unittest.TestCase):
                     if len(fields) == 3:
                         symbols[fields[2]] = int(fields[0], 16)
                 results = switch_cpu.switch_run_arm(qemu, elf, path, symbols, switch_rom_results)
-                self.assertEqual(results, (0, 0, 33, 472, 0, 0))
+                self.assertEqual(results, (0, 0, 76, 1136, 0, 0))
 
 
 if __name__ == '__main__':

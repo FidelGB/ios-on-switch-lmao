@@ -249,4 +249,33 @@ TEST(SwitchWLANAwdlInputDriver, HostDeliverAndDeliverPacketsAreWhatTheTestModels
     EXPECT_TRUE(switch_ios::test::Block(source, "void hostQueued(void *, char *line, size_t size)")
                     .has("switch_wlan_awdl_input_describe(gQueued, line, size);"));
 }
+
+TEST(SwitchWLANAwdlInputDriver, ZeroCopyLoanUsesSharedAttachAndDeliverPackets)
+{
+    const auto eth = tcpFrame(273);
+    switch_a3_raw_rx header = {};
+    header.magic = SWITCH_A3_RAW_RX_MAGIC;
+    header.version = SWITCH_A3_RAW_RX_VERSION;
+    header.header_bytes = sizeof header;
+    header.frame_bytes = static_cast<uint16_t>(eth.size());
+    header.rssi = -40;
+    header.flags = SWITCH_A3_RX_ETHERNET;
+    header.tsf = kTsf;
+    header.session = header.clock_epoch = 1;
+    header.config_generation = 4;
+    std::vector<uint8_t> record(sizeof header + eth.size());
+    memcpy(record.data(), &header, sizeof header);
+    memcpy(record.data() + sizeof header, eth.data(), eth.size());
+    switch_a3_raw_rx decoded = {};
+    size_t frameLength = 0;
+    ASSERT_TRUE(switch_a3_rx_decode(record.data(), record.size(), 1, 1, 4, &decoded, &frameLength));
+    EXPECT_EQ(frameLength, eth.size());
+    EXPECT_EQ(memcmp(record.data() + sizeof decoded, eth.data(), eth.size()), 0);
+
+    const auto source = switch_ios::test::SourceText("../SwitchWLANAwdl.cpp");
+    const auto loan = switch_ios::test::Block(source, "bool hostDeliverLoan(");
+    EXPECT_TRUE(loan.has("swlan::net::attachRxLoan("));
+    EXPECT_TRUE(loan.before("mbuf_pkthdr_setrcvif(m, ifp);", "deliverPackets(ifp, m);"));
+    EXPECT_TRUE(loan.has("deliverPackets(ifp, m); ifnet_release(ifp);"));
+}
 }  // namespace

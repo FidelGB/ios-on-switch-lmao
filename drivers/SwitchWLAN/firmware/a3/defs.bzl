@@ -44,17 +44,32 @@ def _payload_impl(ctx):
     ]
     flags.append("-DDEVELOPMENT=" + ("1" if ctx.attr.development else "0"))
     if ctx.attr.lto:
-        flags.append("-flto")
+        flags.extend([
+            "-flto",
+            "-flto-partition=one",
+        ])
     if ctx.attr.candidate:
         flags.append("-DSWITCH_A3_CANDIDATE=1")
+        flags.append("-DSWITCH_A3_INIT_RECLAIM=1")
+        flags.append("-DSWITCH_A3_SECURITY=1")
+        flags.append("-DSWITCH_A3_FULLMAC_AWDL=1")
+        flags.append("-DSWITCH_A3_ROM_LIBC=1")
         flags.extend([
+            "-fipa-pta",
+            "-fmerge-all-constants",
             "-fno-caller-saves",
-            "-fno-partial-inlining",
             "-fno-schedule-insns2",
-            "-fno-tree-loop-optimize",
             "-fno-optimize-sibling-calls",
             "-fno-ipa-bit-cp",
             "-fno-tree-vrp",
+            "-fno-tree-tail-merge",
+            "-fno-tree-dominator-opts",
+            "-fno-if-conversion",
+            "-fno-move-loop-invariants",
+            "-fno-reorder-blocks",
+            "-fno-bit-tests",
+            "-fno-lra-remat",
+            "-fno-inline-small-functions",
         ])
     flags.extend(["-Wl,--undefined=" + symbol for symbol in ctx.attr.retain_symbols])
     flags.extend(["-T", ctx.file.link_script.path])

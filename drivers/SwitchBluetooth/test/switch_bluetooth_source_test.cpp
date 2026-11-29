@@ -73,4 +73,41 @@ TEST(SwitchBluetoothSource, BlueTool27RunsUnderTheOriginalsProfile)
     EXPECT_THAT(ios17, Not(HasSubstr("com.apple.private.sandbox.profile")));
 }
 
+TEST(SwitchBluetoothSource, ClientAndCoexPathsNeverBlockOnController)
+{
+    const std::string source = SourceText("../SwitchBluetooth.cpp");
+    for (const char *fn : {
+             "errno_t SwitchBluetooth::ctlConnect(",
+             "errno_t SwitchBluetooth::ctlSend(",
+             "errno_t SwitchBluetooth::clientSend(",
+             "errno_t SwitchBluetooth::clientCommand(",
+             "bool SwitchBluetooth::answerHere(",
+             "void SwitchBluetooth::coexSync(",
+             "void SwitchBluetooth::ctlRcvd(",
+         }) {
+        SCOPED_TRACE(fn);
+        const auto block = switch_ios::test::Block(source, fn);
+        EXPECT_FALSE(block.has("waitCommandsDone("));
+        EXPECT_FALSE(block.has("injectSync("));
+        EXPECT_FALSE(block.has("transmit("));
+        EXPECT_FALSE(block.has("IOLockSleep"));
+        EXPECT_FALSE(block.has("thread_block("));
+        EXPECT_FALSE(block.has("IOSleep("));
+        EXPECT_FALSE(block.has("bringUp("));
+    }
+    const auto coex = switch_ios::test::Block(source, "void SwitchBluetooth::coexSync(");
+    EXPECT_FALSE(coex.has("sendGate"));
+}
+
+TEST(SwitchBluetoothSource, EventDrivenWorkLoopNoSleepsOrLocks)
+{
+    const std::string source = SourceText("../SwitchBluetooth.cpp");
+    EXPECT_THAT(source, Not(HasSubstr("IOSleep(")));
+    EXPECT_THAT(source, Not(HasSubstr("IOLockAlloc(")));
+    EXPECT_THAT(source, Not(HasSubstr("IOLockLock(")));
+    EXPECT_THAT(source, Not(HasSubstr("IOLockSleep")));
+    EXPECT_THAT(source, Not(HasSubstr("thread_block(")));
+    EXPECT_THAT(source, Not(HasSubstr("thread_call_allocate")));
+}
+
 }  // namespace

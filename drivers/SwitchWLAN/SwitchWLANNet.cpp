@@ -7,14 +7,14 @@
 #include "OriginalIOEthernetController.h"
 #include "OriginalIOEthernetInterface.h"
 #include <IOKit/IOLib.h>
-#include <IOKit/IOLocks.h>
 #include <kern/clock.h>
 #include <net/if.h>
 #include <net/kpi_interface.h>
+#include <sys/errno.h>
 #include <sys/mbuf.h>
+#include "SwitchWLANAddrMonitor.h"
 #include "SwitchWLANNet.h"
 #include "SwitchWLANStation.h"
-#include "SwitchWLANTrace.h"
 
 namespace {
 
@@ -25,52 +25,72 @@ IOEthernetController *gController;
 IOEthernetInterface *gInterface;
 uint32_t gRxFrames, gRxErrors, gRxNoBuffer, gTxOversize, gTxStarts, gTxBatches, gRxBatches;
 
-// The link as the controller last reported it, under gLinkLock: setLinkStatus is called from the radio's worker and
-// from wifid's requests.
-IOLock *gLinkLock;
-bool gLinkUp;
+uint32_t gStarted;
+uint32_t gLinkUp;
 uint64_t gLinkBps;
 uint32_t gLinkGen;
+uint32_t gLinkRatePending;
+uint64_t gActiveMacPacked;
+
+constexpr uint32_t kNetEvCap = 64u;
+
+enum class NetEvKind : uint8_t {
+    kScanDone,
+    kAssociated,
+    kRoamed,
+    kConnectDone,
+    kLinkLost,
+    kMacChanged,
+};
+
+struct NetEv {
+    NetEvKind kind;
+    int arg;
+    uint8_t mac[6];
+};
+
+NetEv gNetEvents[kNetEvCap];
+uint32_t gNetEvHead;
+uint32_t gNetEvTail;
 
 // The multicast filter: the stack's groups and whether a filter wants every group.
 uint8_t gGroups[SWLAN_MCAST_MAX][6];
 unsigned gGroupCount;
 bool gAllGroups;
 
-// Fed by on_rx and tx_fill, both under SwitchWLAN's gate (the work loop's); read under it too. Debug kernels only
-// (the stats' probe line).
-#if DEVELOPMENT || DEBUG
-constexpr bool kTrace = true;
-#else
-constexpr bool kTrace = false;
-#endif
-swlan_trace gTrace;
-
-uint64_t trace_now()
+uint64_t pack_mac(const uint8_t mac[6])
 {
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-    return ns;
+    uint64_t v = 1ULL << 63;
+    for (unsigned i = 0; i < 6; ++i)
+        v |= static_cast<uint64_t>(mac[i]) << (i * 8u);
+    return v;
 }
 
 void report_link()
 {
-    if (!gController || !gLinkLock)
+    IOEthernetController *controller = __atomic_load_n(&gController, __ATOMIC_ACQUIRE);
+    if (!controller)
         return;
-    // setLinkStatus enters the controller's work loop while callers like set_link already hold it; drop gLinkLock
-    // across the call to avoid lock-order inversion, and retry if state changed concurrently.
-    IOLockLock(gLinkLock);
     for (;;) {
-        const bool up = gLinkUp;
-        const uint64_t bps = gLinkBps;
-        const uint32_t gen = gLinkGen;
-        IOLockUnlock(gLinkLock);
-        gController->setLinkStatus(kIONetworkLinkValid | (up ? kIONetworkLinkActive : 0), nullptr, up ? bps : 0);
-        IOLockLock(gLinkLock);
-        if (gLinkGen == gen)
+        const uint32_t gen = __atomic_load_n(&gLinkGen, __ATOMIC_ACQUIRE);
+        const bool up = __atomic_load_n(&gLinkUp, __ATOMIC_ACQUIRE) != 0u;
+        const uint64_t bps = __atomic_load_n(&gLinkBps, __ATOMIC_ACQUIRE);
+        controller->setLinkStatus(kIONetworkLinkValid | (up ? kIONetworkLinkActive : 0), nullptr, up ? bps : 0);
+        if (__atomic_load_n(&gLinkGen, __ATOMIC_ACQUIRE) == gen)
             break;
     }
-    IOLockUnlock(gLinkLock);
+}
+
+void push_net_event(const NetEv &ev)
+{
+    const uint32_t head = __atomic_load_n(&gNetEvHead, __ATOMIC_RELAXED);
+    const uint32_t tail = __atomic_load_n(&gNetEvTail, __ATOMIC_ACQUIRE);
+    if (head - tail < kNetEvCap) {
+        gNetEvents[head & (kNetEvCap - 1u)] = ev;
+        __atomic_store_n(&gNetEvHead, head + 1u, __ATOMIC_RELEASE);
+    }
+    if (!swlan::net::signal_en0_events())
+        swlan::net::drain_en0_events();
 }
 
 void push_multicast()
@@ -79,16 +99,63 @@ void push_multicast()
     switch_wlan_multicast(gGroups, all ? 0 : gGroupCount, all ? 1 : 0);
 }
 
+void on_host_ipv4(const uint32_t *ips_be, unsigned count)
+{
+    switch_wlan_host_ipv4(ips_be, count);
+}
+
+void on_host_ipv6(const uint8_t (*ips)[16], unsigned count)
+{
+    switch_wlan_host_ipv6(ips, count);
+}
+
+void on_addr_wake()
+{
+    swlan::net::signal_addr_sync();
+}
+
+constexpr unsigned kRxLoanSlots = 512;
+
+struct RxLoanSlot {
+    swlan_rx_release_fn release;
+    void *context;
+    uint32_t id;
+};
+
+RxLoanSlot gRxLoanSlots[kRxLoanSlots];
+
+void rx_cluster_free(caddr_t, u_int, caddr_t arg)
+{
+    auto *slot = reinterpret_cast<RxLoanSlot *>(arg);
+    if (slot && slot->release)
+        slot->release(slot->context, slot->id);
+}
+
+// Work loop only: zero-copy receive directly from a loaned SMMU-mapped DMA buffer.
+bool on_rx_loan(uint8_t *base, uint32_t offset, size_t length, size_t buffer_size, uint32_t id,
+                swlan_rx_release_fn release, void *release_context)
+{
+    if (!gInterface || !base || !release || id >= kRxLoanSlots || length < 14 || offset > buffer_size ||
+        length > buffer_size - offset)
+        return false;
+    mbuf_t m = swlan::net::attachRxLoan(base, offset, length, buffer_size, id, release, release_context);
+    if (!m) {
+        ++gRxNoBuffer;
+        return false;
+    }
+    if (gInterface->enqueueInputPacket(m) == kIOReturnSuccess) {
+        ++gRxFrames;
+    } else {
+        ++gRxErrors;
+    }
+    return true;
+}
+
 // Work loop only: a received frame onto the interface's input queue.
 void on_rx(const uint8_t *eth, size_t length)
 {
     if (!gInterface || length < 14)
         return;
-    if (kTrace) {
-        const swlan_frame_facts facts = swlan_frame_classify(eth, length);
-        if (facts.kind != SWLAN_FRAME_OTHER)
-            swlan_trace_note_received(&gTrace, facts, (eth[0] & 1) == 0, trace_now());
-    }
 
     // Two bytes ahead of the Ethernet header put the IP header on a 4-byte boundary. The packet may come back as a
     // chain: each buffer gets only what fits in it (sheng i469: setting the whole length on the first one let the stack
@@ -145,18 +212,42 @@ void on_tx_ready()
         ifnet_start(ifp);
 }
 
-void on_link_lost(int reason)
+void on_radio_scan_done()
 {
-    swlan::net::link_lost(reason);
+    push_net_event({NetEvKind::kScanDone, 0, {}});
 }
 
-const struct swlan_events gEvents = {swlan::net::scan_done,
-                                     swlan::net::associated,
-                                     swlan::net::connect_done,
-                                     on_link_lost,
-                                     on_rx,
-                                     on_rx_flush,
-                                     on_tx_ready};
+void on_radio_associated()
+{
+    push_net_event({NetEvKind::kAssociated, 0, {}});
+}
+
+void on_radio_roamed()
+{
+    push_net_event({NetEvKind::kRoamed, 0, {}});
+}
+
+void on_radio_connect_done(int result)
+{
+    push_net_event({NetEvKind::kConnectDone, result, {}});
+}
+
+void on_radio_link_lost(int reason)
+{
+    push_net_event({NetEvKind::kLinkLost, reason, {}});
+}
+
+void on_radio_mac_changed(const uint8_t mac[6])
+{
+    NetEv ev = {NetEvKind::kMacChanged, 0, {}};
+    if (mac)
+        memcpy(ev.mac, mac, 6);
+    push_net_event(ev);
+}
+
+const struct swlan_events gEvents = {
+    on_radio_scan_done, on_radio_associated, on_radio_connect_done, on_radio_link_lost, on_rx,
+    on_rx_flush,        on_tx_ready,         on_radio_roamed,       on_rx_loan,         on_radio_mac_changed};
 
 // Frames on their way out: written one at a time into the radio's DMA buffers (switch_wlan_tx_frames, under its
 // gate), each copied once, straight from the mbuf chain. Sent and dropped frames are freed by the caller after the
@@ -180,11 +271,6 @@ size_t tx_fill(void *context, uint8_t *buffer, size_t room)
             c->droppedHead = m;
             ++c->dropped;
             continue;
-        }
-        if (kTrace) {
-            const swlan_frame_facts facts = swlan_frame_classify(buffer, length);
-            if (facts.kind != SWLAN_FRAME_OTHER)
-                swlan_trace_note_sent(&gTrace, facts, trace_now());
         }
         if (c->sentTail) {
             mbuf_setnextpkt(c->sentTail, m);
@@ -224,9 +310,18 @@ bool gTxPurge;
 
 void swlan::net::attached(IOEthernetController *controller, IOEthernetInterface *interface)
 {
-    gController = controller;
-    gInterface = interface;
+    __atomic_store_n(&gController, controller, __ATOMIC_RELEASE);
+    __atomic_store_n(&gInterface, interface, __ATOMIC_RELEASE);
     report_link();
+}
+
+void swlan::net::attached(ifnet_t ifp)
+{
+    if (!ifp)
+        return;
+    const int err = switch_wlan_addr_monitor_start(ifp, on_host_ipv4, on_host_ipv6, on_addr_wake);
+    if (err)
+        IOLog("SwitchWLAN: en0 address monitor failed to start (%d)\n", err);
 }
 
 // en0 brought up (IFF_UP), on the work loop. IONetworkInterface's start thread begins halted and never calls
@@ -288,14 +383,46 @@ void swlan::net::multicast_all(bool all)
     push_multicast();
 }
 
+void swlan::net::drain_en0_events()
+{
+    for (;;) {
+        const uint32_t tail = __atomic_load_n(&gNetEvTail, __ATOMIC_RELAXED);
+        const uint32_t head = __atomic_load_n(&gNetEvHead, __ATOMIC_ACQUIRE);
+        if (tail == head)
+            break;
+        const NetEv ev = gNetEvents[tail & (kNetEvCap - 1u)];
+        __atomic_store_n(&gNetEvTail, tail + 1u, __ATOMIC_RELEASE);
+        switch (ev.kind) {
+        case NetEvKind::kScanDone:
+            scan_done();
+            break;
+        case NetEvKind::kAssociated:
+            associated();
+            break;
+        case NetEvKind::kRoamed:
+            roamed();
+            break;
+        case NetEvKind::kConnectDone:
+            connect_done(ev.arg);
+            break;
+        case NetEvKind::kLinkLost:
+            link_lost(ev.arg);
+            break;
+        case NetEvKind::kMacChanged:
+            mac_changed(ev.mac);
+            break;
+        }
+    }
+    if (__atomic_exchange_n(&gLinkRatePending, 0u, __ATOMIC_ACQ_REL))
+        report_link();
+}
+
 void swlan::net::set_link(bool up)
 {
-    if (!gLinkLock)
+    if (!__atomic_load_n(&gStarted, __ATOMIC_ACQUIRE))
         return;
-    IOLockLock(gLinkLock);
-    gLinkUp = up;
-    ++gLinkGen;
-    IOLockUnlock(gLinkLock);
+    __atomic_store_n(&gLinkUp, up ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&gLinkGen, 1u, __ATOMIC_RELEASE);
     report_link();
 }
 
@@ -306,9 +433,91 @@ void swlan::net::purge()
     __atomic_store_n(&gTxPurge, true, __ATOMIC_RELEASE);
 }
 
+bool swlan::net::set_mac(const uint8_t mac[6])
+{
+    if (!mac)
+        return false;
+    const uint64_t next = pack_mac(mac);
+    const uint64_t prev = __atomic_exchange_n(&gActiveMacPacked, next, __ATOMIC_ACQ_REL);
+    if (prev == next)
+        return false;
+    if (ifnet_t ifp = ifnet())
+        ifnet_set_lladdr(ifp, mac, 6);
+    return true;
+}
+
+int swlan::net::set_lladdr(void *request)
+{
+    const auto *ifr = static_cast<const struct ifreq *>(request);
+    if (!ifr || ifr->ifr_addr.sa_len != 6)
+        return EINVAL;
+    const auto *mac = reinterpret_cast<const uint8_t *>(ifr->ifr_addr.sa_data);
+    if ((mac[0] & 1u) != 0u || (static_cast<unsigned>(mac[0]) | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) == 0u)
+        return EINVAL;
+    const int r = switch_wlan_set_mac(mac);
+    if (r)
+        return r > 0 ? r : EINVAL;
+    mac_changed(mac);
+    return 0;
+}
+
+int swlan::net::get_tcp_kao_max(void *request)
+{
+    auto *ifr = static_cast<struct ifreq *>(request);
+    if (!ifr)
+        return EINVAL;
+#ifdef ifr_tcp_kao_max
+    ifr->ifr_tcp_kao_max = SWLAN_TCPKA_MAX_SESSIONS;
+#else
+    ifr->ifr_intval = static_cast<int>(SWLAN_TCPKA_MAX_SESSIONS);
+#endif
+    return 0;
+}
+
 ifnet_t swlan::net::ifnet()
 {
     return gInterface ? gInterface->getIfnet() : nullptr;
+}
+
+unsigned swlan::net::collect_keepalives(const uint8_t src_mac[6], struct swlan_keepalive_frame *out, unsigned max_out,
+                                        struct swlan_tcp_keepalive *tcp_out, unsigned tcp_max, unsigned *tcp_count)
+{
+    if (tcp_count)
+        *tcp_count = 0;
+    ifnet_t ifp = ifnet();
+    const bool wantMka = out && max_out;
+    const bool wantTcp = tcp_out && tcp_max;
+    if (!ifp || (!wantMka && !wantTcp) || (wantMka && !src_mac))
+        return 0;
+    return switch_wlan_collect_keepalives(ifp, src_mac, out, max_out, tcp_out, tcp_max, tcp_count);
+}
+
+int swlan::net::notify_tcp_keepalive_timeout(const struct swlan_tcp_keepalive &ka)
+{
+    ifnet_t ifp = ifnet();
+    if (!ifp)
+        return ENXIO;
+    return switch_wlan_notify_tcp_keepalive_timeout(ifp, &ka);
+}
+
+mbuf_t swlan::net::attachRxLoan(uint8_t *base, uint32_t offset, size_t length, size_t bufferSize, uint32_t id,
+                                swlan_rx_release_fn release, void *releaseContext)
+{
+    if (!base || !release || id >= kRxLoanSlots || length < 14 || offset > bufferSize || length > bufferSize - offset)
+        return nullptr;
+    mbuf_t m = nullptr;
+    if (mbuf_gethdr(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m) || !m)
+        return nullptr;
+    RxLoanSlot &slot = gRxLoanSlots[id];
+    slot = {release, releaseContext, id};
+    if (mbuf_attachcluster(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m, reinterpret_cast<caddr_t>(base), rx_cluster_free,
+                           bufferSize, reinterpret_cast<caddr_t>(&slot))) {
+        mbuf_freem(m);
+        return nullptr;
+    }
+    mbuf_setdata(m, base + offset, length);
+    mbuf_pkthdr_setlen(m, length);
+    return m;
 }
 
 extern "C" void switch_wlan_net_counters(struct swlan_net_counters *out)
@@ -322,35 +531,27 @@ extern "C" void switch_wlan_net_counters(struct swlan_net_counters *out)
     out->rx_batches = gRxBatches;
 }
 
-extern "C" void switch_wlan_net_trace(struct swlan_trace_counts *out)
-{
-    *out = gTrace.c;
-}
-
 // The link's transmit PHY rate: the controller's IOLinkSpeed and the ifnet's bandwidths.
 extern "C" void switch_wlan_net_rate(uint64_t bps)
 {
-    if (!bps || !gLinkLock)
+    if (!bps || !__atomic_load_n(&gStarted, __ATOMIC_ACQUIRE))
         return;
-    IOLockLock(gLinkLock);
-    const bool changed = gLinkBps != bps;
-    gLinkBps = bps;
-    if (changed)
-        ++gLinkGen;
-    IOLockUnlock(gLinkLock);
-    if (changed)
+    const uint64_t prev = __atomic_exchange_n(&gLinkBps, bps, __ATOMIC_ACQ_REL);
+    if (prev == bps)
+        return;
+    __atomic_fetch_add(&gLinkGen, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gLinkRatePending, 1u, __ATOMIC_RELEASE);
+    if (!swlan::net::signal_en0_events()) {
+        __atomic_store_n(&gLinkRatePending, 0u, __ATOMIC_RELAXED);
         report_link();
+    }
 }
 
 void switch_wlan_net_start(IOService *radio, IOWorkLoop *loop, const uint8_t mac[6])
 {
-    if (gLinkLock)
+    if (__atomic_exchange_n(&gStarted, 1u, __ATOMIC_ACQ_REL))
         return;
-    gLinkLock = IOLockAlloc();
-    if (!gLinkLock) {
-        IOLog("SwitchWLAN: no lock for en0\n");
-        return;
-    }
+    __atomic_store_n(&gActiveMacPacked, pack_mac(mac), __ATOMIC_RELEASE);
     switch_wlan_set_events(&gEvents);
     swlan::net::publish(radio, loop, mac);
 }
