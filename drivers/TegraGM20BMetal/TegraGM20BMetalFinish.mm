@@ -156,8 +156,14 @@ static void dispatchScheduled(SwitchMetalCommandBuffer *cb, NSArray *handlers,
                               std::vector<SwitchMetalDeferredPresent> scheduledPresents = {},
                               bool inlinePresents = false)
 {
-    if (inlinePresents && !handlers.count && !scheduledPresents.empty() && cb->_queue->_handlerExec.idle() &&
-        (!cb->_before || cb->_before->_scheduledTurn.ran())) {
+    bool canInlinePresents = inlinePresents && !handlers.count && !scheduledPresents.empty() &&
+                             ![NSThread isMainThread] && cb->_queue->_handlerExec.idle() &&
+                             (!cb->_before || cb->_before->_scheduledTurn.ran());
+    if (canInlinePresents)
+        for (const SwitchMetalDeferredPresent &p : scheduledPresents)
+            if (p.kind != SwitchMetalDeferredPresent::Kind::Immediate)
+                canInlinePresents = false;
+    if (canInlinePresents) {
         if (cb->_presents.load(std::memory_order_acquire))
             for (const SwitchMetalDeferredPresent &p : scheduledPresents)
                 gm20bRunDeferredPresent(p);

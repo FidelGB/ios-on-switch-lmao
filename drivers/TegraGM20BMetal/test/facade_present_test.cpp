@@ -1436,14 +1436,15 @@ void clientSurfaceDrawableDirectCommitSubmitsBeforePresentingWithNoPromise()
     [cb presentDrawable:drawable afterMinimumDuration:0.032];
     [cb commit];
 
-    EXPECT_EQ(drawable.presents, 3) << "direct-committed client frame must present inline before commit returns";
     EXPECT_EQ(cb.status, MTLCommandBufferStatusScheduled);
     {
         std::lock_guard<std::mutex> l(kernel_model::callLock);
         EXPECT_EQ(m.jobs.size(), jobsBefore + 1u) << "direct commit must submit GPU job before presenting";
         EXPECT_TRUE(m.promiseCalls.empty()) << "direct commit already submitted so it must not create writer promises";
     }
+    [cb waitUntilScheduled];
 
+    EXPECT_EQ(drawable.presents, 3) << "direct-committed client frame must present on handler queue before scheduled";
     const std::vector<RecordedPresent> events = [drawable recorded];
     ASSERT_EQ(events.size(), 3u);
     EXPECT_EQ(events[0].kind, RecordedPresent::Kind::Immediate);
@@ -1451,12 +1452,163 @@ void clientSurfaceDrawableDirectCommitSubmitsBeforePresentingWithNoPromise()
     EXPECT_DOUBLE_EQ(events[1].value, 123.5);
     EXPECT_EQ(events[2].kind, RecordedPresent::Kind::AfterMinimumDuration);
     EXPECT_DOUBLE_EQ(events[2].value, 0.032);
+    for (const RecordedPresent &e : events)
+        EXPECT_EQ(e.threadName, "com.brunostjohn.switch.gm20b.handlers")
+            << "direct commit must not invoke presentDrawable synchronously on the committing thread";
 
     ASSERT_TRUE(gate.waitKernelWait());
     gate.completeAll(m);
     [cb waitUntilCompleted];
     EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted);
     EXPECT_EQ(drawable.presents, 3);
+}
+
+void clientSurfaceDrawableAtCommitEarlySchedulesUnbackedAndDefersWhenBackedUp()
+{
+    const Opened o = openPacked(false);
+    ASSERT_TRUE(o.device != nil && o.state != nil) << o.why;
+    id<MTLCommandQueue> queue = [o.device newCommandQueue];
+    id<MTLCommandQueue> otherQueue = [o.device newCommandQueue];
+    id<MTLTexture> frame = surfaceTarget(o.device);
+    id<MTLTexture> scratch = plainTarget(o.device);
+    ASSERT_TRUE(frame != nil && scratch != nil);
+    ASSERT_GE(jobsOfDrawn(queue, frame, o.state, nil), 1u);
+
+    kernel_model::Model &m = kernel_model::model;
+    const auto makeNonDirect = [&](id<MTLCommandQueue> q, id<MTLTexture> tex, SurfaceDrawable *drawable) {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        drawInto(cb, tex, o.state);
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit endEncoding];
+        if (drawable)
+            [cb presentDrawable:drawable];
+        return cb;
+    };
+
+    // Unbacked queue on a non-main thread: scheduleAppEarly creates the writer promise and presents inline at commit.
+    {
+        for (int i = 0; i < 200 && gRM->waitingCommitted.load(std::memory_order_acquire) != 0; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        ASSERT_EQ(gRM->waitingCommitted.load(std::memory_order_acquire), 0u);
+        dispatch_semaphore_t inJob = dispatch_semaphore_create(0);
+        dispatch_semaphore_t releaseJob = dispatch_semaphore_create(0);
+        const kernel_model::HooksCleared cleared;
+        SemGuard jobGuard{releaseJob};
+        {
+            std::lock_guard<std::mutex> l(kernel_model::callLock);
+            m.jobAdded = [&m, inJob, releaseJob] {
+                const auto &j = m.jobs.back();
+                __atomic_store_n(&m.fence(j.channel - 1).completed, j.seqno, __ATOMIC_RELEASE);
+                dispatch_semaphore_signal(inJob);
+                dispatch_semaphore_wait(releaseJob, DISPATCH_TIME_FOREVER);
+            };
+        }
+
+        SurfaceDrawable *drawable = [SurfaceDrawable new];
+        drawable.texture = frame;
+        id<MTLCommandBuffer> cb = nil;
+        std::thread([&] {
+            pthread_setname_np("test.bg.commit");
+            cb = makeNonDirect(queue, frame, drawable);
+            [cb commit];
+            EXPECT_EQ(cb.status, MTLCommandBufferStatusScheduled);
+            EXPECT_EQ(drawable.presents, 1) << "unbacked background immediate present must complete inline at commit";
+            [cb waitUntilScheduled];
+        }).join();
+
+        const std::vector<RecordedPresent> events = [drawable recorded];
+        ASSERT_EQ(events.size(), 1u);
+        EXPECT_EQ(events[0].kind, RecordedPresent::Kind::Immediate);
+        EXPECT_EQ(events[0].threadName, "test.bg.commit");
+
+        ASSERT_FALSE(dispatch_semaphore_wait(inJob, dispatch_time(DISPATCH_TIME_NOW, 10 * int64_t(NSEC_PER_SEC))));
+        jobGuard.release();
+        [cb waitUntilCompleted];
+        EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted);
+        {
+            std::lock_guard<std::mutex> l(kernel_model::callLock);
+            ASSERT_EQ(m.promiseCalls.size(), 1u);
+            EXPECT_EQ(m.promiseCalls[0].op, uint32_t(TegraGM20BPromiseMake));
+            EXPECT_NE(m.jobs.back().flags & TegraGM20BJobFulfills, 0u);
+        }
+    }
+
+    // Backed-up submit worker: commit defers promise creation and present until gm20b.submit reaches queueHead.
+    {
+        dispatch_semaphore_t inBlock = dispatch_semaphore_create(0);
+        dispatch_semaphore_t releaseBlock = dispatch_semaphore_create(0);
+        dispatch_semaphore_t inSecond = dispatch_semaphore_create(0);
+        dispatch_semaphore_t releaseSecond = dispatch_semaphore_create(0);
+        std::atomic<int> jobNo{0};
+        const kernel_model::HooksCleared cleared;
+        SemGuard blockGuard{releaseBlock};
+        SemGuard secondGuard{releaseSecond};
+        size_t promisesBefore = 0;
+        {
+            std::lock_guard<std::mutex> l(kernel_model::callLock);
+            promisesBefore = m.promiseCalls.size();
+            m.jobAdded = [&m, &jobNo, inBlock, releaseBlock, inSecond, releaseSecond] {
+                const auto &j = m.jobs.back();
+                __atomic_store_n(&m.fence(j.channel - 1).completed, j.seqno, __ATOMIC_RELEASE);
+                const int n = jobNo.fetch_add(1, std::memory_order_acq_rel) + 1;
+                if (n == 1) {
+                    dispatch_semaphore_signal(inBlock);
+                    dispatch_semaphore_wait(releaseBlock, DISPATCH_TIME_FOREVER);
+                } else if (n == 2) {
+                    dispatch_semaphore_signal(inSecond);
+                    dispatch_semaphore_wait(releaseSecond, DISPATCH_TIME_FOREVER);
+                }
+            };
+        }
+
+        id<MTLCommandBuffer> blocker = makeNonDirect(otherQueue, scratch, nil);
+        [blocker commit];
+        ASSERT_FALSE(dispatch_semaphore_wait(inBlock, dispatch_time(DISPATCH_TIME_NOW, 10 * int64_t(NSEC_PER_SEC))));
+
+        SurfaceDrawable *drawable = [SurfaceDrawable new];
+        drawable.texture = frame;
+        id<MTLCommandBuffer> cb = nil;
+        std::thread([&] {
+            pthread_setname_np("test.bg.backed");
+            cb = makeNonDirect(queue, frame, drawable);
+            [cb commit];
+        }).join();
+
+        EXPECT_EQ(cb.status, MTLCommandBufferStatusCommitted)
+            << "backed-up submit worker must not early-schedule at commit";
+        EXPECT_EQ(drawable.presents, 0) << "backed-up submit worker must defer present until queueHead";
+
+        blockGuard.release();
+        ASSERT_FALSE(dispatch_semaphore_wait(inSecond, dispatch_time(DISPATCH_TIME_NOW, 10 * int64_t(NSEC_PER_SEC))));
+        [cb waitUntilScheduled];
+        EXPECT_EQ(drawable.presents, 1);
+        const std::vector<RecordedPresent> events = [drawable recorded];
+        ASSERT_EQ(events.size(), 1u);
+        EXPECT_EQ(events[0].threadName, "com.brunostjohn.switch.gm20b.handlers");
+
+        secondGuard.release();
+        [blocker waitUntilCompleted];
+        [cb waitUntilCompleted];
+        EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted);
+        {
+            std::lock_guard<std::mutex> l(kernel_model::callLock);
+            ASSERT_EQ(m.promiseCalls.size(), promisesBefore + 1u);
+            EXPECT_EQ(m.promiseCalls.back().op, uint32_t(TegraGM20BPromiseMake));
+        }
+    }
+
+    // Main thread immediate present never runs inline inside commit (dispatches through _handlerExec).
+    {
+        SurfaceDrawable *drawable = [SurfaceDrawable new];
+        drawable.texture = frame;
+        id<MTLCommandBuffer> cb = makeNonDirect(queue, frame, drawable);
+        [cb commit];
+        [cb waitUntilScheduled];
+        [cb waitUntilCompleted];
+        const std::vector<RecordedPresent> events = [drawable recorded];
+        ASSERT_EQ(events.size(), 1u);
+        EXPECT_EQ(events[0].threadName, "com.brunostjohn.switch.gm20b.handlers");
+    }
 }
 
 }  // namespace
@@ -1562,4 +1714,10 @@ TEST(GM20BFacadePresent, ClientSurfaceDrawablePresentsAtScheduledTimeWithWriterP
 TEST(GM20BFacadePresent, ClientSurfaceDrawableDirectCommitSubmitsBeforePresentingWithNoPromise)
 {
     switch_ios::test::ExpectPassesInFreshProcess(clientSurfaceDrawableDirectCommitSubmitsBeforePresentingWithNoPromise);
+}
+
+TEST(GM20BFacadePresent, ClientSurfaceDrawableAtCommitEarlySchedulesUnbackedAndDefersWhenBackedUp)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(
+        clientSurfaceDrawableAtCommitEarlySchedulesUnbackedAndDefersWhenBackedUp);
 }

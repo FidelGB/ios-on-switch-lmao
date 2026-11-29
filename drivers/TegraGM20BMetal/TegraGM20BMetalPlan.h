@@ -215,7 +215,7 @@ class SwitchMetalCommandPlan {
     }
 
     // The writer's (or the one thread that has the plan after its commit)
-    UseSpan ownSpan(uint32_t index)
+    UseSpan ownSpan(uint32_t index) const
     {
         return index ? useSpans_.own(index) : UseSpan{};
     }
@@ -750,8 +750,16 @@ public:
     }
 
     size_t storageBytes() const;
+    void trimStampStorage(size_t maxSlots);
     void clear();
     void swapClean(SwitchMetalCommandPlan &other) noexcept;
+
+    template <typename F> void forEachOwnOpUse(size_t at, F visit) const
+    {
+        const UseSpan span = ownSpan(operations_.own(at).uses);
+        for (uint32_t i = 0; i < span.count; ++i)
+            visit(uses_.own(span.begin + i));
+    }
 
     template <typename F> void forEachOperationUse(size_t from, size_t to, F visit) const
     {

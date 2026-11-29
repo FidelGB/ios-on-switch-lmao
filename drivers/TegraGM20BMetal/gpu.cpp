@@ -243,7 +243,7 @@ PlacedProgram noPixelProgram()
 // The render server's: what one 720p screen's composition holds. A client's: the most it grows a chunk to (chunkSize).
 const Device::Sizes Device::kSizes[2] = {
     {16 << 20, 16 << 20, 4 << 20, 2 << 20, 4 << 20},
-    {1 << 20, 2 << 20, 512 << 10, 128 << 10, 256 << 10},
+    {1 << 20, 2 << 20, 512 << 10, 256 << 10, 256 << 10},
 };
 
 const FormatInfo *formatInfo(uint32_t mtl)

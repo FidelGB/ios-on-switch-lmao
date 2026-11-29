@@ -216,6 +216,12 @@ void gm20bRecordingDone(SwitchMetalCommandBuffer *b)
         return;
     b->_recordingReturned = true;
     b->_recycledRenderEncoder = nil;
+    constexpr size_t kMaxKeptStampSlots = 2048;
+    b->_plan.trimStampStorage(kMaxKeptStampSlots);
+    if (b->_ownerStamps.capacity() > kMaxKeptStampSlots) {
+        std::vector<uint32_t>().swap(b->_ownerStamps);
+        b->_ownerEpoch = 1;
+    }
     constexpr size_t kKeptBytes = 1 << 20;  // (a command buffer of a few megabytes of setBytes: its own, freed)
     uint64_t bytes = 0;
     for (const gm20b::Buffer &k : b->_bytes.chunks)

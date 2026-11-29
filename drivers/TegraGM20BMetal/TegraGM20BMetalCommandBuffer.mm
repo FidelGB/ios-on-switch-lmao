@@ -351,6 +351,8 @@ void gm20bEndEncoder(__unsafe_unretained SwitchMetalCommandBuffer *cb)
         _directIneligible = true;
         gm20bPipelineStop(self, VetoVariant);
     }
+    if (cmd.op == OpPredicate)
+        gm20bPipelineStop(self, VetoOps);
     if (!_directIneligible &&
         ((!_encOpen && cmd.op != OpRender) ||
          (cmd.op != OpDraw && cmd.op != OpDrawIndexed && cmd.op != OpRender && cmd.op != OpEnd &&

@@ -951,4 +951,173 @@ TEST(GM20BRecordCost, FormatInfoLookupMatchesAllBounds)
     EXPECT_EQ(gm20b::formatInfo(UINT32_MAX), nullptr);
 }
 
+TEST(GM20BRecordCost, StampSlotChurnKeepsRecordingsPooledAndZeroAbandons)
+{
+    Bench &b = bench();
+    ASSERT_TRUE(b.device != nil && b.state != nil);
+    constexpr int kChurn = 25000, kPasses = 20, kHomeDraws = 125, kHomeTargets = 4, kSide = 256, kWarmFrames = 15,
+                  kMeasuredFrames = 48;
+
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+    const uint64_t dropsLargeBeforeChurn = gm20bRecordingCounts().dropsLarge;
+#endif
+    uint32_t peakSlot = 0;
+    @autoreleasepool {
+        MTLDepthStencilDescriptor *dsd = [MTLDepthStencilDescriptor new];
+        std::vector<id<MTLDepthStencilState>> churn;
+        churn.reserve(kChurn);
+        for (int i = 0; i < kChurn; ++i) {
+            id<MTLDepthStencilState> ds = [b.device newDepthStencilStateWithDescriptor:dsd];
+            ASSERT_NE(ds, nil);
+            peakSlot = std::max(peakSlot, gm20bEnsureStampSlot(gm20bAsStampedObject(ds)));
+            churn.push_back(ds);
+        }
+        id<MTLBuffer> highBuf = [b.device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        ASSERT_NE(highBuf, nil);
+        const uint32_t highSlot = gm20bEnsureStampSlot(gm20bAsStampedObject(highBuf));
+        EXPECT_GE(peakSlot, uint32_t(kChurn));
+        EXPECT_GT(highSlot, uint32_t(kChurn));
+
+        // Stamp a high-slot buffer so all per-CB stamp vectors exceed kKeptBytes, then verify completion trims them
+        // instead of dropping the recording.
+        id<MTLCommandBuffer> highCb = [b.queue commandBuffer];
+        MTLRenderPassDescriptor *pd = [MTLRenderPassDescriptor renderPassDescriptor];
+        pd.colorAttachments[0].texture = b.targets[0];
+        pd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [highCb renderCommandEncoderWithDescriptor:pd];
+        [enc setRenderPipelineState:b.state];
+        [enc setVertexBuffer:highBuf offset:0 atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        [enc endEncoding];
+        [highCb commit];
+        [highCb waitUntilCompleted];
+        ASSERT_EQ(highCb.status, MTLCommandBufferStatusCompleted);
+    }
+
+    std::vector<id<MTLTexture>> targets;
+    for (int i = 0; i < kHomeTargets; ++i) {
+        id<MTLTexture> tex = texture(b.device, kSide, kSide, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+        ASSERT_NE(tex, nil);
+        const uint32_t slot = gm20bEnsureStampSlot(gm20bAsStampedObject(tex));
+        EXPECT_LT(slot, 256u) << "min-heap free list must hand back compact low stamp slots after churn";
+        targets.push_back(tex);
+    }
+    MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                  width:kSide
+                                                                                 height:kSide
+                                                                              mipmapped:NO];
+    sd.storageMode = MTLStorageModeMemoryless;
+    sd.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> scratch = [b.device newTextureWithDescriptor:sd];
+    ASSERT_NE(scratch, nil);
+    EXPECT_LT(gm20bEnsureStampSlot(gm20bAsStampedObject(scratch)), 256u);
+
+    std::vector<MTLRenderPassDescriptor *> passDescs;
+    passDescs.reserve(kPasses);
+    for (int pass = 0; pass < kPasses; ++pass) {
+        MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
+        d.colorAttachments[0].texture = targets[size_t(pass % kHomeTargets)];
+        d.colorAttachments[0].loadAction = pass < kHomeTargets ? MTLLoadActionClear : MTLLoadActionLoad;
+        d.colorAttachments[0].storeAction = MTLStoreActionStore;
+        d.colorAttachments[1].texture = scratch;
+        d.colorAttachments[1].loadAction = MTLLoadActionClear;
+        d.colorAttachments[1].storeAction = MTLStoreActionDontCare;
+        passDescs.push_back(d);
+    }
+
+    const uint8_t zeros[256] = {};
+    const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const auto encode = [&](id<MTLCommandBuffer> cb) {
+        for (int pass = 0; pass < kPasses; ++pass) {
+            id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:passDescs[size_t(pass)]];
+            [e setRenderPipelineState:b.state];
+            const int mine = kHomeDraws / kPasses + (pass < kHomeDraws % kPasses ? 1 : 0);
+            for (int draw = 0; draw < mine; ++draw) {
+                const float x = float(draw % 8) / 4.0f - 1.0f, y = float(pass % 6) / 3.0f - 1.0f;
+                const float vertices[16] = {x, y,        0, 1, x + 0.25f, y,        0, 1,
+                                            x, y + 0.3f, 0, 1, x + 0.25f, y + 0.3f, 0, 1};
+                [e setVertexBytes:vertices length:sizeof vertices atIndex:1];
+                [e setVertexBytes:identity length:sizeof identity atIndex:2];
+                [e setVertexBytes:zeros length:sizeof zeros atIndex:0];
+                [e setVertexBytes:zeros length:sizeof zeros atIndex:3];
+                for (NSUInteger slot = 0; slot < 4; ++slot)
+                    [e setFragmentBytes:zeros length:sizeof zeros atIndex:slot];
+                [e setScissorRect:MTLScissorRect{NSUInteger((draw % 8) * 32), NSUInteger((pass % 8) * 32), 32, 32}];
+                [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+            }
+            [e endEncoding];
+        }
+    };
+
+    const auto runFrames = [&](int frames) {
+        std::vector<id<MTLCommandBuffer>> held;
+        for (int i = 0; i < frames; ++i)
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [b.queue commandBuffer];
+                encode(cb);
+                [cb commit];
+                [cb waitUntilScheduled];
+                held.push_back(cb);
+                if (held.size() == 3) {
+                    for (id<MTLCommandBuffer> h : held) {
+                        [h waitUntilCompleted];
+                        ASSERT_EQ(h.status, MTLCommandBufferStatusCompleted);
+                    }
+                    held.clear();
+                }
+            }
+        for (id<MTLCommandBuffer> h : held) {
+            [h waitUntilCompleted];
+            ASSERT_EQ(h.status, MTLCommandBufferStatusCompleted);
+        }
+    };
+
+    runFrames(kWarmFrames);
+
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+    const SwitchMetalRecordingCounts recBefore = gm20bRecordingCounts();
+#endif
+#if SWITCH_METAL_DIAGNOSTICS
+    const uint64_t otherWorkBefore = gRM->stats.pipelineAbandons[__builtin_ctz(VetoOtherWork)];
+#endif
+
+    runFrames(kMeasuredFrames);
+
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+    const SwitchMetalRecordingCounts recAfter = gm20bRecordingCounts();
+    EXPECT_EQ(recAfter.dropsLarge - dropsLargeBeforeChurn, 0u);
+    EXPECT_EQ(recAfter.misses - recBefore.misses, 0u);
+#endif
+#if SWITCH_METAL_DIAGNOSTICS
+    EXPECT_EQ(gRM->stats.pipelineAbandons[__builtin_ctz(VetoOtherWork)] - otherWorkBefore, 0u);
+#endif
+#if SWITCH_METAL_PROF
+    // Measure gm20bPipelineStep() ahead-encode worker allocations before commit (kernel_model::submitJob itself
+    // allocates host std::vectors inside the test mock on commit).
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [b.queue commandBuffer];
+        const uint64_t workerMallocsBefore =
+            gRM->raw->stats.encode.counts[size_t(gm20b::EncodeCount::Mallocs)].load(std::memory_order_relaxed);
+        record_count recCounts{};
+        record_count_start();
+        encode(cb);
+        record_count_stop(&recCounts);
+        const uint32_t aheadVeto =
+            [((NSNumber * (*)(id, SEL)) objc_msgSend)((id)cb, sel_registerName("switchMetalWaitAhead"))
+                unsignedIntValue];
+        const uint64_t workerMallocsAfterAhead =
+            gRM->raw->stats.encode.counts[size_t(gm20b::EncodeCount::Mallocs)].load(std::memory_order_relaxed);
+        [cb commit];
+        [cb waitUntilCompleted];
+        ASSERT_EQ(cb.status, MTLCommandBufferStatusCompleted);
+        NSDictionary *p = ((NSDictionary * (*)(id, SEL)) objc_msgSend)((id)cb, sel_registerName("switchMetalPipelined"));
+        EXPECT_EQ(aheadVeto, 0u);
+        EXPECT_GE([p[@"pipelined"] intValue], 15);
+        EXPECT_EQ(recCounts.mallocs, 0u);
+        EXPECT_EQ(workerMallocsAfterAhead - workerMallocsBefore, 0u);
+    }
+#endif
+}
+
 }  // namespace

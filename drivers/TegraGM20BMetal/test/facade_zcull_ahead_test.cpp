@@ -188,8 +188,7 @@ TEST(GM20BFacadeZcullAhead, AStopBetweenTheStoreAndTheLoadCarriesTheRegionIntoTh
     EXPECT_EQ(m.carried, 1);
 }
 
-// A compute encoder between the store and the load halts the encode ahead before it (VetoOps): the same carry, past a
-// depth prepass, a compute pass and the main pass that loads the depth
+// A compute encoder between the store and the load encodes ahead cleanly and carries the region across it.
 TEST(GM20BFacadeZcullAhead, AComputeEncoderBetweenTheStoreAndTheLoadCarriesTheRegion)
 {
     ASSERT_TRUE(openedWithZcull().device != nil);
@@ -199,9 +198,9 @@ TEST(GM20BFacadeZcullAhead, AComputeEncoderBetweenTheStoreAndTheLoadCarriesTheRe
         },
         true);
     EXPECT_EQ(m.status, MTLCommandBufferStatusCompleted);
-    EXPECT_NE(m.stopped & uint32_t(VetoOps), 0u);
+    EXPECT_EQ(m.stopped, 0u);
     EXPECT_EQ(m.givenBack, 0u);
-    EXPECT_GE(m.pipelined, kShape.passes + 1);
+    EXPECT_GE(m.pipelined, kShape.passes + 2);
     EXPECT_EQ(m.passes, 2);
     EXPECT_EQ(m.loads, 1);
     EXPECT_EQ(m.carried, 1);

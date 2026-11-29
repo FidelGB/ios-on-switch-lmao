@@ -14,6 +14,8 @@
 #include "heap_fit.h"
 #include "limits_fill.h"
 
+#include <algorithm>
+#include <functional>
 #include <malloc/malloc.h>
 
 #if SWITCH_FRAME_TIMELINE
@@ -91,6 +93,7 @@ uint32_t gm20bAssignStampSlot(__unsafe_unretained SwitchMetalObject *object)
         return existing;
     uint32_t slot = 0;
     if (!gFreeStampSlots.empty()) {
+        std::pop_heap(gFreeStampSlots.begin(), gFreeStampSlots.end(), std::greater<uint32_t>{});
         slot = gFreeStampSlots.back();
         gFreeStampSlots.pop_back();
     } else {
@@ -104,6 +107,7 @@ void gm20bReleaseStampSlot(uint32_t slot)
 {
     std::lock_guard<gm20b::UnfairMutex> l(gStampSlotLock);
     gFreeStampSlots.push_back(slot);
+    std::push_heap(gFreeStampSlots.begin(), gFreeStampSlots.end(), std::greater<uint32_t>{});
 }
 
 @implementation SwitchMetalObject

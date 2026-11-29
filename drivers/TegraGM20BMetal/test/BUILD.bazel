@@ -7846,3 +7846,12 @@ rust_test(
     srcs = ["//drivers/TegraGM20BMetal:translate/NativeMetalTessModes.rs"],
     edition = "2024",
 )
+
+facade_test(
+    name = "facade_runtime_pacing_test",
+    srcs = [
+        "facade_compute.h",
+        "facade_drawn.h",
+        "facade_runtime_pacing_test.cpp",
+    ],
+)

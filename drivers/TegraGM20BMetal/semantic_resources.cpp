@@ -94,6 +94,23 @@ size_t SwitchMetalCommandPlan::rangeStorageBytes() const
     return bytes;
 }
 
+void SwitchMetalCommandPlan::trimStampStorage(size_t maxSlots)
+{
+    if (slotFacts_.capacity() > maxSlots || slotFactsEpoch_.capacity() > maxSlots) {
+        std::vector<SwitchMetalResourceFacts>().swap(slotFacts_);
+        std::vector<uint32_t>().swap(slotFactsEpoch_);
+        factsEpoch_ = 1;
+    }
+    if (useStamps_.capacity() > maxSlots) {
+        std::vector<UseStamp>().swap(useStamps_);
+        useStampEpoch_ = 1;
+    }
+    if (encoderUseStamps_.capacity() > maxSlots) {
+        std::vector<EncoderUseStamp>().swap(encoderUseStamps_);
+        encoderUseEpoch_ = 1;
+    }
+}
+
 void SwitchMetalCommandPlan::prepareRange(size_t from, size_t to)
 {
     if (findRange(from, to))

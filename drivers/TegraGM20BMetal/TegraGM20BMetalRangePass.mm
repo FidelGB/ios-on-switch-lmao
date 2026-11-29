@@ -164,15 +164,18 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
         shaderTestsDepth |= subPass.shaderTestsDepth;
         testsStencil |= subPass.testsStencil;
     }
-    if (whole_ && !gm20bGroupedPass(cb, at)) {
+    const size_t fuseLimit = whole_ ? to_ : std::min(to_, ended_);
+    if (!gm20bGroupedPass(cb, at)) {
         const bool shadows = sampledShadows_ || standIns_;
         bool havePrevFusion = false;
         gm20b::FusionPass prevFusion;
         size_t prevBegin = at;
         size_t next = sub;
-        while (next < to_ && (own ? cb->_plan.ownOperation(next).op : cb->_plan.operation(next).op) == OpRender) {
+        while (next < fuseLimit && (own ? cb->_plan.ownOperation(next).op : cb->_plan.operation(next).op) == OpRender) {
             const auto &prevHeader = own ? cb->_plan.ownBegin(prevBegin) : cb->_plan.begin(prevBegin);
             const auto &nextHeader = own ? cb->_plan.ownBegin(next) : cb->_plan.begin(next);
+            if (nextHeader.end <= next || nextHeader.end > fuseLimit)
+                break;
             const size_t prevEnd = prevHeader.end - 1;
             if (gm20bGroupedPass(cb, next) || counters_->at(prevEnd) || counters_->at(next))
                 break;
@@ -191,7 +194,7 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
             gm20b::PassDesc fused;
             fused.mayFetch = false;
             size_t nextEnd = next;
-            for (; nextEnd == next || (nextEnd < to_ && gm20bContinuesPass(cb, nextEnd));
+            for (; nextEnd == next || (nextEnd < fuseLimit && gm20bContinuesPass(cb, nextEnd));
                  nextEnd = (own ? cb->_plan.ownBegin(nextEnd).end : cb->_plan.begin(nextEnd).end))
                 passStorageMasks(cb, nextEnd, fused, own);
             bool linearArrayedConflict = false;

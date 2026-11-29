@@ -7,6 +7,10 @@
 #include "texel_rows.h"
 #include "TegraGM20BJobABI.h"
 #import "TegraGM20BMetalPipeline.h"
+#if SWITCH_METAL_PROF
+#include "encode_mallocs.h"
+#include <optional>
+#endif
 
 void wakeSubmit(void *queue, uint32_t dependencies)
 {
@@ -377,7 +381,7 @@ static bool tryCommitDirect(SwitchMetalCommandBuffer *cb)
     cb->_submittedAll.store(true, std::memory_order_release);
     retireDirectRange(cb, &writes, std::move(cpu));
     releaseDirectDeviceOwner(r);
-    scheduled(cb, true);
+    scheduled(cb, false);
     releaseDirectActive(r, cb->_queue);
     finish(cb, nil);
     return true;
@@ -411,11 +415,11 @@ void commitBuffer(SwitchMetalCommandBuffer *cb)
     }
 #endif
     armEventWaits(cb);
-    if (r.raw->role() != gm20b::Device::Role::RenderServer)
-        scheduleAppEarly(cb, true);
+    const bool scheduledEarly = r.raw->role() != gm20b::Device::Role::RenderServer && scheduleAppEarly(cb, true);
     SWITCH_METAL_DIAGNOSTIC(r.stats.deferred++);
-    if (const uint32_t submitter = r.submitThread.load(std::memory_order_acquire))
-        cb->_submitOwner.setOwner(submitter);
+    if (!scheduledEarly)
+        if (const uint32_t submitter = r.submitThread.load(std::memory_order_acquire))
+            cb->_submitOwner.setOwner(submitter);
     r.schedule.push({SwitchMetalScheduleChange::Commit, cb});
 }
 
@@ -630,17 +634,18 @@ static bool scheduleAppEarly(SwitchMetalCommandBuffer *cb, bool atCommit)
     if (cb->_pipelineVeto.load(std::memory_order_acquire) & VetoVariant)
         return false;
     for (const auto &[set, kernels] : cb->_computeJobs)
-        if (kernels->state() == gm20b::ComputeKernelSet<gm20b::ComputeState>::State::Pending)
+        if (kernels->state() != gm20b::ComputeKernelSet<gm20b::ComputeState>::State::Ready)
             return false;
     const bool ordered = atCommit || cb->_enqueueState.load(std::memory_order_acquire) == 1;
     if (ordered && cb->_before && !cb->_before->_scheduledTurn.ran())
         return false;
     // Non-presenting IOSurface writers wait for kernel submission before waitUntilScheduled returns so an immediate
     // IOSurfaceLock sees the write. Scheduled-time IOSurface drawables defer promise creation from the committing
-    // thread until gm20b.submit reaches queueHead (right before SubmitJob), avoiding handing an unfulfilled promise to
-    // backboardd while gm20b.submit is asleep or queued behind UI-QoS CPU contention.
+    // thread until gm20b.submit reaches queueHead only when the queue or worker is backed up.
     const bool hasScheduledPresents = cb->_hasScheduledPresents.load(std::memory_order_acquire);
-    if (atCommit && hasScheduledPresents)
+    if (atCommit && hasScheduledPresents &&
+        (cb->_queue->_queuedOnSubmit.load(std::memory_order_acquire) > 1 ||
+         gRM->waitingCommitted.load(std::memory_order_relaxed) != 0))
         return false;
     if (hasScheduledPresents || !cb->_presents.load(std::memory_order_acquire)) {
         static thread_local std::vector<uint64_t> handles;
@@ -660,7 +665,7 @@ static bool scheduleAppEarly(SwitchMetalCommandBuffer *cb, bool atCommit)
     }
     SWITCH_METAL_STAT(
         gm20b::frameCpuCounts().early[size_t(gm20b::EarlyOutcome::Made)].fetch_add(1, std::memory_order_relaxed));
-    scheduled(cb);
+    scheduled(cb, atCommit && hasScheduledPresents);
     if (!atCommit)
         markQueueScheduled(cb);
     return true;
@@ -689,7 +694,14 @@ static bool tryEarlySchedule(GM20BState &r, SwitchMetalCommandBuffer *cb, bool q
         return refused(O::Shape);
     const bool allChecked = readyChecked && cb->_segs.size() == 1;
     const bool variantPending = (cb->_pipelineVeto.load(std::memory_order_acquire) & VetoVariant) != 0;
-    if (!allChecked && (!cb->_computeJobs.empty() || variantPending))
+    bool computePending = false;
+    if (!allChecked)
+        for (const auto &[set, kernels] : cb->_computeJobs)
+            if (kernels->state() != gm20b::ComputeKernelSet<gm20b::ComputeState>::State::Ready) {
+                computePending = true;
+                break;
+            }
+    if (!allChecked && (computePending || variantPending))
         return refused(O::Pending);
     for (const SwitchMetalSegment &seg : cb->_segs)
         if (seg.event || seg.held)
@@ -877,6 +889,26 @@ static void closePromise()
     gRM->inflight.wake();
 }
 
+#if SWITCH_METAL_PROF
+struct WorkerMallocsScope {
+    gm20b::EncodeProfile profile;
+    std::optional<gm20b::EncodeMallocs> guard;
+    gm20b::EncodeTotals &totals;
+
+    explicit WorkerMallocsScope(gm20b::EncodeTotals &t) : guard(std::in_place, profile), totals(t)
+    {}
+
+    ~WorkerMallocsScope()
+    {
+        guard.reset();
+        if (const uint64_t m = profile.counts[size_t(gm20b::EncodeCount::Mallocs)])
+            totals.counts[size_t(gm20b::EncodeCount::Mallocs)].fetch_add(m, std::memory_order_relaxed);
+        if (const uint64_t f = profile.counts[size_t(gm20b::EncodeCount::Frees)])
+            totals.counts[size_t(gm20b::EncodeCount::Frees)].fetch_add(f, std::memory_order_relaxed);
+    }
+};
+#endif
+
 void submitLoop()
 {
     GM20BState &r = *gRM;
@@ -901,6 +933,9 @@ void submitLoop()
                 // nothing to submit: what the command buffer being recorded has published, encoded ahead of its commit
                 {
                     SubmitDeviceGuard guard(r);
+#if SWITCH_METAL_PROF
+                    WorkerMallocsScope mallocs(r.raw->stats.encode);
+#endif
                     if (gm20bPipelineStep())
                         continue;
                 }
@@ -953,9 +988,15 @@ void submitLoop()
                 dependencies = SwitchMetalRawProgress;
             }
             if (!error && !blocked && cb->_segNext < cb->_segs.size()) {
-                gm20bPipelineSplit(cb);
+                {
+#if SWITCH_METAL_PROF
+                    WorkerMallocsScope mallocs(r.raw->stats.encode);
+#endif
+                    gm20bPipelineSplit(cb);
+                    SwitchMetalSegment &range = cb->_segs[cb->_segNext];
+                    cb->_plan.prepareRange(range.from, range.to);
+                }
                 SwitchMetalSegment &range = cb->_segs[cb->_segNext];
-                cb->_plan.prepareRange(range.from, range.to);
                 // the completion's _loopContinue is written before its range's completed() releases the count
                 const bool loopRetiring = range.held && cb->_finishState.pending() != 0;
                 if (loopRetiring) {
@@ -1024,6 +1065,7 @@ void submitLoop()
                 if (cb->_queuedCounted.exchange(false, std::memory_order_acq_rel))
                     cb->_queue->_queuedOnSubmit.fetch_sub(1, std::memory_order_release);
                 r.waiting.retire(ticket);
+                r.waitingCommitted.store(uint32_t(r.waiting.committed()), std::memory_order_relaxed);
                 markQueueScheduled(cb);
                 releaseEarlyPromised(cb);
             } else

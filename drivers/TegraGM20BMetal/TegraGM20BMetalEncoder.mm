@@ -99,12 +99,13 @@ static void resetRenderEncoder(__unsafe_unretained SwitchMetalRenderEncoder *e)
         SwitchMetalPass fastFacts;
         if (gm20bPassReadFast(self, d, e, fastFacts)) {
             if (!_directIneligible) {
-                bool directOk = e->_visibility == nil;
+                bool directOk = e->_visibility == nil && e->_turn == 0;
                 for (uint8_t cm = fastFacts.colorMask; cm && directOk; cm &= uint8_t(cm - 1)) {
                     const SwitchMetalPass::Color &a = fastFacts.color[__builtin_ctz(cm)];
                     __unsafe_unretained SwitchMetalTexture *x = (SwitchMetalTexture *)a.texture;
                     const gm20b::Texture &raw = x->_raw;
-                    if ((a.store != MTLStoreActionStore && a.store != MTLStoreActionDontCare) ||
+                    if (a.level != 0 || raw.rotation != 0 ||
+                        (a.store != MTLStoreActionStore && a.store != MTLStoreActionDontCare) ||
                         raw.nativePlane != ~0u || raw.sampled || raw.standIn || raw.xrPlanes || raw.texelRows ||
                         raw.planarStandIn || gm20bFormatTarget(x) || gm20bWholeViewTarget(x) ||
                         gm20b::plainRowsPooled(raw) || gm20b::xrPlanesOverlap(raw) ||
@@ -122,8 +123,6 @@ static void resetRenderEncoder(__unsafe_unretained SwitchMetalRenderEncoder *e)
                          fastFacts.zeta[0].texture != fastFacts.zeta[1].texture))
                         directOk = false;
                 }
-                if (directOk && !_passes.empty() && canFusePassHeaders(_passes.own(_passes.size() - 1), fastFacts))
-                    directOk = false;
                 if (!directOk)
                     _directIneligible = true;
             }

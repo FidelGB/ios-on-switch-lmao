@@ -649,19 +649,51 @@ TEST(GM20BFacadeCommit, AnotherQueuesSubmissionTakesTheDeviceBack)
     EXPECT_EQ([p[@"pipelined"] intValue], 0);
 }
 
-// A compute encoder after pass 12 of 15, which an encode ahead does not take: the encoders before it are encoded ahead
-// (they go to the GPU at the commit's turn as a range of their own), the compute encoder and the rest at the commit
+// An eligible compute encoder is encoded ahead; an ineligible op (OpResetCommands) after pass 12 halts encode-ahead
+// before it while keeping the preceding encoders encoded ahead.
 TEST(GM20BFacadeCommit, EncodersBeforeAComputeEncoderAreEncodedAhead)
 {
     ASSERT_TRUE(opened().device != nil);
     id<MTLCommandQueue> queue = [opened().device newCommandQueue];
     const scale_frames::Shape shape{15, 90, 4};
     const auto into = scale_frames::targets(opened().device, shape);
+    {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        for (int p = 0; p < shape.passes; p++) {
+            scale_frames::pass(cb, opened().state, into, shape, p, 0);
+            if (p == 11)
+                [[cb computeCommandEncoder] endEncoding];
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        EXPECT_EQ(scale_frames::waitAhead(cb), 0u);
+        [cb commit];
+        [cb waitUntilCompleted];
+        ASSERT_EQ(cb.status, MTLCommandBufferStatusCompleted);
+        NSDictionary *p = pipelined(cb);
+        ASSERT_NE(p, nil);
+        EXPECT_EQ([p[@"encoders"] intValue], 16);
+        EXPECT_GE([p[@"pipelined"] intValue], 13) << [[p description] UTF8String];
+        EXPECT_EQ([p[@"stopped"] unsignedIntValue], 0u) << [[p description] UTF8String];
+        EXPECT_EQ([p[@"veto"] intValue], 0);
+        EXPECT_EQ([p[@"abandons"] intValue], 0);
+    }
+
+    MTLIndirectCommandBufferDescriptor *icbDesc = [MTLIndirectCommandBufferDescriptor new];
+    icbDesc.commandTypes = MTLIndirectCommandTypeDraw;
+    icbDesc.inheritPipelineState = YES;
+    icbDesc.inheritBuffers = YES;
+    id<MTLIndirectCommandBuffer> icb = [opened().device newIndirectCommandBufferWithDescriptor:icbDesc
+                                                                               maxCommandCount:1
+                                                                                       options:0];
+    ASSERT_NE(icb, nil);
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     for (int p = 0; p < shape.passes; p++) {
-        scale_frames::pass(cb, opened().state, into, shape, p, 0);
-        if (p == 11)
-            [[cb computeCommandEncoder] endEncoding];
+        scale_frames::pass(cb, opened().state, into, shape, p, 1);
+        if (p == 11) {
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit resetCommandsInBuffer:icb withRange:NSMakeRange(0, 1)];
+            [blit endEncoding];
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     EXPECT_EQ(scale_frames::waitAhead(cb), 0u);
@@ -843,11 +875,22 @@ TEST(GM20BFacadeCommit, ALongUnsplitCommandBufferKicksInTwoToThreeRanges)
     EXPECT_GE(largeRanges, 2u);
     EXPECT_LE(largeRanges, 3u);
 
+    MTLIndirectCommandBufferDescriptor *icbDesc = [MTLIndirectCommandBufferDescriptor new];
+    icbDesc.commandTypes = MTLIndirectCommandTypeDraw;
+    icbDesc.inheritPipelineState = YES;
+    icbDesc.inheritBuffers = YES;
+    id<MTLIndirectCommandBuffer> icb = [opened().device newIndirectCommandBufferWithDescriptor:icbDesc
+                                                                               maxCommandCount:1
+                                                                                       options:0];
+    ASSERT_NE(icb, nil);
     id<MTLCommandBuffer> earlyStop = [queue commandBuffer];
     for (int p = 0; p < medium.passes; p++) {
         scale_frames::pass(earlyStop, opened().state, into, medium, p, 4);
-        if (p == 2)
-            [[earlyStop computeCommandEncoder] endEncoding];
+        if (p == 2) {
+            id<MTLBlitCommandEncoder> blit = [earlyStop blitCommandEncoder];
+            [blit resetCommandsInBuffer:icb withRange:NSMakeRange(0, 1)];
+            [blit endEncoding];
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     EXPECT_EQ(scale_frames::waitAhead(earlyStop), 0u);

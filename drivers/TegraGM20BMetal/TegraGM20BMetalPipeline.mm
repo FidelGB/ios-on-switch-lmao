@@ -27,6 +27,7 @@ uint64_t handOffDelayTicks()
 // is the worker's, and the counts giveBack wrote on it are final.
 struct Ahead {
     SwitchMetalCommandBuffer *cb = nil;
+    SwitchMetalCommandBuffer *pending = nil;
     bool open = false;
     const char *why = nullptr;
 };
@@ -65,6 +66,33 @@ void aheadChanged(SwitchMetalCommandBuffer *cb)
 #endif
 }
 
+void promotePending(Ahead &a)
+{
+    while (!a.cb && a.pending) {
+        SwitchMetalCommandBuffer *next = a.pending;
+        a.pending = nil;
+        if (!next->_pipelineDeclined.load(std::memory_order_relaxed) &&
+            !next->_committed.load(std::memory_order_acquire))
+            a.cb = next;
+    }
+}
+
+void declinePending(Ahead &a)
+{
+    if (!a.pending)
+        return;
+    SwitchMetalCommandBuffer *next = a.pending;
+    a.pending = nil;
+    next->_pipelineDeclined.store(true, std::memory_order_release);
+    aheadChanged(next);
+}
+
+bool aheadCanOpen(SwitchMetalCommandBuffer *cb)
+{
+    const uint32_t ownQueued = cb->_queuedCounted.load(std::memory_order_acquire) ? 1u : 0u;
+    return cb->_queue->_queuedOnSubmit.load(std::memory_order_acquire) <= ownQueued;
+}
+
 // The encode ahead given back for `veto` (the first reason counted): the device's command buffer abandoned, and the
 // command buffer encoded at its commit
 void giveBack(uint32_t veto)
@@ -84,6 +112,7 @@ void giveBack(uint32_t veto)
     a.cb = nil;
     a.open = false;
     aheadChanged(cb);
+    promotePending(a);
 }
 
 // The first command the encode ahead of a.cb may not reach: the recording's stop or the one the worker halted at
@@ -140,7 +169,11 @@ void gm20bPublishEncoder(__unsafe_unretained SwitchMetalCommandBuffer *cb)
         return;
     }
     if (!cb->_handedOnce) {
-        if (!cb->_directIneligible && gRM->raw->role() != gm20b::Device::Role::RenderServer && cb->_recordStartTicks &&
+        const bool multiPass = cb->_passes.size() >= 5;
+        const bool queueBusy = cb->_queue->_queuedOnSubmit.load(std::memory_order_relaxed) != 0 ||
+                               gRM->waitingCommitted.load(std::memory_order_relaxed) != 0;
+        if (!cb->_directIneligible && !multiPass && !queueBusy &&
+            gRM->raw->role() != gm20b::Device::Role::RenderServer && cb->_recordStartTicks &&
             (mach_absolute_time() - cb->_recordStartTicks) < handOffDelayTicks()) {
             cb->_handedCommands = kHandOff;
             cb->_published.store(published, std::memory_order_release);
@@ -196,6 +229,10 @@ void gm20bPipelineHanded(SwitchMetalCommandBuffer *cb)
     if (cb->_pipelineDeclined.load(std::memory_order_relaxed) || cb->_committed.load(std::memory_order_acquire))
         return;
     if (a.cb) {
+        if (a.cb->_committed.load(std::memory_order_acquire) && !a.pending) {
+            a.pending = cb;
+            return;
+        }
         SWITCH_METAL_STAT(
             cb->_scheduleNotes.aheadLost.store(uint8_t(gm20b::AheadLost::Busy), std::memory_order_relaxed));
         cb->_pipelineDeclined.store(true, std::memory_order_release);
@@ -209,7 +246,7 @@ void gm20bPipelineHanded(SwitchMetalCommandBuffer *cb)
 bool gm20bPipelinePublished()
 {
     const Ahead &a = ahead();
-    if (!a.cb)
+    if (!a.cb || (!a.open && !aheadCanOpen(a.cb)))
         return false;
     const size_t published = size_t(a.cb->_published.load(std::memory_order_seq_cst) >> 32);
     const size_t until = std::min(published, stopOf(a));
@@ -232,7 +269,7 @@ bool gm20bPipelineStep()
     SwitchMetalRangeEncode &encode = gm20bRangeEncode();
     if (a.open && encode.position() >= until)
         return false;
-    if (!a.open && !until)
+    if (!a.open && (!until || !aheadCanOpen(cb)))
         return false;
     return gm20bSubmission([&] {
         if (!a.open) {
@@ -270,8 +307,22 @@ bool gm20bPipelineStep()
 void gm20bPipelineYield(SwitchMetalCommandBuffer *cb, size_t from, bool nativeRange)
 {
     Ahead &a = ahead();
-    if (a.cb && !(a.cb == cb && nativeRange && from == 0))
-        giveBack(VetoOtherWork);
+    if (!cb) {
+        declinePending(a);
+        if (a.cb)
+            giveBack(VetoOtherWork);
+        return;
+    }
+    if (a.pending == cb) {
+        SWITCH_METAL_STAT(
+            cb->_scheduleNotes.aheadLost.store(uint8_t(gm20b::AheadLost::Late), std::memory_order_relaxed));
+        declinePending(a);
+    }
+    if (!a.cb || (a.cb == cb && nativeRange && from == 0))
+        return;
+    if (!a.open && a.cb != cb)
+        return;
+    giveBack(VetoOtherWork);
 }
 
 bool gm20bPipelineOpen()
@@ -287,13 +338,21 @@ bool gm20bPipelineHasOpenAhead(SwitchMetalCommandBuffer *cb)
 
 void gm20bPipelineFailed(SwitchMetalCommandBuffer *cb)
 {
-    if (ahead().cb == cb)
+    Ahead &a = ahead();
+    if (a.pending == cb)
+        declinePending(a);
+    if (a.cb == cb)
         giveBack(cb->_pipelineVeto.load(std::memory_order_acquire) ?: uint32_t(VetoFailed));
 }
 
 bool gm20bPipelineTake(SwitchMetalCommandBuffer *cb, size_t from)
 {
     Ahead &a = ahead();
+    if (a.pending == cb) {
+        SWITCH_METAL_STAT(
+            cb->_scheduleNotes.aheadLost.store(uint8_t(gm20b::AheadLost::Late), std::memory_order_relaxed));
+        declinePending(a);
+    }
     if (a.cb != cb || from)
         return false;
     if (!a.open) {
@@ -317,6 +376,7 @@ bool gm20bPipelineTake(SwitchMetalCommandBuffer *cb, size_t from)
     gRM->committed.fetch_sub(1, std::memory_order_release);
     a.cb = nil;
     a.open = false;
+    promotePending(a);
     return true;
 }
 
@@ -333,6 +393,9 @@ void gm20bPipelineAbandoned(SwitchMetalCommandBuffer *cb, uint32_t veto)
 void gm20bPipelineOrphans(bool yieldOpen)
 {
     Ahead &a = ahead();
+    if (a.pending && !a.pending->_committed.load(std::memory_order_acquire) &&
+        CFGetRetainCount((__bridge CFTypeRef)a.pending) == 1)
+        declinePending(a);
     if (!a.cb || a.cb->_committed.load(std::memory_order_acquire))
         return;
     if (CFGetRetainCount((__bridge CFTypeRef)a.cb) == 1)
@@ -352,8 +415,11 @@ static bool sharesRenderTarget(SwitchMetalCommandBuffer *cb, size_t first, size_
 
 static void splitCommittedRange(SwitchMetalCommandBuffer *cb)
 {
-    constexpr size_t kMaxKickRanges = 3, kMinSplitEncoders = 10, kTargetChunkMin = 5;
-    if (cb->_segs.size() >= kMaxKickRanges || cb->_predicates.recorded() || !cb->_counterMarks.empty() ||
+    constexpr size_t kClientMaxKickRanges = 3, kRenderServerMaxKickRanges = 8, kMinSplitEncoders = 10,
+                     kTargetChunkMin = 5;
+    const size_t maxKickRanges =
+        gRM->raw->role() == gm20b::Device::Role::RenderServer ? kRenderServerMaxKickRanges : kClientMaxKickRanges;
+    if (cb->_segs.size() >= maxKickRanges || cb->_predicates.recorded() || !cb->_counterMarks.empty() ||
         !cb->_inlineSignals.empty())
         return;
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
@@ -374,7 +440,7 @@ static void splitCommittedRange(SwitchMetalCommandBuffer *cb)
     }
     if (count < kMinSplitEncoders)
         return;
-    const size_t room = kMaxKickRanges - cb->_segs.size();
+    const size_t room = maxKickRanges - cb->_segs.size();
     const size_t parts = std::min(1 + room, std::max<size_t>(2, count / 6));
     const size_t target = std::max(kTargetChunkMin, count / parts);
     const size_t low = kTargetChunkMin / 2, high = count - 2;

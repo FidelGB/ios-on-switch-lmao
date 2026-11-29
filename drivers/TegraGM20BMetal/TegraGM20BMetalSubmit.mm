@@ -154,7 +154,8 @@ void planSegments(SwitchMetalCommandBuffer *cb)
         }
     }
     // with room for the split at the encode ahead's end (gm20bPipelineSplit), which the worker makes without allocating
-    cb->_segs.reserve(plan.ranges().size() + 2);
+    const size_t splitRoom = gRM->raw->role() == gm20b::Device::Role::RenderServer ? 9u : 4u;
+    cb->_segs.reserve(std::max(plan.ranges().size() + 2, splitRoom));
     // the ranges are prepared by the submit worker at their turn (submitLoop), which owns the plan from the commit on
     for (const auto &range : plan.ranges()) {
         const bool native = range.kind == gm20b::ExecutionKind::native;

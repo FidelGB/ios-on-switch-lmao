@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #import "TegraGM20BMetalRangeEncode.h"
+#import "TegraGM20BMetalPassFusion.h"
 #import "TegraGM20BMetalPipeline.h"
 #import "TegraGM20BMetalPlanAdapters.h"
 #import "TegraGM20BMetalPlanApply.h"
@@ -399,10 +400,15 @@ uint32_t SwitchMetalRangeEncode::ineligible(size_t from, size_t until, size_t &s
             inside = true;
         }
         stopAt = inside ? begin : at;
-        if (op == OpSignalEvent || op == OpWaitEvent || op == OpCompute || op == OpDispatch || isKernelCommand(op) ||
-            op == OpExecuteCommands || op == OpDrawPatches || op == OpDrawPatchesIndirect || op == OpPredicate ||
-            op == OpResetCommands || op == OpCopyCommands)
+        if (op == OpSignalEvent || op == OpWaitEvent || op == OpExecuteCommands || op == OpDrawPatches ||
+            op == OpDrawPatchesIndirect || op == OpPredicate || op == OpExecuteKernels || op == OpResetCommands ||
+            op == OpCopyCommands)
             return VetoOps;
+        if (op == OpDispatch) {
+            const auto &dispatch = plan.dispatch(at);
+            if (dispatch.pending || !dispatch.kernel || dispatch.surfaceSlots)
+                return VetoOps;
+        }
         if (op == OpEnd)
             inside = false;
         if (!begins)
@@ -762,6 +768,92 @@ struct DirectPlanSink {
     }
 };
 
+bool directPassBodySafe(const SwitchMetalCommandPlan &plan, size_t begin, const SwitchMetalPass &pass)
+{
+    const SwitchMetalPlanBegin &header = plan.ownBegin(begin);
+    if (header.hasNonDraw || header.unfinalDraws || pass.positions.count || (!pass.depth && pass.testsHiddenZeta))
+        return false;
+    std::array<__unsafe_unretained SwitchMetalTexture *, 10> targets{};
+    bool anyTarget = false;
+    for (uint8_t cm = pass.colorMask; cm; cm &= uint8_t(cm - 1)) {
+        const unsigned j = unsigned(__builtin_ctz(cm));
+        const SwitchMetalPass::Color &a = pass.color[j];
+        if (!a.texture)
+            continue;
+        __unsafe_unretained SwitchMetalTexture *tex = (SwitchMetalTexture *)a.texture;
+        if (!gm20b::fusionTargetEligible(tex->_raw, a.level | a.slice))
+            return false;
+        targets[j] = tex;
+        anyTarget = true;
+    }
+    for (size_t i = 0; i < 2; ++i) {
+        const auto &z = pass.zeta[i];
+        if (!z.texture)
+            continue;
+        __unsafe_unretained SwitchMetalTexture *tex = (SwitchMetalTexture *)z.texture;
+        if (!gm20b::fusionTargetEligible(tex->_raw, z.level | z.slice))
+            return false;
+        targets[8 + i] = tex;
+        anyTarget = true;
+    }
+    if (!anyTarget)
+        return false;
+    const auto overlapsTarget = [&](__unsafe_unretained SwitchMetalTexture *texture, uint64_t va, uint64_t cpu,
+                                    uint64_t bytes, const gm20b::Import *import) {
+        for (__unsafe_unretained SwitchMetalTexture *attachment : targets) {
+            if (!attachment)
+                continue;
+            const auto &t = attachment->_raw;
+            const uint64_t size = gm20b::fusionImageBytes(t);
+            if (texture == attachment || (import && import == t.import) ||
+                gm20b::fusionRangesOverlap(va, bytes, t.va, size) ||
+                gm20b::fusionRangesOverlap(cpu, bytes, uintptr_t(t.cpu), size) ||
+                (import && t.import &&
+                 gm20b::fusionRangesOverlap(import->base, import->bytes, t.import->base, t.import->bytes)))
+                return true;
+        }
+        return false;
+    };
+    bool safe = true;
+    for (size_t opAt = begin + 1; opAt + 1 < header.end && safe; ++opAt) {
+        plan.forEachOwnOpUse(opAt, [&](const gm20b::ResourceUse &use) {
+            if (!safe || !use.object)
+                return;
+            const SwitchMetalResourceFacts *facts = plan.factsOf(use.object, use.slot);
+            const bool isTexture = facts && facts->kind == SwitchMetalResourceKind::Texture;
+            const bool isBuffer = facts && facts->kind == SwitchMetalResourceKind::Buffer;
+            __unsafe_unretained SwitchMetalTexture *texture =
+                isTexture ? (__bridge SwitchMetalTexture *)use.object : nil;
+            __unsafe_unretained SwitchMetalBuffer *buffer = isBuffer ? (__bridge SwitchMetalBuffer *)use.object : nil;
+            const bool target = texture && std::find(targets.begin(), targets.end(), texture) != targets.end();
+            if ((use.access & gm20b::ResourceUse::Write) && !target) {
+                safe = false;
+                return;
+            }
+            if (target && !(use.access & (gm20b::ResourceUse::Sample | gm20b::ResourceUse::Explicit)))
+                return;
+            if (!texture && !buffer)
+                return;
+            const uint64_t va = texture ? texture->_raw.va : buffer->_raw.va;
+            const uint64_t cpu = uintptr_t(texture ? texture->_raw.cpu : buffer->_raw.cpu);
+            const uint64_t bytes = texture ? gm20b::fusionImageBytes(texture->_raw) : buffer->_raw.length;
+            const gm20b::Import *import = texture ? texture->_raw.import : buffer->_raw.import;
+            if (overlapsTarget(texture, va, cpu, bytes, import)) {
+                safe = false;
+                return;
+            }
+            if (texture && texture->_raw.converted())
+                for (const gm20b::Texture *plane : {texture->_raw.luma, texture->_raw.chroma})
+                    if (plane && overlapsTarget(nil, plane->va, uintptr_t(plane->cpu), gm20b::fusionImageBytes(*plane),
+                                                plane->import)) {
+                        safe = false;
+                        return;
+                    }
+        });
+    }
+    return safe;
+}
+
 }  // namespace
 
 __attribute__((objc_externally_retained)) SwitchMetalDirectResult encodeDirectRender(SwitchMetalCommandBuffer *cb,
@@ -809,6 +901,9 @@ __attribute__((objc_externally_retained)) SwitchMetalDirectResult encodeDirectRe
     const SwitchMetalCommandPlan &plan = cb->_plan;
     const size_t total = plan.size();
     gm20b::RenderEncoder *re = nullptr;
+    size_t openBegin = SIZE_MAX;
+    bool continuing = false;
+    int8_t openBodySafe = -1;
     gm20b::StateCursor cursor;
     gm20b::PassUses passUses;
     DirectPlanSink sink{
@@ -835,11 +930,34 @@ __attribute__((objc_externally_retained)) SwitchMetalDirectResult encodeDirectRe
         }
         if (op.op == OpEnd) {
             cursor.reset();
+            if (d.wouldBlock()) {
+                rc->abandon();
+                return SwitchMetalDirectResult::Fallback;
+            }
+            if (re && at + 1 < total && plan.ownOperation(at + 1).op == OpRender) {
+                const auto &openHeader = plan.ownBegin(openBegin);
+                const auto &nextHeader = plan.ownBegin(at + 1);
+                const SwitchMetalPass &openPass = cb->_passes.own(openHeader.pass);
+                const SwitchMetalPass &nextPass = cb->_passes.own(nextHeader.pass);
+                const bool coalesceClears = isClearOnlyPassHeader(openHeader) && isClearOnlyPassHeader(nextHeader);
+                if (!re->turned() && canFusePassHeaders(openPass, nextPass, coalesceClears) &&
+                    fusionTestedLaidOut(cb, openBegin, at + 1, true)) {
+                    if (openBodySafe < 0)
+                        openBodySafe = directPassBodySafe(plan, openBegin, openPass) ? 1 : 0;
+                    if (openBodySafe > 0 && directPassBodySafe(plan, at + 1, nextPass)) {
+                        continuing = true;
+                        openBodySafe = 1;
+                        continue;
+                    }
+                }
+            }
             if (re) {
                 re->plan(passUses);
                 re->end();
                 re = nullptr;
                 sink.render = nullptr;
+                openBegin = SIZE_MAX;
+                openBodySafe = -1;
             }
             if (d.wouldBlock()) {
                 rc->abandon();
@@ -848,10 +966,73 @@ __attribute__((objc_externally_retained)) SwitchMetalDirectResult encodeDirectRe
             continue;
         }
         if (op.op == OpRender) {
+            if (continuing) {
+                continuing = false;
+                openBegin = at;
+                cursor.reset();
+                ++encoderCount;
+                const auto &header = plan.ownBegin(at);
+                const SwitchMetalPass &pass = cb->_passes.own(header.pass);
+                uint8_t stores = 0, discards = 0;
+                bool hasClear = (pass.zeta[0].texture && pass.depthLoad == MTLLoadActionClear) ||
+                                (pass.zeta[1].texture && pass.stencilLoad == MTLLoadActionClear);
+                const uint8_t mask = pass.colorMask ? pass.colorMask : 0xffu;
+                for (uint8_t m = mask; m; m &= uint8_t(m - 1)) {
+                    const uint32_t i = uint32_t(__builtin_ctz(m));
+                    if (pass.color[i].texture && pass.color[i].store == MTLStoreActionStore)
+                        stores |= uint8_t(1u << i);
+                    if (pass.color[i].texture && pass.color[i].store == MTLStoreActionDontCare)
+                        discards |= uint8_t(1u << i);
+                    if (pass.color[i].texture && pass.color[i].load == MTLLoadActionClear)
+                        hasClear = true;
+                }
+                bool coalescedClear = false;
+                if (hasClear && isClearOnlyPassHeader(header)) {
+                    gm20b::PassDesc clearNext;
+                    for (uint8_t m = mask; m; m &= uint8_t(m - 1)) {
+                        const uint32_t i = uint32_t(__builtin_ctz(m));
+                        const SwitchMetalPass::Color &a = pass.color[i];
+                        __unsafe_unretained SwitchMetalTexture *t = (SwitchMetalTexture *)a.texture;
+                        if (!t)
+                            continue;
+                        clearNext.color[i].load = a.load == MTLLoadActionClear  ? gm20b::ColorAttachment::Clear
+                                                  : a.load == MTLLoadActionLoad ? gm20b::ColorAttachment::Load
+                                                                                : gm20b::ColorAttachment::DontCare;
+                        clearNext.color[i].store = a.store == MTLStoreActionStore;
+                        clearNext.color[i].discard = a.store == MTLStoreActionDontCare;
+                        const MTLClearColor k = a.clear;
+                        const double exact[4] = {k.red, k.green, k.blue, k.alpha};
+                        if (!gm20b::integerClearSlots(t->_raw.format, exact, clearNext.color[i].clear))
+                            for (int c = 0; c < 4; ++c)
+                                clearNext.color[i].clear[c] = float(exact[c]);
+                        clearNext.count = i + 1;
+                    }
+                    if (__unsafe_unretained SwitchMetalTexture *z = (SwitchMetalTexture *)pass.depth) {
+                        clearNext.depthStencil.clearDepth = pass.zeta[0].texture && pass.depthLoad == MTLLoadActionClear;
+                        clearNext.depthStencil.clearStencil =
+                            pass.zeta[1].texture && pass.stencilLoad == MTLLoadActionClear;
+                        clearNext.depthStencil.loaded =
+                            (pass.zeta[0].texture && pass.depthLoad == MTLLoadActionLoad) ||
+                            (pass.zeta[1].texture && pass.stencilLoad == MTLLoadActionLoad);
+                        clearNext.depthStencil.stored =
+                            (pass.zeta[0].texture && pass.zeta[0].store != MTLStoreActionDontCare) ||
+                            (pass.zeta[1].texture && pass.zeta[1].store != MTLStoreActionDontCare);
+                        clearNext.depthStencil.resolved = pass.depthResolve != nil || pass.stencilResolve != nil;
+                        clearNext.depthStencil.depth = gm20b::metalClearDepth(pass.clearDepth, z->_raw.format);
+                        clearNext.depthStencil.stencil = pass.clearStencil;
+                    }
+                    coalescedClear = re->continueClearPass(clearNext);
+                }
+                if (!coalescedClear)
+                    re->continuePass(stores, discards);
+                continue;
+            }
             if (re) {
                 rc->abandon();
                 return SwitchMetalDirectResult::Fallback;
             }
+            openBegin = at;
+            openBodySafe = -1;
             cursor.reset();
             ++encoderCount;
             const SwitchMetalPass &pass = cb->_passes.own(plan.ownBegin(at).pass);
@@ -979,11 +1160,12 @@ __attribute__((objc_externally_retained)) SwitchMetalDirectResult encodeDirectRe
                 [NSString stringWithFormat:@"The GPU driver ran part of the command buffer and the kernel refused the "
                                            @"rest: %s",
                                            reason],
-                MTLCommandBufferErrorInternal);
+                MTLCommandBufferErrorInternal, PredEncKernel);
         else
             failCommandBuffer(
                 cb, [NSString stringWithFormat:@"The GPU driver did not submit the command buffer: %s", reason],
-                MTLCommandBufferErrorInternal);
+                MTLCommandBufferErrorInternal, PredEncKernel);
+        nameFailure(cb, PredEncKernel);
         hit(cb, PredEncKernel, uint32_t(rc->kernelResult ? rc->kernelResult : rc->nativeError), 0, reason);
         rc->abandon();
         return SwitchMetalDirectResult::Failed;

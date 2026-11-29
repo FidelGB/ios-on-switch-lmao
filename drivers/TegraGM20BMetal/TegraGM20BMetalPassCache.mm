@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT
 #import "TegraGM20BMetalPassCache.h"
 #import "TegraGM20BMetalPassAttachments.h"
+#import "TegraGM20BMetalRotated.h"
+#import "TegraGM20BMetalTargetViews.h"
 #include <objc/runtime.h>
 #include <algorithm>
 #include <cstring>
 #include <vector>
+#include "attachment_target.h"
 #include "format_standin.h"
 #include "objc_layout.h"
 #include "xr.h"
@@ -292,6 +295,7 @@ bool gm20bPassReadFast(__unsafe_unretained SwitchMetalCommandBuffer *cb, __unsaf
     SwitchMetalPass out{};
     uint32_t formats[8] = {};
     uint32_t count = 0, zetaFmt = 0, colorSamples = 0;
+    bool anyTurn = false;
 
     for (unsigned c = 0; c < 8; c++) {
         const auto *att = static_cast<const uint8_t *>(readPod<void *>(array, l.slotAt[c]));
@@ -307,16 +311,26 @@ bool gm20bPassReadFast(__unsafe_unretained SwitchMetalCommandBuffer *cb, __unsaf
             return false;
         if (readPod<void *>(att, l.resolveTextureAt[0]) != nullptr)
             return false;
-        if (readPod<uint64_t>(att, l.levelAt[0]) || readPod<uint64_t>(att, l.sliceAt[0]) ||
-            readPod<uint64_t>(att, l.depthPlaneAt[0]))
+        const uint64_t level = readPod<uint64_t>(att, l.levelAt[0]);
+        if (readPod<uint64_t>(att, l.sliceAt[0]) || readPod<uint64_t>(att, l.depthPlaneAt[0]))
             return false;
         const gm20b::Texture &raw = x->_raw;
-        if (!x->_gm20bOk || raw.zeta || raw.planar || raw.ycbcr || raw.rotation || raw.blockW > 1 || raw.blockH > 1 ||
+        if (!x->_gm20bOk || raw.zeta || raw.planar || raw.ycbcr || raw.blockW > 1 || raw.blockH > 1 ||
             raw.format == 263)
             return false;
-        const bool standsIn = gm20bFormatTarget(x);
-        if (!(raw.renderable || raw.shadowTarget || standsIn || gm20bWholeViewTarget(x)))
+        if (raw.rotation && (level || raw.samples > 1))
             return false;
+        const bool standsIn = gm20bFormatTarget(x);
+        if (level) {
+            gm20b::Texture part;
+            if (raw.type != gm20b::fx::kTexTwoD || raw.samples > 1 || x->_viewPart || !raw.chain ||
+                level >= raw.chain->layout.levels || level >= x->_descriptor.mipmapLevelCount ||
+                !gm20bAttachmentPart(x, uint32_t(level), 0, part))
+                return false;
+        } else if (!(raw.renderable || raw.shadowTarget || standsIn || gm20bWholeViewTarget(x))) {
+            return false;
+        }
+        anyTurn |= raw.rotation != 0;
         if (colorSamples && raw.samples != colorSamples)
             return false;
         colorSamples = raw.samples;
@@ -334,7 +348,7 @@ bool gm20bPassReadFast(__unsafe_unretained SwitchMetalCommandBuffer *cb, __unsaf
                 store = MTLStoreActionMultisampleResolve;
         }
         out.colorMask |= uint8_t(1u << c);
-        out.color[c] = {(id<MTLTexture>)x, 0, 0, load, store, clear, nil, 0, 0};
+        out.color[c] = {(id<MTLTexture>)x, NSUInteger(level), 0, load, store, clear, nil, 0, 0};
         if (gm20b::xrForm(raw.format) != gm20b::XrForm::None && raw.comptags)
             out.compressed |= uint8_t(1u << c);
         formats[c] = raw.planarStandIn ? raw.planarStandIn->format
@@ -422,6 +436,12 @@ bool gm20bPassReadFast(__unsafe_unretained SwitchMetalCommandBuffer *cb, __unsaf
     out.width = NSUInteger(readPod<uint64_t>(base, l.rtWidthAt));
     out.height = NSUInteger(readPod<uint64_t>(base, l.rtHeightAt));
     out.layers = 1;
+    uint8_t turn = 0;
+    if (anyTurn) {
+        if (rotatedPassRefusal(out) != gm20b::RotatedRefusal::None)
+            return false;
+        turn = passTurn(out);
+    }
 
     for (uint8_t mask = out.colorMask; mask; mask &= uint8_t(mask - 1)) {
         __unsafe_unretained SwitchMetalTexture *x = (SwitchMetalTexture *)out.color[__builtin_ctz(mask)].texture;
@@ -441,7 +461,7 @@ bool gm20bPassReadFast(__unsafe_unretained SwitchMetalCommandBuffer *cb, __unsaf
     e->_count = count;
     e->_zeta = zetaFmt;
     e->_samples = std::max(colorSamples, 1u);
-    e->_turn = 0;
+    e->_turn = turn;
     facts = out;
     return true;
 }
