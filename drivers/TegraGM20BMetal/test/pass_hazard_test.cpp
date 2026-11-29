@@ -47,8 +47,8 @@ TEST(PassHazard, PlainColorTargetReadAndWriteAreHeldAcrossFormatsLayoutsAndSizes
     constexpr uint32_t kFormats[] = {10, 70, 71, 80, 81, 90, 115};
     for (uint32_t fmt : kFormats) {
         for (HazardLayout layout : {HazardLayout::BlockLinear, HazardLayout::Pitch, HazardLayout::Compressed}) {
-            for (const auto [w, h] : std::initializer_list<std::pair<uint32_t, uint32_t>>{
-                     {64, 64}, {180, 180}, {320, 180}, {1280, 720}}) {
+            for (const auto [w, h] :
+                 std::initializer_list<std::pair<uint32_t, uint32_t>>{{64, 64}, {180, 180}, {320, 180}, {1280, 720}}) {
                 const HazardImage t = image(0x10000, fmt, w, h, layout);
                 PassUses readSame = pass(w, h);
                 readSame.write(image(0x800000, fmt, w, h, layout));

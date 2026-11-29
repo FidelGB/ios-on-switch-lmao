@@ -276,8 +276,7 @@ constexpr bool passesIndependent(const PassChain &chain, const PassUses &next)
     }
     for (uint8_t s = 0; s < next.sampledCount; s++) {
         const HazardImage &read = next.sampled[s];
-        if (overlapsAny(read, chain.depths, chain.depthCount) ||
-            overlapsAny(read, chain.written, chain.writtenCount) ||
+        if (overlapsAny(read, chain.depths, chain.depthCount) || overlapsAny(read, chain.written, chain.writtenCount) ||
             overlapsAny(read, chain.scratch, chain.scratchCount))
             return false;
     }

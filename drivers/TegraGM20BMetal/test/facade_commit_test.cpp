@@ -682,9 +682,8 @@ TEST(GM20BFacadeCommit, EncodersBeforeAComputeEncoderAreEncodedAhead)
     icbDesc.commandTypes = MTLIndirectCommandTypeDraw;
     icbDesc.inheritPipelineState = YES;
     icbDesc.inheritBuffers = YES;
-    id<MTLIndirectCommandBuffer> icb = [opened().device newIndirectCommandBufferWithDescriptor:icbDesc
-                                                                               maxCommandCount:1
-                                                                                       options:0];
+    id<MTLIndirectCommandBuffer> icb =
+        [opened().device newIndirectCommandBufferWithDescriptor:icbDesc maxCommandCount:1 options:0];
     ASSERT_NE(icb, nil);
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     for (int p = 0; p < shape.passes; p++) {
@@ -879,9 +878,8 @@ TEST(GM20BFacadeCommit, ALongUnsplitCommandBufferKicksInTwoToThreeRanges)
     icbDesc.commandTypes = MTLIndirectCommandTypeDraw;
     icbDesc.inheritPipelineState = YES;
     icbDesc.inheritBuffers = YES;
-    id<MTLIndirectCommandBuffer> icb = [opened().device newIndirectCommandBufferWithDescriptor:icbDesc
-                                                                               maxCommandCount:1
-                                                                                       options:0];
+    id<MTLIndirectCommandBuffer> icb =
+        [opened().device newIndirectCommandBufferWithDescriptor:icbDesc maxCommandCount:1 options:0];
     ASSERT_NE(icb, nil);
     id<MTLCommandBuffer> earlyStop = [queue commandBuffer];
     for (int p = 0; p < medium.passes; p++) {

@@ -2501,6 +2501,7 @@ host_test(
     ],
     includes = ["."],
 )
+
 copy_file(
     name = "switch_pmap_hint",
     src = "//kernel/switch:include/switch/pmap_hint.h",

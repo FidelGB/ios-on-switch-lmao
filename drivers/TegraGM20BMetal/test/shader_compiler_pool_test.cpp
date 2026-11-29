@@ -1020,15 +1020,9 @@ TEST(WarmReplayPlan, DeduplicatesPlainSupersededByFullAndPrioritizesPrimary)
         return out;
     };
     const std::vector<switch_compiler::ReplayEntry> entries = {
-        {d(1), {}, true, false},
-        {d(10), d(1), true, true},
-        {d(2), {}, true, false},
-        {d(3), {}, false, false},
-        {d(4), {}, true, false},
-        {d(40), d(4), true, true},
-        {d(5), {}, true, false},
-        {d(50), d(5), false, true},
-        {d(2), {}, true, false},
+        {d(1), {}, true, false},  {d(10), d(1), true, true},  {d(2), {}, true, false},
+        {d(3), {}, false, false}, {d(4), {}, true, false},    {d(40), d(4), true, true},
+        {d(5), {}, true, false},  {d(50), d(5), false, true}, {d(2), {}, true, false},
     };
     EXPECT_EQ(switch_compiler::planReplayOrder(entries), (std::vector<size_t>{2, 6, 1, 5}));
 }

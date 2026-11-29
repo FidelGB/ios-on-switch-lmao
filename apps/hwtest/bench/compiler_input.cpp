@@ -108,8 +108,7 @@ bool skipProgram(SpanReader &r)
 
 bool upgradeRecordLegacy(SpanReader &r, gm20b::Writer &w, uint32_t format, bool allowTwin, std::string &why)
 {
-    const std::string label =
-        "format-" + std::to_string(format) + (allowTwin ? " record" : " strideTwin record");
+    const std::string label = "format-" + std::to_string(format) + (allowTwin ? " record" : " strideTwin record");
     gm20b::PackPipeline pipeline{};
     const size_t pipelineBytes = format == kLegacyEntryFormat19 ? kPackPipelineV34Bytes : sizeof(gm20b::PackPipeline);
     if (!r.bytes(&pipeline, pipelineBytes)) {

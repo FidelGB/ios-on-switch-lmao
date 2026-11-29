@@ -208,11 +208,7 @@ class Development(unittest.TestCase):
             (fake_bin / 'pw').chmod(0o755)
             sshd_log = root / 'sshd.log'
             sshd_stdin = root / 'sshd.stdin'
-            (fake_bin / 'sshd').write_text(
-                f'#!/bin/sh\n'
-                f'printf "%s\\n" "$@" > "{sshd_log}"\n'
-                f'cat > "{sshd_stdin}"\n'
-            )
+            (fake_bin / 'sshd').write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{sshd_log}"\ncat > "{sshd_stdin}"\n')
             (fake_bin / 'sshd').chmod(0o755)
 
             rewritten = (

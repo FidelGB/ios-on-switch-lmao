@@ -133,9 +133,7 @@ class SplitIdentityTest(unittest.TestCase):
         self.assertNotIn(ids[2], found)
 
     def test_variant_splits_are_packed_and_disambiguated(self):
-        split_record = packfile.PACK_SPLIT.pack(
-            40, 0, 0, 0, 16, 3, 1, 0, 2, bytes([2]) + bytes(7), 0, 0, *([0] * 73)
-        )
+        split_record = packfile.PACK_SPLIT.pack(40, 0, 0, 0, 16, 3, 1, 0, 2, bytes([2]) + bytes(7), 0, 0, *([0] * 73))
         states = []
         for idx, fill in enumerate((5, 6)):
             states.append(
@@ -167,7 +165,16 @@ class SplitIdentityTest(unittest.TestCase):
             programs[directlink.program_id(vp)] = vp
         found = directlink.split_programs(states, programs)
         for s, pid in zip(states, var_ids, strict=True):
-            s['probe'] = {'records': [{'prog': {1: (directlink.program_id(s['programs'][0]),), 5: (directlink.program_id(s['programs'][1]),)}}]}
+            s['probe'] = {
+                'records': [
+                    {
+                        'prog': {
+                            1: (directlink.program_id(s['programs'][0]),),
+                            5: (directlink.program_id(s['programs'][1]),),
+                        }
+                    }
+                ]
+            }
             self.assertIn(pid, found)
         laid, packed, tier0_programs, _ = directlink.lay_out_tiers(states, programs, found, [])
         self.assertEqual(len(packed), 2)

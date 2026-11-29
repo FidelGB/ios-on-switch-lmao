@@ -231,7 +231,7 @@ void Device::offerCompletedVariants(Completed &c, const RuntimeRecord &r)
         }
         Pipeline &made = buildCombination(*t, c.pipeline, c.record, placed, variantSetReads(*t, v, f), c.blob.data(),
                                           c.keyString.c_str(), spills, far, nullptr);
-        const auto attachSplit = [&](const PackSplit &splitRecord, const CapturedProgram (&splitPrograms)[2]) {
+        const auto attachSplit = [&](const PackSplit &splitRecord, const CapturedProgram(&splitPrograms)[2]) {
             const CapturedProgram &prologue = splitPrograms[1];
             if (prologue.image.size() <= 80 || splitPrograms[0].image.size() < sizeof CompletedProgram::header)
                 return;

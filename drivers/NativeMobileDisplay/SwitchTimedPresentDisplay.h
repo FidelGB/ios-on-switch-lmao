@@ -46,14 +46,9 @@ bool presentNotDue(const OriginalLegacySwapRequest *request)
     const uint64_t measuredPeriod = __atomic_load_n(&fePeriodMeasured, __ATOMIC_ACQUIRE);
     const uint64_t nowAbsolute = mach_absolute_time();
     const uint64_t nowContinuous = mach_continuous_time();
-    const switch_timed_present::Clock clock = {nowAbsolute,
-                                               nowContinuous,
-                                               lastFrameEnd,
-                                               measuredPeriod ? measuredPeriod : vsyncInterval,
-                                               horizon,
-                                               submittedAt(request),
-                                               kPhasedOrdinary,
-                                               measuredPeriod != 0};
+    const switch_timed_present::Clock clock = {
+        nowAbsolute, nowContinuous,        lastFrameEnd,    measuredPeriod ? measuredPeriod : vsyncInterval,
+        horizon,     submittedAt(request), kPhasedOrdinary, measuredPeriod != 0};
     const auto decision = switch_timed_present::decide(requested, clock);
     headHeldForTime = !switch_timed_present::due(decision);
 #if SWITCH_FRAME_TIMELINE

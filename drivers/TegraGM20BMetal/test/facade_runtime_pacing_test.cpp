@@ -23,8 +23,8 @@ long long counterValue(id<MTLDevice> device, NSString *name)
 
 uint32_t waitAhead(id<MTLCommandBuffer> cb)
 {
-    return [((NSNumber * (*)(id, SEL)) objc_msgSend)((id)cb, sel_registerName("switchMetalWaitAhead"))
-        unsignedIntValue];
+    return
+        [((NSNumber * (*)(id, SEL)) objc_msgSend)((id)cb, sel_registerName("switchMetalWaitAhead")) unsignedIntValue];
 }
 
 NSDictionary *pipelinedInfo(id<MTLCommandBuffer> cb)
@@ -104,8 +104,8 @@ id<MTLTexture> makeRotatedSurfaceTexture(id<MTLDevice> device)
     return t;
 }
 
-void drawPass(id<MTLCommandBuffer> cb, id<MTLTexture> target, id<MTLRenderPipelineState> state,
-              MTLLoadAction load, NSUInteger level = 0, NSUInteger slice = 0, id<MTLTexture> sampled = nil,
+void drawPass(id<MTLCommandBuffer> cb, id<MTLTexture> target, id<MTLRenderPipelineState> state, MTLLoadAction load,
+              NSUInteger level = 0, NSUInteger slice = 0, id<MTLTexture> sampled = nil,
               id<MTLSamplerState> sampler = nil, int draws = 1)
 {
     MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -131,7 +131,8 @@ void passReadFastHitsMipLevelAndRotatedTargets()
     const Opened o = openPacked(false);
     ASSERT_TRUE(o.device != nil && o.state != nil) << o.why;
     id<MTLCommandQueue> queue = [o.device newCommandQueue];
-    id<MTLTexture> mipTex = makeTexture(o.device, 64, 64, true, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    id<MTLTexture> mipTex =
+        makeTexture(o.device, 64, 64, true, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
     id<MTLTexture> rotTex = makeRotatedSurfaceTexture(o.device);
     ASSERT_TRUE(mipTex != nil && rotTex != nil);
     ASSERT_GT(mipTex.mipmapLevelCount, 2u);
@@ -183,8 +184,7 @@ void passReadFastHitsMipLevelAndRotatedTargets()
 void directCommitFusesConsecutiveLoadPassesAndStopsOnTargetSample()
 {
     const std::string metallib = writeMetallib();
-    const std::string pack =
-        writePack(packKey(kPacked), {}, {}, true, "", {}, fragmentTexEntry());
+    const std::string pack = writePack(packKey(kPacked), {}, {}, true, "", {}, fragmentTexEntry());
     NSString *why = nil;
     id<MTLDevice> device = open(pack, &why);
     ASSERT_NE(device, nil) << (why.UTF8String ?: "?");
@@ -192,8 +192,8 @@ void directCommitFusesConsecutiveLoadPassesAndStopsOnTargetSample()
     NSError *error = nil;
     id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(metallib.c_str())] error:&error];
     ASSERT_NE(library, nil) << text(error);
-    id<MTLRenderPipelineState> state = [device newRenderPipelineStateWithDescriptor:descriptor(library, kPacked)
-                                                                              error:&error];
+    id<MTLRenderPipelineState> state =
+        [device newRenderPipelineStateWithDescriptor:descriptor(library, kPacked) error:&error];
     ASSERT_NE(state, nil) << text(error);
     id<MTLCommandQueue> queue = [device newCommandQueue];
     id<MTLTexture> target = makeTexture(device, 64, 64, false, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
@@ -308,8 +308,8 @@ void packReadyComputeEncodesAheadAndEarlySchedules()
     NSError *error = nil;
     id<MTLLibrary> renderLib = [device newLibraryWithURL:[NSURL fileURLWithPath:@(metallib.c_str())] error:&error];
     ASSERT_NE(renderLib, nil) << text(error);
-    id<MTLRenderPipelineState> renderState = [device newRenderPipelineStateWithDescriptor:descriptor(renderLib, kPacked)
-                                                                                    error:&error];
+    id<MTLRenderPipelineState> renderState =
+        [device newRenderPipelineStateWithDescriptor:descriptor(renderLib, kPacked) error:&error];
     ASSERT_NE(renderState, nil) << text(error);
 
     const std::string computeBytes = kernelLibrary();
@@ -319,10 +319,8 @@ void packReadyComputeEncodesAheadAndEarlySchedules()
     ASSERT_NE(computeLib, nil) << text(error);
     MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
     cd.computeFunction = [computeLib newFunctionWithName:@(kernelName(0).c_str())];
-    id<MTLComputePipelineState> computeState = [device newComputePipelineStateWithDescriptor:cd
-                                                                                     options:MTLPipelineOptionNone
-                                                                                  reflection:nil
-                                                                                       error:&error];
+    id<MTLComputePipelineState> computeState =
+        [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&error];
     ASSERT_NE(computeState, nil) << text(error);
 
     id<MTLCommandQueue> queue = [device newCommandQueue];

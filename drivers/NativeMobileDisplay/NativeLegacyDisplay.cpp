@@ -5427,11 +5427,13 @@ public:
         IOWorkLoop *loop = relbufWorkLoop();
         if (!loop)
             return kIOReturnNotReady;
+
         struct Args {
             mach_port_t port;
             mach_port_t replaced;
             bool ok;
         } call = {port, MACH_PORT_NULL, false};
+
         loop->runAction(
             [](OSObject *target, void *a0, void *, void *, void *) -> IOReturn {
                 auto *p = static_cast<Args *>(a0);
@@ -5503,9 +5505,8 @@ public:
         relbufClients.forEachReady([&](mach_port_t port, uint64_t callback, uint64_t refCon, task_t task) {
             OSAsyncReference64 asyncRef = {};
             RelbufClientAccess::setAsyncReference64(asyncRef, port, callback, refCon, task);
-            (void)RelbufClientAccess::sendAsyncResult64WithOptions(asyncRef, kIOReturnSuccess, payload,
-                                                                   switch_relbuf_info::kPayloadWords,
-                                                                   kIOUserNotifyOptionCanDrop);
+            (void)RelbufClientAccess::sendAsyncResult64WithOptions(
+                asyncRef, kIOReturnSuccess, payload, switch_relbuf_info::kPayloadWords, kIOUserNotifyOptionCanDrop);
         });
     }
 #endif
@@ -5521,11 +5522,13 @@ public:
             IOWorkLoop *loop = relbufWorkLoop();
             if (!loop)
                 return kIOReturnNotReady;
+
             struct Args {
                 uint64_t callback;
                 uint64_t refCon;
                 bool ok;
             } call = {args->scalarInput[0], args->scalarInput[1], false};
+
             loop->runAction(
                 [](OSObject *obj, void *a0, void *, void *, void *) -> IOReturn {
                     auto *p = static_cast<Args *>(a0);

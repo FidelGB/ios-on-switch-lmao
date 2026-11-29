@@ -1103,15 +1103,15 @@ TEST(GM20BRecordCost, StampSlotChurnKeepsRecordingsPooledAndZeroAbandons)
         record_count_start();
         encode(cb);
         record_count_stop(&recCounts);
-        const uint32_t aheadVeto =
-            [((NSNumber * (*)(id, SEL)) objc_msgSend)((id)cb, sel_registerName("switchMetalWaitAhead"))
-                unsignedIntValue];
+        const uint32_t aheadVeto = [((NSNumber * (*)(id, SEL)) objc_msgSend)(
+            (id)cb, sel_registerName("switchMetalWaitAhead")) unsignedIntValue];
         const uint64_t workerMallocsAfterAhead =
             gRM->raw->stats.encode.counts[size_t(gm20b::EncodeCount::Mallocs)].load(std::memory_order_relaxed);
         [cb commit];
         [cb waitUntilCompleted];
         ASSERT_EQ(cb.status, MTLCommandBufferStatusCompleted);
-        NSDictionary *p = ((NSDictionary * (*)(id, SEL)) objc_msgSend)((id)cb, sel_registerName("switchMetalPipelined"));
+        NSDictionary *p =
+            ((NSDictionary * (*)(id, SEL)) objc_msgSend)((id)cb, sel_registerName("switchMetalPipelined"));
         EXPECT_EQ(aheadVeto, 0u);
         EXPECT_GE([p[@"pipelined"] intValue], 15);
         EXPECT_EQ(recCounts.mallocs, 0u);

@@ -8,8 +8,7 @@ namespace bench::compiler {
 class HandleWriter {
 public:
     HandleWriter(uint32_t *table, const std::vector<uint8_t> &kinds, bool renderbox)
-        : combined_(table),
-          sampled_(table + std::count(kinds.begin(), kinds.end(), uint8_t{1})),
+        : combined_(table), sampled_(table + std::count(kinds.begin(), kinds.end(), uint8_t{1})),
           images_(table + (renderbox ? 16 : std::count_if(kinds.begin(), kinds.end(), [](uint8_t kind) {
                       return kind == 1 || kind == 2;
                   })))

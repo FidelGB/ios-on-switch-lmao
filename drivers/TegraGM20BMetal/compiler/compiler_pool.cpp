@@ -152,8 +152,7 @@ std::shared_ptr<Pool::Job> Pool::next()
                 break;
             }
     }
-    const unsigned maxNonForeground =
-        workers_.size() > kForeground ? unsigned(workers_.size() - kForeground) : 1u;
+    const unsigned maxNonForeground = workers_.size() > kForeground ? unsigned(workers_.size() - kForeground) : 1u;
     std::shared_ptr<Job> best;
     bool bestBusy = false;
     for (const auto &[name, job] : jobs_) {

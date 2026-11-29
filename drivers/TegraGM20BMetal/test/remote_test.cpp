@@ -83,12 +83,8 @@ public:
         }
         const auto callback = reinterpret_cast<IOAsyncCallback>(uintptr_t(w.reference[kIOAsyncCalloutFuncIndex]));
         uint64_t words[TegraGM20BCompileAnswerWords] = {
-            w.cookie,
-            uint64_t(uint32_t(answer)) | uint64_t(gen) << 32,
-            t.compile_start,
-            t.compile_end,
-            t.answered,
-            uint64_t(t.answer_priority) | uint64_t(t.reserved) << 32};
+            w.cookie,   uint64_t(uint32_t(answer)) | uint64_t(gen) << 32,        t.compile_start, t.compile_end,
+            t.answered, uint64_t(t.answer_priority) | uint64_t(t.reserved) << 32};
         callback(reinterpret_cast<void *>(uintptr_t(w.reference[kIOAsyncCalloutRefconIndex])), result,
                  reinterpret_cast<void **>(words), TegraGM20BCompileAnswerWords);
     }
@@ -737,8 +733,8 @@ TEST_F(RemoteCompile, WaitedAsyncRequestsBypassSpeculativeBacklogAndPromoteFirst
 
     while (!kernel.waiting.empty())
         deliverAndRecord();
-    EXPECT_EQ(completed.size(), gm20b::Remote::kMaxUnwaitedPending + 3 +
-                                    (kernel.bound - gm20b::Remote::kMaxUnwaitedPending) + 5);
+    EXPECT_EQ(completed.size(),
+              gm20b::Remote::kMaxUnwaitedPending + 3 + (kernel.bound - gm20b::Remote::kMaxUnwaitedPending) + 5);
     ASSERT_GE(promoted.size(), 8u);
     EXPECT_EQ(promoted[4], unwaitedCookies[gm20b::Remote::kMaxUnwaitedPending]);
     EXPECT_EQ(promoted[7], cBgExtra);

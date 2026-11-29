@@ -1008,12 +1008,12 @@ __attribute__((objc_externally_retained)) SwitchMetalDirectResult encodeDirectRe
                         clearNext.count = i + 1;
                     }
                     if (__unsafe_unretained SwitchMetalTexture *z = (SwitchMetalTexture *)pass.depth) {
-                        clearNext.depthStencil.clearDepth = pass.zeta[0].texture && pass.depthLoad == MTLLoadActionClear;
+                        clearNext.depthStencil.clearDepth =
+                            pass.zeta[0].texture && pass.depthLoad == MTLLoadActionClear;
                         clearNext.depthStencil.clearStencil =
                             pass.zeta[1].texture && pass.stencilLoad == MTLLoadActionClear;
-                        clearNext.depthStencil.loaded =
-                            (pass.zeta[0].texture && pass.depthLoad == MTLLoadActionLoad) ||
-                            (pass.zeta[1].texture && pass.stencilLoad == MTLLoadActionLoad);
+                        clearNext.depthStencil.loaded = (pass.zeta[0].texture && pass.depthLoad == MTLLoadActionLoad) ||
+                                                        (pass.zeta[1].texture && pass.stencilLoad == MTLLoadActionLoad);
                         clearNext.depthStencil.stored =
                             (pass.zeta[0].texture && pass.zeta[0].store != MTLStoreActionDontCare) ||
                             (pass.zeta[1].texture && pass.zeta[1].store != MTLStoreActionDontCare);

@@ -413,11 +413,7 @@ TEST(CompilerInput, DecodesStagedFixturesWhenProvided)
         GTEST_SKIP() << "SWITCH_COMPILER_SWAB_DIR not set";
 
     static constexpr const char *kKeys[] = {
-        "3ef3a99e4f382ce1",
-        "ae6d01e7cac0d964",
-        "17d6ade58fef2152",
-        "357f8355b68acebd",
-        "3f9f7f04b2b91507",
+        "3ef3a99e4f382ce1", "ae6d01e7cac0d964", "17d6ade58fef2152", "357f8355b68acebd", "3f9f7f04b2b91507",
     };
     for (const char *key : kKeys) {
         const std::string path = std::string(dir) + "/" + key + ".swab";
