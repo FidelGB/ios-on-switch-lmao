@@ -35,7 +35,7 @@ enum SwitchHIDKind : unsigned {
 // the landscape frame iOS draws in (0..1279 left to right, 0..719 top to bottom); the descriptor's logical range
 // is the whole panel, so backboardd scales them to whatever logical size the UI uses.
 constexpr unsigned kSwitchTouchSlots = 10, kSwitchTouchWidth = 1280, kSwitchTouchHeight = 720;
-constexpr uint32_t kSwitchTouchReportIntervalUs = 8000;
+constexpr uint32_t kSwitchTouchReportIntervalUs = 5000;
 constexpr uint32_t kSwitchLightReportIntervalUs = 116662;
 // Portrait-native (SwitchPortrait.h): reports carry the panel's own frame instead, the one iOS is given as its screen
 // (0..719 left to right, 0..1279 top to bottom of the portrait panel): landscape (x, y) is reported as (y, 1279 - x),

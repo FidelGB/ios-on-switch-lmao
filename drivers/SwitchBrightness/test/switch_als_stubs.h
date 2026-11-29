@@ -35,8 +35,17 @@ inline void clock_interval_to_absolutetime_interval(uint32_t interval, uint32_t 
     *abs = static_cast<uint64_t>(interval) * scale;
 }
 
-inline void IOLog(const char *, ...)
-{}
+inline std::vector<std::string> gLogs;
+
+inline void IOLog(const char *fmt, ...)
+{
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    gLogs.emplace_back(buf);
+}
 
 [[noreturn]] inline void panic(const char *msg, ...)
 {

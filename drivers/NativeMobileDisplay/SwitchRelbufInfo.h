@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // 24B119 IOMobileFramebufferRelbufInfo (notification type 7, EnableNotifications selector 72): delivers each retired
-// swap's swapId and mach_absolute_time latch timestamp via sendAsyncResult64(5 words) so QuartzCore's IOMFBDisplay
-// satisfies swap_wait immediately without polling and stays synchronized with DC A frame-end retirement.
+// swap's swapId and mach_absolute_time latch timestamp via sendAsyncResult64WithOptions(..., kIOUserNotifyOptionCanDrop)
+// so QuartzCore's IOMFBDisplay satisfies swap_wait immediately without polling and stays synchronized with DC A
+// frame-end retirement.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>

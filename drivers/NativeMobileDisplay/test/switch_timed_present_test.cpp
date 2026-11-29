@@ -21,9 +21,9 @@ constexpr uint64_t kPeriod = 16667, kHorizon = 1000000;  // microsecond ticks ke
 constexpr uint64_t kFrameEnd = 1000000;
 
 Clock at(uint64_t now, uint64_t asleep = 0, uint64_t lastFrameEnd = kFrameEnd, uint64_t accepted = 0,
-         bool phasedOrdinary = false)
+         bool phasedOrdinary = false, bool periodCalibrated = true)
 {
-    return {now, now + asleep, lastFrameEnd, kPeriod, kHorizon, accepted, phasedOrdinary};
+    return {now, now + asleep, lastFrameEnd, kPeriod, kHorizon, accepted, phasedOrdinary, periodCalibrated};
 }
 
 TEST(TimedPresent, NoTargetOrAPastOneIsDue)
@@ -69,14 +69,14 @@ TEST(TimedPresent, AnUnphasedOrdinaryFrameGoesAtOnce)
     EXPECT_EQ(decide(stale + 3 * kPeriod, at(stale, 0, 0, stale - 200)), Decision::NeedsPhase);
 }
 
-// Wake from idle with FRAME_END masked: extrapolate the VSync grid from lastFrameEnd so an ordinary next-vsync swap
-// flips immediately with no +16.67 ms NeedsPhase stall, while a lead-2 swap still holds cleanly for the next boundary.
+// Wake from idle with FRAME_END masked: extrapolate the VSync grid from lastFrameEnd within the drift-safe window so
+// an ordinary next-vsync swap flips immediately with no +16.67 ms NeedsPhase stall, while a lead-2 swap holds cleanly.
 TEST(TimedPresent, WakeFromIdleExtrapolatesPhaseWithoutDroppingAFrame)
 {
-    for (uint64_t idlePeriods : {2ULL, 10ULL, 120ULL, 600ULL}) {
+    for (uint64_t idlePeriods : {2ULL, 10ULL, 60ULL, switch_timed_present::kMaxPhaseAgePeriods - 1}) {
         const uint64_t tick = kFrameEnd + idlePeriods * kPeriod;
-        // Early and late in the period, target = next frame end (tick + kPeriod) is Due without NeedsPhase.
-        for (uint64_t into : {500ULL, 3000ULL, 9000ULL, 12000ULL, 15500ULL}) {
+        // Early and late in the period (outside the small boundary uncertainty band), next-vsync is Due and lead-2 is Early.
+        for (uint64_t into : {1000ULL, 3000ULL, 9000ULL, 12000ULL, 15500ULL}) {
             const uint64_t now = tick + into;
             EXPECT_EQ(decide(tick + kPeriod, at(now, 0, kFrameEnd)), Decision::Due) << idlePeriods << ":" << into;
             EXPECT_EQ(decide(tick + 2 * kPeriod, at(now, 0, kFrameEnd, now - 100)), Decision::Early)
@@ -106,14 +106,63 @@ TEST(TimedPresent, AFrameEndNewerThanNowIsNow)
     EXPECT_EQ(decide(now + 2 * kPeriod, at(now, 0, now + 40, now - 200)), Decision::Early);
 }
 
-// Extrapolation holds up to kMaxPhaseAgePeriods and falls back to NeedsPhase past it until the next frame end.
+// Extrapolation holds up to kMaxPhaseAgePeriods and falls back to NeedsPhase past it (and inside the small boundary
+// uncertainty guard) until the next real hardware frame end arrives.
 TEST(TimedPresent, ExtrapolatedPhaseExpiresAtMaxAgeAndRegainsAtNextFrameEnd)
 {
+    EXPECT_LE(switch_timed_present::kMaxPhaseAgePeriods, 180u);
     const uint64_t limit = kFrameEnd + switch_timed_present::kMaxPhaseAgePeriods * kPeriod;
     const uint64_t target = limit + 2 * kPeriod;
-    EXPECT_EQ(decide(target, at(limit - 1)), Decision::Early);
+    EXPECT_EQ(decide(target, at(limit - 2000)), Decision::Early);
+    EXPECT_EQ(decide(target, at(limit - 1)), Decision::NeedsPhase);
     EXPECT_EQ(decide(target, at(limit)), Decision::NeedsPhase);
     EXPECT_EQ(decide(target, at(limit + kPeriod + 50, 0, limit + kPeriod)), Decision::Due);
+}
+
+TEST(TimedPresent, UncalibratedPeriodBoundsExtrapolationTightly)
+{
+    const uint64_t uncalLimit = kFrameEnd + switch_timed_present::kUncalibratedMaxPhaseAgePeriods * kPeriod;
+    const uint64_t target = uncalLimit + 2 * kPeriod;
+    EXPECT_EQ(decide(target, at(uncalLimit - 2000, 0, kFrameEnd, 0, false, false)), Decision::Early);
+    EXPECT_EQ(decide(target, at(uncalLimit + 2000, 0, kFrameEnd, 0, false, false)), Decision::NeedsPhase);
+    const uint64_t now = uncalLimit + 2000;
+    EXPECT_EQ(decide(now + kPeriod, at(now, 0, kFrameEnd, now - 200, false, false)), Decision::OrdinaryUnphased);
+}
+
+TEST(TimedPresent, BoundaryUncertaintyGuardPreventsPrematurePresentAtTimeRelease)
+{
+    constexpr uint64_t kTruePeriod = 16683;
+    constexpr uint64_t kEstPeriod = 16680;
+    const uint64_t realFrameEnd = kFrameEnd + 100 * kTruePeriod;
+    const uint64_t now = realFrameEnd - 150;
+    const uint64_t explicitTarget = realFrameEnd + kTruePeriod + 2000;
+    const Clock c = {now, now, kFrameEnd, kEstPeriod, kHorizon, now - 200, false, true};
+    EXPECT_EQ(decide(explicitTarget, c), Decision::NeedsPhase);
+    EXPECT_EQ(decide(realFrameEnd + kTruePeriod - 150, c), Decision::OrdinaryUnphased);
+}
+
+TEST(TimedPresent, PeriodEstimatorCancelsIrqJitterAndTracksTrueHardwareRate)
+{
+    constexpr uint64_t kNominal = 16667;
+    constexpr uint64_t kTruePeriod = 16683;
+    switch_timed_present::PeriodEstimator est;
+    uint64_t last = 0;
+    uint64_t base = 1000000;
+    const uint64_t jitter[] = {10, 180, 45, 310, 20, 95, 260, 15, 400, 30, 140, 220};
+    for (unsigned i = 0; i < 140; ++i) {
+        const uint64_t now = base + i * kTruePeriod + jitter[i % (sizeof(jitter) / sizeof(jitter[0]))];
+        est.observe(now, last, kNominal);
+        last = now;
+    }
+    ASSERT_NE(est.measured, 0u);
+    const uint64_t err = est.measured > kTruePeriod ? est.measured - kTruePeriod : kTruePeriod - est.measured;
+    EXPECT_LE(err, 2u) << "measured=" << est.measured << " true=" << kTruePeriod;
+
+    const uint64_t saved = est.measured;
+    const uint64_t wake = last + 200 * kTruePeriod;
+    EXPECT_FALSE(est.observe(wake, last, kNominal));
+    EXPECT_EQ(est.measured, saved);
+    EXPECT_EQ(est.spanCount, 0u);
 }
 
 // 21H461 keeps the ordinary-frame clause (kPhasedOrdinary): a phased swap within 1.5 periods of its acceptance goes at
@@ -193,6 +242,8 @@ TEST(TimedPresentSource, TheGateRecordsItsAnswerForTheFrameEndKick)
                             "if (switch_timed_present::due(decision)) return false;"));
     EXPECT_TRUE(gate.before("const uint64_t lastFrameEnd = __atomic_load_n(&feStamp", "mach_absolute_time()"));
     EXPECT_TRUE(CodeText(source).has("static constexpr bool kPhasedOrdinary = false;"));
+    EXPECT_TRUE(gate.has("measuredPeriod != 0"));
+    EXPECT_TRUE(CodeText(SourceText("../SwitchFrameEndDisplay.h")).has("fePeriodEstimator.observe("));
     EXPECT_TRUE(
         Block(SourceText("../NativeLegacyDisplay.cpp"), "void noteFrameInfoTaken(").has("headHeldForTime = false;"));
 }

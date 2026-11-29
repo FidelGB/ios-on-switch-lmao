@@ -173,14 +173,14 @@ TEST(SwitchTouchSource, JoyConTouchTimestampHookOnLiveDispatchOnly)
     EXPECT_THAT(release, HasSubstr("flush(true, 0, false);"));
 }
 
-TEST(SwitchTouchSource, TouchHidDeviceUsesOwnWorkLoopAndPrimaryDisplayBinding)
+TEST(SwitchTouchSource, TouchHidDeviceSharesWorkLoopAndUses200HzCadence)
 {
     const std::string touch = SourceText("../SwitchTouch.cpp");
     EXPECT_THAT(touch, Not(HasSubstr("IOSleep")));
     const std::string start = Body(touch, "bool SwitchTouch::start(");
     ASSERT_FALSE(start.empty());
     const size_t loopAt = start.find("loop = IOWorkLoop::workLoop();");
-    const size_t createAt = start.find("switch_hid_create(kSwitchHIDTouch);");
+    const size_t createAt = start.find("switch_hid_create(kSwitchHIDTouch, loop);");
     const size_t armAt = start.find("scheduleBringUp();");
     ASSERT_NE(loopAt, std::string::npos);
     ASSERT_NE(createAt, std::string::npos);
@@ -189,11 +189,15 @@ TEST(SwitchTouchSource, TouchHidDeviceUsesOwnWorkLoopAndPrimaryDisplayBinding)
     EXPECT_GT(createAt, loopAt);
     EXPECT_LT(createAt, armAt);
 
+    const std::string flush = Body(touch, "void SwitchTouch::flush(");
+    ASSERT_FALSE(flush.empty());
+    EXPECT_THAT(flush, HasSubstr("moved || lastReportMoved"));
+
     const std::string hid = SourceText("../SwitchHIDDevice.cpp");
     const std::string hidStart = Between(hid, "    bool start(IOService *provider) override", "\n    }\n");
     ASSERT_FALSE(hidStart.empty());
     EXPECT_THAT(hidStart, Not(HasSubstr("DisplayUUID")));
-    EXPECT_THAT(SourceText("../SwitchHID.h"), HasSubstr("kSwitchTouchReportIntervalUs = 8000;"));
+    EXPECT_THAT(SourceText("../SwitchHID.h"), HasSubstr("kSwitchTouchReportIntervalUs = 5000;"));
 }
 
 TEST(SwitchTouchSource, FastPathUsesLockWithoutBusySpinLoops)

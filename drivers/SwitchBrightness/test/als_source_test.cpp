@@ -158,6 +158,7 @@ TEST(SwitchALSSource, WakeSamplesFromTheDcRestart)
     EXPECT_THAT(update, HasSubstr("clock->cancelTimeout();"));
     const std::string configure = Body(sensor, "int SwitchALS::configure()");
     EXPECT_THAT(configure, HasSubstr("skip = 0;"));
+    EXPECT_THAT(configure, HasSubstr("effectiveSampleUS()"));
     EXPECT_LT(configure.find("RegTiming"), configure.find("RegControl, kPowerOn | kAdcEnable"))
         << "the conversion starts with this configuration";
 }

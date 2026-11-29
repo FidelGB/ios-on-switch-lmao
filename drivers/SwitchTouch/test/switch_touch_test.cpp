@@ -1617,10 +1617,9 @@ static void scenarioMeasure()
     EXPECT_LT(oneFinger, 550u) << "1-finger INT->last report mean, us";
 }
 
-// Real hardware FTM4 scans at 200 Hz (5 ms): moving drags coalesce to 100 Hz (10 ms), pausing emits a stationary sample
-// within 10 ms and then paces to 50 Hz (20 ms, 4x reduction while keeping 2-3 samples inside SpringBoard's 42 ms
-// window), a pre-lift move on a skipped scan is flushed at its own timestamp before the lift, and inactive slots stay
-// flags == 0.
+// Real hardware FTM4 scans at 200 Hz (5 ms): active drags report 1:1 (5 ms), pausing emits an immediate stationary
+// sample and then paces to 50 Hz (20 ms, inside SpringBoard's 42 ms window), a final flick reports immediately on its
+// own scan before the lift (no deferred pre-lift flush), and inactive slots stay flags == 0.
 static void scenarioCadence200Hz()
 {
     bringUp();
@@ -1655,9 +1654,17 @@ static void scenarioCadence200Hz()
     gRunUntil(start + (s + 4) * k5ms);
 
     const size_t totalReports = gReports.size() - before;
-    // 38 scans at 200 Hz coalesce to ~15..22 reports (down + ~100 Hz moving + ~50 Hz stationary + pre-lift + lift).
-    check(totalReports >= 15 && totalReports <= 22,
-          format("200 Hz drag+hold+flick coalesced to %zu reports (expected 15..22 from 38 scans)", totalReports));
+    // Down + 18 active moving scans past kStillRadius (1:1 at 200 Hz) + immediate stop + 3..4 stationary heartbeats
+    // (20 ms) + flick + lift.
+    check(totalReports >= 24 && totalReports <= 27,
+          format("200 Hz drag+hold+flick produced %zu reports (expected 24..27 from 38 scans)", totalReports));
+    ASSERT_GE(totalReports, 22u);
+    // Once the contact leaves kStillRadius (report 1), every consecutive active drag scan reports 1:1 at 5 ms (200 Hz).
+    for (size_t i = before + 2; i < before + 19; ++i) {
+        const uint64_t dragGapNs = gReports[i].stamp - gReports[i - 1].stamp;
+        check(dragGapNs == k5ms,
+              format("200 Hz active drag gap %" PRIu64 " us (expected 5000 us 1:1)", dragGapNs / 1000));
+    }
     uint64_t maxGapNs = 0;
     for (size_t i = before + 1; i < gReports.size(); ++i) {
         check(gReports[i].stamp > gReports[i - 1].stamp, "200 Hz stamps strictly increasing");
@@ -1666,10 +1673,10 @@ static void scenarioCadence200Hz()
     check(maxGapNs >= 16000000ULL && maxGapNs <= 20000000ULL,
           format("200 Hz stationary hold gap %" PRIu64 " us paces to 16..20 ms (50-60 Hz inside 42 ms window)",
                  maxGapNs / 1000));
-    // Final lift report must reflect the flicked position, preceded by a down report at that flicked position.
-    ASSERT_GE(totalReports, 2u);
     const Report &preLift = gReports[gReports.size() - 2];
     const Report &lift = gReports.back();
+    check(lift.stamp - preLift.stamp == k5ms,
+          format("flick-to-lift gap %" PRIu64 " us (expected immediate 5000 us)", (lift.stamp - preLift.stamp) / 1000));
     check((preLift.report.slot[0].flags & kSwitchTouchTip) != 0, "pre-lift move stays down");
     check((lift.report.slot[0].flags & kSwitchTouchTip) == 0, "lift clears Tip");
     check(preLift.report.slot[0].y == lift.report.slot[0].y, "pre-lift move carries the final flick position");
@@ -1850,14 +1857,14 @@ static void scenarioSharedWorkLoop()
         gControllers[bus].bus = bus;
     gAfterEvent = deliver;
     gFtm4.fifo.push_back({0x10, 0, 0, 0, 0, 0, 0, 0});
-    check(switch_touch_start() == 0, "own workloop: switch_touch_start");
+    check(switch_touch_start() == 0, "shared workloop: switch_touch_start");
     check(IOWorkLoop::created == 1 && IOWorkLoop::last != nullptr,
-          format("own workloop: SwitchTouch creates one IOWorkLoop (got %u)", IOWorkLoop::created));
-    check(gHidLoop == nullptr, "own workloop: touch HID device uses its own IOWorkLoop");
+          format("shared workloop: SwitchTouch creates one IOWorkLoop (got %u)", IOWorkLoop::created));
+    check(gHidLoop == IOWorkLoop::last, "shared workloop: touch HID device shares SwitchTouch's IOWorkLoop");
     driveBringUp();
     const size_t before = gReports.size();
     drag(1, 3, 10000000);
-    check(gReports.size() > before, "own workloop: touch reports dispatch after bring-up");
+    check(gReports.size() > before, "shared workloop: touch reports dispatch after bring-up");
     switch_touch_display_power(false);
     switch_touch_display_power(true);
     driveBringUp();

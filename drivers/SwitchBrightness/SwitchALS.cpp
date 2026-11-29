@@ -271,10 +271,15 @@ class SwitchALS : public IOService {
     static void supplyLate(OSObject *owner, IOTimerEventSource *sender);
     void armClock(IOTimerEventSource *sender, uint32_t intervalUS);
 
+    uint32_t effectiveSampleUS() const
+    {
+        return sampleUS ? sampleUS : kSampleUS;
+    }
+
     void resetBackoff()
     {
         steadyCount = 0;
-        pollUS = sampleUS ? sampleUS : kSampleUS;
+        pollUS = effectiveSampleUS();
     }
 
     void update();
@@ -423,7 +428,7 @@ int SwitchALS::configure()
             return err;
         identified = true;
         IOLog("SwitchALS: started (BH1730 id %#x after %u failed tries, LDO6 on for %llu ms; a sample every %u us)\n",
-              id, errors, msSince(supplyAt), sampleUS);
+              id, errors, msSince(supplyAt), effectiveSampleUS());
     }
     err = writeRegister(RegGain, static_cast<uint8_t>(gain));
     if (!err)
@@ -654,7 +659,7 @@ void SwitchALS::ticked(OSObject *owner, IOTimerEventSource *sender)
         return;
     self->sample();
     if (self->state == State::Configuring || self->state == State::Running) {
-        const uint32_t interval = self->sampleUS ? (self->pollUS ? self->pollUS : self->sampleUS) : kSampleUS;
+        const uint32_t interval = self->sampleUS && self->pollUS ? self->pollUS : self->effectiveSampleUS();
         self->armClock(sender, interval);
     }
 }

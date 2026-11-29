@@ -25,6 +25,7 @@ struct Clock {
     // 21H461: a phased swap within 1.5 periods of its acceptance goes at once (Ordinary) whatever its stamp; no 21H461
     // capture shows its render server's timer phased to the frame end yet (devicerun display.timed-ordinary-17).
     bool phasedOrdinary;
+    bool periodCalibrated = true;
 };
 
 enum class Decision {
@@ -40,7 +41,44 @@ inline bool due(Decision d)
     return d == Decision::Due || d == Decision::Ordinary || d == Decision::OrdinaryUnphased;
 }
 
-constexpr uint64_t kMaxPhaseAgePeriods = 3600;
+constexpr uint64_t kMaxPhaseAgePeriods = 120;
+constexpr uint64_t kUncalibratedMaxPhaseAgePeriods = 16;
+constexpr unsigned kPeriodSpanFrames = 64;
+
+// Telescoping multi-frame span estimator: intermediate IRQ latencies cancel out so a 64-frame span estimates the true
+// DC A period within ~2 us (single-frame EMA biases by 10-50 us on a late IRQ and drifts across long idle).
+struct PeriodEstimator {
+    uint64_t spanStart = 0;
+    uint32_t spanCount = 0;
+    uint64_t measured = 0;
+
+    bool observe(uint64_t now, uint64_t last, uint64_t nominal)
+    {
+        if (!last || now <= last || !nominal) {
+            spanStart = now;
+            spanCount = 0;
+            return false;
+        }
+        const uint64_t delta = now - last;
+        if (delta < nominal - nominal / 8 || delta > nominal + nominal / 8) {
+            spanStart = now;
+            spanCount = 0;
+            return false;
+        }
+        if (spanCount == 0) {
+            spanStart = last;
+            spanCount = 1;
+            return false;
+        }
+        if (++spanCount < kPeriodSpanFrames)
+            return false;
+        const uint64_t spanAvg = (now - spanStart + spanCount / 2) / spanCount;
+        measured = measured ? (measured * 3 + spanAvg + 2) / 4 : spanAvg;
+        spanStart = now;
+        spanCount = 0;
+        return true;
+    }
+};
 
 inline Decision decide(uint64_t requestedContinuous, const Clock &c)
 {
@@ -58,13 +96,23 @@ inline Decision decide(uint64_t requestedContinuous, const Clock &c)
     // jitter (250 us, under P/16). A second-ahead stamp waits a frame end for the phase, at no cost to it.
     const uint64_t span = c.period + (c.phasedOrdinary ? c.period / 2 : c.period / 16);
     const bool ordinary = c.accepted && requested <= c.accepted + span;
-    if (!lastFrameEnd || (c.nowAbsolute - lastFrameEnd) / c.period >= kMaxPhaseAgePeriods)
+    const uint64_t maxAge = c.periodCalibrated ? kMaxPhaseAgePeriods : kUncalibratedMaxPhaseAgePeriods;
+    const uint64_t elapsed = lastFrameEnd ? c.nowAbsolute - lastFrameEnd : 0;
+    const uint64_t agePeriods = elapsed / c.period;
+    if (!lastFrameEnd || agePeriods >= maxAge)
         return ordinary ? Decision::OrdinaryUnphased : Decision::NeedsPhase;
-    // DC A's continuous pixel clock keeps ticking while FRAME_END is masked during idle; extrapolate the current VSync
-    // grid point rather than forcing an extra 1-frame hold on wake from idle, then re-sync on the first unmasked IRQ.
-    const uint64_t elapsed = c.nowAbsolute - lastFrameEnd;
-    const uint64_t phase = lastFrameEnd + ((elapsed + c.period / 2) / c.period) * c.period;
-    const uint64_t nextFrameEnd = phase > c.nowAbsolute ? phase : phase + c.period;
+    uint64_t nextFrameEnd = lastFrameEnd + c.period;
+    if (agePeriods > 0) {
+        // Extrapolating across masked FRAME_END idle accumulates bounded period error (<= P/4096 calibrated,
+        // <= P/512 nominal per frame). Near an extrapolated boundary where that error could flip the frame index,
+        // fall back to unphased/NeedsPhase instead of releasing a timed swap one frame early or late.
+        const uint64_t nearest = lastFrameEnd + ((elapsed + c.period / 2) / c.period) * c.period;
+        const uint64_t dist = nearest > c.nowAbsolute ? nearest - c.nowAbsolute : c.nowAbsolute - nearest;
+        const uint64_t uncertainty = agePeriods * (c.periodCalibrated ? (c.period / 4096) : (c.period / 512));
+        if (dist <= uncertainty)
+            return ordinary ? Decision::OrdinaryUnphased : Decision::NeedsPhase;
+        nextFrameEnd = nearest > c.nowAbsolute ? nearest : nearest + c.period;
+    }
     if (requested <= nextFrameEnd + c.period / 2)
         return Decision::Due;
     // 24B119 IOMFBDisplay::finish_update adds presentation_latency (1*P) to (frame_time - 0.125*P) when free_pages == 1,

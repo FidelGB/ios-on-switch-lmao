@@ -5397,11 +5397,13 @@ public:
 #if SWITCH_IPSW_KIND_24B119
     struct RelbufClientAccess : IOUserClient {
         using IOUserClient::releaseNotificationPort;
-        using IOUserClient::sendAsyncResult64;
+        using IOUserClient::sendAsyncResult64WithOptions;
         using IOUserClient::setAsyncReference64;
     };
 
-    static inline IOLock *relbufLock = nullptr;
+    // Owned by the primary display's work loop: rare client attach/register/enable/detach serialize through
+    // relbufLoop->runAction(...) so notifyRelbufInfo runs lock-free under the display gate inside retireSwap().
+    static inline IOWorkLoop *relbufLoop = nullptr;
     static inline switch_relbuf_info::Table<IOUserClient *, mach_port_t, task_t> relbufClients = {};
     static inline uint64_t relbufShownAt = 0;
 
@@ -5415,18 +5417,32 @@ public:
     typedef IOReturn (*ClientClose)(IOUserClient *);
     typedef void (*ClientFree)(IOUserClient *);
 
+    static IOWorkLoop *relbufWorkLoop()
+    {
+        return __atomic_load_n(&relbufLoop, __ATOMIC_ACQUIRE);
+    }
+
     static IOReturn relbufRegisterPort(IOUserClient *client, mach_port_t port)
     {
-        if (!relbufLock)
+        IOWorkLoop *loop = relbufWorkLoop();
+        if (!loop)
             return kIOReturnNotReady;
-        mach_port_t replaced = MACH_PORT_NULL;
-        IOLockLock(relbufLock);
-        const bool ok = relbufClients.registerPort(client, port, replaced);
-        IOLockUnlock(relbufLock);
-        if (!ok)
+        struct Args {
+            mach_port_t port;
+            mach_port_t replaced;
+            bool ok;
+        } call = {port, MACH_PORT_NULL, false};
+        loop->runAction(
+            [](OSObject *target, void *a0, void *, void *, void *) -> IOReturn {
+                auto *p = static_cast<Args *>(a0);
+                p->ok = relbufClients.registerPort(static_cast<IOUserClient *>(target), p->port, p->replaced);
+                return kIOReturnSuccess;
+            },
+            client, &call);
+        if (!call.ok)
             return kIOReturnNoResources;
-        if (replaced != MACH_PORT_NULL)
-            RelbufClientAccess::releaseNotificationPort(replaced);
+        if (call.replaced != MACH_PORT_NULL)
+            RelbufClientAccess::releaseNotificationPort(call.replaced);
         return kIOReturnSuccess;
     }
 
@@ -5449,12 +5465,17 @@ public:
 
     static void relbufDetach(IOUserClient *client)
     {
-        if (!relbufLock)
+        IOWorkLoop *loop = relbufWorkLoop();
+        if (!loop)
             return;
         mach_port_t owned = MACH_PORT_NULL;
-        IOLockLock(relbufLock);
-        relbufClients.detach(client, owned);
-        IOLockUnlock(relbufLock);
+        loop->runAction(
+            [](OSObject *target, void *a0, void *, void *, void *) -> IOReturn {
+                auto *port = static_cast<mach_port_t *>(a0);
+                relbufClients.detach(static_cast<IOUserClient *>(target), *port);
+                return kIOReturnSuccess;
+            },
+            client, &owned);
         if (owned != MACH_PORT_NULL)
             RelbufClientAccess::releaseNotificationPort(owned);
     }
@@ -5475,18 +5496,17 @@ public:
 
     static void notifyRelbufInfo(uint32_t retiredId, uint64_t shownAt)
     {
-        if (!relbufLock || !retiredId)
+        if (!retiredId || !relbufClients.anyReady())
             return;
         io_user_reference_t payload[switch_relbuf_info::kPayloadWords];
         switch_relbuf_info::packPayload(retiredId, shownAt, shownAt, payload);
-        IOLockLock(relbufLock);
         relbufClients.forEachReady([&](mach_port_t port, uint64_t callback, uint64_t refCon, task_t task) {
             OSAsyncReference64 asyncRef = {};
             RelbufClientAccess::setAsyncReference64(asyncRef, port, callback, refCon, task);
-            (void)RelbufClientAccess::sendAsyncResult64(asyncRef, kIOReturnSuccess, payload,
-                                                        switch_relbuf_info::kPayloadWords);
+            (void)RelbufClientAccess::sendAsyncResult64WithOptions(asyncRef, kIOReturnSuccess, payload,
+                                                                   switch_relbuf_info::kPayloadWords,
+                                                                   kIOUserNotifyOptionCanDrop);
         });
-        IOLockUnlock(relbufLock);
     }
 #endif
 
@@ -5498,12 +5518,22 @@ public:
             return kIOReturnSuccess;
 #if SWITCH_IPSW_KIND_24B119
         if (args && switch_relbuf_info::isNotificationCall(selector, args->scalarInput, args->scalarInputCount)) {
-            if (!relbufLock)
+            IOWorkLoop *loop = relbufWorkLoop();
+            if (!loop)
                 return kIOReturnNotReady;
-            IOLockLock(relbufLock);
-            const bool ok = relbufClients.setEnabled(client, args->scalarInput[0], args->scalarInput[1]);
-            IOLockUnlock(relbufLock);
-            return ok ? kIOReturnSuccess : kIOReturnNoResources;
+            struct Args {
+                uint64_t callback;
+                uint64_t refCon;
+                bool ok;
+            } call = {args->scalarInput[0], args->scalarInput[1], false};
+            loop->runAction(
+                [](OSObject *obj, void *a0, void *, void *, void *) -> IOReturn {
+                    auto *p = static_cast<Args *>(a0);
+                    p->ok = relbufClients.setEnabled(static_cast<IOUserClient *>(obj), p->callback, p->refCon);
+                    return kIOReturnSuccess;
+                },
+                client, &call);
+            return call.ok ? kIOReturnSuccess : kIOReturnNoResources;
         }
 #endif
         const uintptr_t original = (*reinterpret_cast<uintptr_t *const *>(client))[kClientSlots];
@@ -5526,10 +5556,13 @@ public:
         uintptr_t *copy = static_cast<uintptr_t *>(IOMalloc(kClientTableWords * sizeof(uintptr_t)));
         if (!copy)
             return;
-        if (relbufLock) {
-            IOLockLock(relbufLock);
-            (void)relbufClients.attach(client, task);
-            IOLockUnlock(relbufLock);
+        if (IOWorkLoop *loop = relbufWorkLoop()) {
+            loop->runAction(
+                [](OSObject *target, void *a0, void *, void *, void *) -> IOReturn {
+                    (void)relbufClients.attach(static_cast<IOUserClient *>(target), static_cast<task_t>(a0));
+                    return kIOReturnSuccess;
+                },
+                client, task);
         }
         memcpy(copy, table, kClientSlots * sizeof(uintptr_t));
         copy[kOrigExternal] = copy[kExternalMethodSlot];
@@ -5591,9 +5624,15 @@ public:
                     publishRefreshProperties();
 #if SWITCH_IPSW_KIND_24B119
                 if (valid) {
-                    if (!relbufLock)
-                        relbufLock = IOLockAlloc();
-                    if (relbufLock)
+                    IOWorkLoop *loop = relbufWorkLoop();
+                    if (!loop) {
+                        loop = getWorkLoop();
+                        if (loop) {
+                            loop->retain();
+                            __atomic_store_n(&relbufLoop, loop, __ATOMIC_RELEASE);
+                        }
+                    }
+                    if (loop)
                         setProperty("SupportRelbufInfoCb", 1ULL, 32);
                 }
 #endif

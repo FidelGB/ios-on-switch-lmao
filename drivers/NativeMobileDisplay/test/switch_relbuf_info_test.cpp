@@ -143,9 +143,20 @@ TEST(SwitchRelbufInfoSource, WiredUnder24B119AndNotifiesAfterCompleteCurrentSwap
 {
     const std::string display = SourceText("../NativeLegacyDisplay.cpp");
     EXPECT_TRUE(CodeText(display).has("setProperty(\"SupportRelbufInfoCb\", 1ULL, 32);"));
+    EXPECT_FALSE(CodeText(display).has("relbufLock"));
     const CodeText retire = Block(display, "bool retireSwap(const OriginalLegacySwapRequest *request, bool force)");
     EXPECT_TRUE(retire.before("IOMobileFramebufferLegacy::completeCurrentSwap();", "notifyRelbufInfo(retiredId,"));
+    const CodeText notify = Block(display, "static void notifyRelbufInfo(uint32_t retiredId, uint64_t shownAt)");
+    EXPECT_TRUE(notify.has("relbufClients.anyReady()"));
+    EXPECT_TRUE(notify.has("sendAsyncResult64WithOptions("));
+    EXPECT_TRUE(notify.has("kIOUserNotifyOptionCanDrop"));
+    EXPECT_FALSE(notify.has("IOLockLock"));
+    const CodeText reg = Block(display, "static IOReturn relbufRegisterPort(IOUserClient *client, mach_port_t port)");
+    EXPECT_TRUE(reg.before("loop->runAction(", "releaseNotificationPort("));
+    const CodeText detach = Block(display, "static void relbufDetach(IOUserClient *client)");
+    EXPECT_TRUE(detach.before("loop->runAction(", "releaseNotificationPort("));
     const CodeText hook = Block(display, "static void hookPrimaryClient(IOUserClient *client, task_t task)");
+    EXPECT_TRUE(hook.has("loop->runAction("));
     EXPECT_TRUE(hook.has("copy[kRegisterPort64Slot] = reinterpret_cast<uintptr_t>(&relbufRegisterPort64);"));
     EXPECT_TRUE(hook.has("copy[kClientCloseSlot] = reinterpret_cast<uintptr_t>(&relbufClientClose);"));
     EXPECT_TRUE(hook.has("copy[kFreeSlot] = reinterpret_cast<uintptr_t>(&relbufClientFree);"));

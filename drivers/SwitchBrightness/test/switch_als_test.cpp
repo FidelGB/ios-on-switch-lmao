@@ -254,6 +254,7 @@ void resetALS()
     gCopyCtx = nullptr;
     gWrites.clear();
     gDispatched.clear();
+    gLogs.clear();
     OSMetaClass::allocs = 0;
     IOTimerEventSource::all.clear();
     IOWorkLoop::last = nullptr;
@@ -544,4 +545,54 @@ TEST(SwitchALS, LowLuxDeadbandAndAdaptiveSteadyPollingBackoff)
     ASSERT_EQ(gDispatched.size(), 2u);
     EXPECT_GT(gDispatched[1].level, 3u);
     EXPECT_EQ(clock->lastIntervalUS, 250000u);
+}
+
+TEST(SwitchALS, OneShotBeforeReportIntervalLogsEffectiveSamplePeriod)
+{
+    resetALS();
+    initEventVtable();
+    gData0 = 372;
+    gData1 = 132;
+
+    ASSERT_EQ(switch_als_start(), 0);
+    ASSERT_NE(gCopyHandler, nullptr);
+    ASSERT_GE(IOTimerEventSource::all.size(), 2u);
+    IOTimerEventSource *clock = IOTimerEventSource::all[0];
+
+    switch_als_supply(true);
+    EXPECT_EQ(gCopyHandler(gCopyCtx), nullptr);
+    ASSERT_FALSE(gLogs.empty());
+    bool sawStarted = false;
+    const std::string expected = "a sample every " + std::to_string(switch_als::kSampleUS) + " us";
+    for (const std::string &line : gLogs) {
+        EXPECT_EQ(line.find("a sample every 0 us"), std::string::npos) << line;
+        if (line.find("SwitchALS: started") != std::string::npos) {
+            sawStarted = true;
+            EXPECT_NE(line.find(expected), std::string::npos) << line;
+        }
+    }
+    EXPECT_TRUE(sawStarted);
+
+    gNowNS += 150000000ULL;
+    clock->fire();
+    EXPECT_FALSE(clock->armed);
+    setReportInterval(102000);
+    EXPECT_TRUE(clock->armed);
+    gNowNS += 150000000ULL;
+    clock->fire();
+    ASSERT_EQ(gDispatched.size(), 1u);
+    EXPECT_EQ(clock->lastIntervalUS, switch_als::kSampleUS);
+
+    resetALS();
+    ASSERT_EQ(switch_als_start(), 0);
+    switch_als_supply(true);
+    setReportInterval(250000);
+    sawStarted = false;
+    for (const std::string &line : gLogs) {
+        if (line.find("SwitchALS: started") != std::string::npos) {
+            sawStarted = true;
+            EXPECT_NE(line.find("a sample every 250000 us"), std::string::npos) << line;
+        }
+    }
+    EXPECT_TRUE(sawStarted);
 }

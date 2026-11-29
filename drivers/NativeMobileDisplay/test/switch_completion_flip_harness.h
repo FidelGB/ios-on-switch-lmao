@@ -19,6 +19,7 @@
 #include "../../TegraDisplayFlip/TegraScanoutRing.h"
 #include "../../TegraGM20B/SwitchGpuBacking.h"
 #include "../../TegraHost1x/SwitchHost1xFence.h"
+#include "../SwitchTimedPresent.h"
 // Atomic read-modify-writes in the display's headers, counted (the macros below route them here).
 inline unsigned gRmws = 0;
 
