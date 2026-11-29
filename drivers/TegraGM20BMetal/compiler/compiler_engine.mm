@@ -172,13 +172,13 @@ int32_t Engine::compile(const Prepared &p, std::string &entry, std::string &why)
 
 uint64_t Engine::raiseWorker(pthread_t caller, uint32_t qos)
 {
-    return state_->codeGen ? state_->codeGen->raise(caller, qos) : 0;
+    return state_->codeGen ? state_->codeGen->raiseWorker(caller, qos) : 0;
 }
 
 void Engine::lowerWorker(uint64_t token)
 {
     if (token && state_->codeGen)
-        state_->codeGen->lower(token);
+        state_->codeGen->lowerWorker(token);
 }
 
 }  // namespace switch_compiler

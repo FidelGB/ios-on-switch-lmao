@@ -327,12 +327,12 @@ int32_t CodeGen::make(const Prepared &p, std::string &entry, std::string &why)
     return TegraGM20BCompileMade;
 }
 
-uint64_t CodeGen::raise(pthread_t caller, uint32_t qos)
+uint64_t CodeGen::raiseWorker(pthread_t caller, uint32_t qos)
 {
     return state_->worker.raise(caller, qos_class_t(qos));
 }
 
-void CodeGen::lower(uint64_t token)
+void CodeGen::lowerWorker(uint64_t token)
 {
     state_->worker.lower(token);
 }
