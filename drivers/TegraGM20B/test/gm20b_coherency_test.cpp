@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 #include <gtest/gtest.h>
+#include "bazel/testing/fresh_process.h"
 #include "drivers/TegraGM20B/TegraGM20BGpu.h"
 #include "drivers/TegraGM20B/TegraGM20BLayoutAsk.h"
 #include "drivers/TegraGM20B/TegraGM20BTiled.h"
@@ -1127,4 +1128,68 @@ TEST_F(Coherency, RecycledSurfaceIdWithNewBackingPagesIsAllowedToTile)
 		  1);
 	EXPECT_TRUE(tegra_gm20b_surface_tiled(newPages[0]));
 	tgm_coherency_put(recycled);
+}
+
+TEST_F(Coherency, SurfaceForbiddenMissSkipsPageWalkAndLockOnEmptyTable)
+{
+	switch_ios::test::ExpectPassesInFreshProcess([] {
+		ASSERT_EQ(tgm_coherency_init(), 0);
+		constexpr uint32_t kLargePages = 4096;
+		const auto largeA = pages(0xb0000000, kLargePages);
+		tgm_coh *cA = add(largeA[0], 8201, largeA.data(), kLargePages, 1);
+		ASSERT_NE(cA, nullptr);
+		EXPECT_EQ(
+			tgm_coherency_layout_fitted(cA, 2048, 2048, 4, 8192, TGM_LAYOUT_ASK_WRITES),
+			1);
+		tgm_coherency_put(cA);
+
+		// Populating another ID (including in the same set: 8202 + 32 = 8234) still lets unrelated large
+		// surfaces tile cleanly.
+		tgm_tiled_forbid_surface(8234);
+		tgm_tiled_forbid_surface(8203);
+		const auto largeB = pages(0xb2000000, kLargePages);
+		tgm_coh *cB = add(largeB[0], 8202, largeB.data(), kLargePages, 1);
+		ASSERT_NE(cB, nullptr);
+		EXPECT_EQ(
+			tgm_coherency_layout_fitted(cB, 2048, 2048, 4, 8192, TGM_LAYOUT_ASK_WRITES),
+			1);
+		tgm_coherency_put(cB);
+	});
+}
+
+TEST_F(Coherency, RecycledSurfaceIdSharingFirstPageButDifferentLastOrMidPageAllowsTiling)
+{
+	constexpr uint32_t kIdLast = 8106;
+	const auto origLast = pages(0xa0400000, 16);
+	tgm_coh *origA = add(origLast[0], kIdLast, origLast.data(), 16, 1);
+	tgm_tiled_forbid_entry(origA);
+	tgm_coherency_put(origA);
+
+	// Same backing stays forbidden.
+	tgm_coh *sameA = add(origLast[0], kIdLast, origLast.data(), 16, 1);
+	EXPECT_EQ(tgm_coherency_layout_fitted(sameA, 128, 128, 4, 512, TGM_LAYOUT_ASK_WRITES), 0);
+	tgm_coherency_put(sameA);
+
+	// Same first and mid pages, different last page: treated as a recycled backing and allowed to tile.
+	auto diffLast = origLast;
+	diffLast[15] = 0xa0500000;
+	tgm_coh *recycledLast = add(diffLast[0], kIdLast, diffLast.data(), 16, 1);
+	EXPECT_EQ(
+		tgm_coherency_layout_fitted(recycledLast, 128, 128, 4, 512, TGM_LAYOUT_ASK_WRITES),
+		1);
+	tgm_coherency_put(recycledLast);
+
+	// Same first and last pages, different mid page: also allowed to tile.
+	constexpr uint32_t kIdMid = 8107;
+	const auto origMid = pages(0xa0600000, 16);
+	tgm_coh *origB = add(origMid[0], kIdMid, origMid.data(), 16, 1);
+	tgm_tiled_forbid_entry(origB);
+	tgm_coherency_put(origB);
+
+	auto diffMid = origMid;
+	diffMid[8] = 0xa0700000;
+	tgm_coh *recycledMid = add(diffMid[0], kIdMid, diffMid.data(), 16, 1);
+	EXPECT_EQ(tgm_coherency_layout_fitted(recycledMid, 128, 128, 4, 512, TGM_LAYOUT_ASK_WRITES),
+		  1);
+	tgm_coherency_put(recycledMid);
 }

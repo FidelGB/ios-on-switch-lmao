@@ -176,3 +176,22 @@ TEST(GM20BFrameCpuSource, ThePassTakesNoRmwOfItsOwn)
 	EXPECT_FALSE(pass.has("__atomic_fetch_add"));
 	EXPECT_FALSE(pass.has("__atomic_exchange_n"));
 }
+
+// GPU kicks, quiet wakes, rail wakes, and fence waits signal SwitchIdle so the frame core stays in WFI while a
+// nonstall fence IRQ is imminent.
+TEST(GM20BFrameCpuSource, GpuKicksRailWakeAndFenceWaitsSignalSwitchIdle)
+{
+	EXPECT_TRUE(Block(unit("gpu_exec.c"), "static u32 chan_fence_job(")
+			    .before("switch_idle_note_gpu_kick();", "chan_doorbell(chan);"));
+	EXPECT_TRUE(
+		Block(unit("gpu_quiet.c"), "void tgm_chan_wake_push(")
+			.before("switch_idle_note_gpu_kick();", "gm20b_push_kick(&chan->chan);"));
+	EXPECT_TRUE(Block(unit("gpu_power.c"), "void tgm_rail_up_locked(const void *site)")
+			    .before("switch_idle_note_gpu_kick();", "gate_open();"));
+	EXPECT_TRUE(Block(unit("gpu_power.c"), "void tgm_wake(void)")
+			    .before("switch_idle_note_gpu_kick();", "wake_fence();"));
+	const CodeText idle =
+		Block(unit("shim/xnu_glue.cpp"), "extern \"C\" int nvxnu_wword_idle(");
+	EXPECT_TRUE(idle.before("switch_idle_note_gpu_wait(true);", "idleOn("));
+	EXPECT_TRUE(idle.before("idleOn(", "switch_idle_note_gpu_wait(false);"));
+}

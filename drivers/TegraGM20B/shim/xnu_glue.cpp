@@ -27,6 +27,7 @@
 #include "../../../kits/SwitchDMA/SwitchDcache.h"
 #include "../../../kits/SwitchDMA/SwitchDMABuffer.h"
 #include "../../../kits/SwitchDMA/SwitchHwPage.h"
+#include "../../../kits/SwitchIdle/switch_idle.h"
 #include "../../../kits/SwitchMMIO/SwitchMMIOKernel.h"
 #include "../../ArmGIC/SwitchInterrupts.h"
 #include "../../TegraDisplayFlip/SwitchFrameTimeline.h"
@@ -515,6 +516,7 @@ extern "C" void nvxnu_wword_wake(struct switch_gpu_wake_word *word, int pass)
 extern "C" int nvxnu_wword_idle(struct switch_gpu_wake_word *word, nvxnu_u32 seq,
 				nvxnu_u64 deadline_ns)
 {
+	switch_idle_note_gpu_wait(true);
 	switch_gpu_wake_sleep(word, 1);
 	const int woken = idleOn(
 		reinterpret_cast<event_t>(&word->pass),
@@ -523,6 +525,7 @@ extern "C" int nvxnu_wword_idle(struct switch_gpu_wake_word *word, nvxnu_u32 seq
 		},
 		seq, deadline_ns);
 	switch_gpu_wake_sleep(word, 0);
+	switch_idle_note_gpu_wait(false);
 	return woken;
 }
 

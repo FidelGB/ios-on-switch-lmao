@@ -333,6 +333,8 @@ static u32 chan_fence_job(struct tgm_chan *chan, int external, u32 first, u32 ne
 		switch_gpu_backing_finish(owned);
 	switch_gpu_busy_kick(&tgm_busy, chan->chid, next);
 	switch_emc_gpu_submit();
+	if (announce)
+		switch_idle_note_gpu_kick();
 	chan_push_nopost(chan);
 	chan->chan.defer_kick = false;
 	chan_doorbell(chan);

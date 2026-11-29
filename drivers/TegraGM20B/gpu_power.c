@@ -467,6 +467,7 @@ void tgm_wake(void)
 	wake_nvkm();
 	/* before the gate opens: a job queued from then on is the hang rule's again */
 	tgm_promise_resume();
+	switch_idle_note_gpu_kick();
 	wake_fence();
 	tgm_clkgate_enable(tgm_gpu.device);
 	wake_open();
@@ -521,10 +522,14 @@ void tgm_rail_up_locked(const void *site)
 	wake_clock();
 	wake_device();
 	tgm_recover_arm(tgm_gpu.device);
+	/* Wake the frame core from C7 in parallel with nvkm bring-up, then refresh the WFI window before opening the
+	 * gate for the post-wake fence. */
+	switch_idle_note_gpu_kick();
 	wake_nvkm();
 	tgm_clkgate_enable(tgm_gpu.device);
 	clock = wake_open_locked();
 	tgm_promise_resume();
+	switch_idle_note_gpu_kick();
 	/* The gate opens before railed clears: a closer acts only once it has seen the GPU up (tgm_rail_down, the worker's
 	 * tgm_railed(), SwitchSuspend's tgm_rail_sc7_hold), so its close can never land before this open and be undone. */
 	gate_open();

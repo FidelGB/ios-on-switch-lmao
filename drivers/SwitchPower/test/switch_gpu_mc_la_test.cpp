@@ -47,11 +47,12 @@ TEST(SwitchGpuMcLa, AllowanceMatchesL4tTegra21xScalingAcrossRates)
     EXPECT_EQ(switch_mc::dramKhzToEmcMhz(2133000), 1066u);
     EXPECT_EQ(switch_mc::dramKhzToEmcMhz(1600000), 800u);
     EXPECT_EQ(switch_mc::dramKhzToEmcMhz(1331200), 665u);
+    EXPECT_EQ(switch_mc::dramKhzToEmcMhz(816000), 408u);
     EXPECT_EQ(switch_mc::dramKhzToEmcMhz(204000), 102u);
 
     const auto at2133 = switch_mc::gpuMcPlan(2133000);
-    EXPECT_EQ(at2133.gpusrd, 25u);
-    EXPECT_EQ(at2133.gpuswr, 128u);
+    EXPECT_EQ(at2133.gpusrd, 19u);
+    EXPECT_EQ(at2133.gpuswr, 96u);
     EXPECT_EQ(at2133.ptsaMin, 0x3eu);
     EXPECT_EQ(at2133.ptsaMax, 0u);
 
@@ -63,14 +64,22 @@ TEST(SwitchGpuMcLa, AllowanceMatchesL4tTegra21xScalingAcrossRates)
 
     const auto at1331 = switch_mc::gpuMcPlan(1331200);
     EXPECT_EQ(at1331.gpusrd, 30u);
-    EXPECT_EQ(at1331.gpuswr, 153u);
+    EXPECT_EQ(at1331.gpuswr, 154u);
+
+    const auto at816 = switch_mc::gpuMcPlan(816000);
+    EXPECT_EQ(at816.gpusrd, 49u);
+    EXPECT_EQ(at816.gpuswr, 251u);
 
     const auto at204 = switch_mc::gpuMcPlan(204000);
     EXPECT_EQ(at204.gpusrd, 196u);
     EXPECT_EQ(at204.gpuswr, 255u);
+
+    EXPECT_EQ(switch_mc::scaleAllowance(1u, 800u, 4000u), switch_mc::kLaMinValue);
+    EXPECT_EQ(switch_mc::scaleAllowance(0u, 800u, 1066u), 0u);
+    EXPECT_EQ(switch_mc::scaleAllowance(25u, 800u, 0u), 25u);
 }
 
-TEST(SwitchGpuMcLa, ProgramWritesGpu0Gpu2AndGkGk2PtsaWithoutTouchingOtherRegs)
+TEST(SwitchGpuMcLa, ProgramWritesGpu0Gpu2AndGkPtsaWhilePreservingGk2AndOtherRegs)
 {
     MockMcRegs regs;
     regs.values[switch_mc::kMcLatencyAllowanceGpu0 / 4] = 0xaa00bb00u;
@@ -85,32 +94,38 @@ TEST(SwitchGpuMcLa, ProgramWritesGpu0Gpu2AndGkGk2PtsaWithoutTouchingOtherRegs)
     regs.values[switch_mc::kMcPtsaGrantDecrement / 4] = 0x1040u;
 
     switch_mc::programGpuMc(regs, 1600000);
-    EXPECT_EQ(regs.writes, 6u);
+    EXPECT_EQ(regs.writes, 4u);
     EXPECT_EQ(regs.values[switch_mc::kMcLatencyAllowanceGpu0 / 4], 0xaa80bb19u);
     EXPECT_EQ(regs.values[switch_mc::kMcLatencyAllowanceGpu20 / 4], 0xcc80dd19u);
     EXPECT_EQ(regs.values[switch_mc::kMcGkPtsaMin / 4], 0x3eu);
     EXPECT_EQ(regs.values[switch_mc::kMcGkPtsaMax / 4], 0u);
-    EXPECT_EQ(regs.values[switch_mc::kMcGk2PtsaMin / 4], 0x3eu);
-    EXPECT_EQ(regs.values[switch_mc::kMcGk2PtsaMax / 4], 0u);
+    EXPECT_EQ(regs.values[switch_mc::kMcGk2PtsaMin / 4], 0x3fu);
+    EXPECT_EQ(regs.values[switch_mc::kMcGk2PtsaMax / 4], 0x3fu);
     EXPECT_EQ(regs.values[switch_mc::kMcGkPtsaRate / 4], 0x123u);
     EXPECT_EQ(regs.values[switch_mc::kMcGk2PtsaRate / 4], 0x456u);
     EXPECT_EQ(regs.values[switch_mc::kMcEmemArbOutstandingReq / 4], 0x80000040u);
     EXPECT_EQ(regs.values[switch_mc::kMcPtsaGrantDecrement / 4], 0x1040u);
 
+    switch_mc::programGpuMc(regs, 816000);
+    EXPECT_EQ(regs.values[switch_mc::kMcLatencyAllowanceGpu0 / 4], 0xaafbbb31u);
+    EXPECT_EQ(regs.values[switch_mc::kMcLatencyAllowanceGpu20 / 4], 0xccfbdd31u);
+
     switch_mc::programGpuMc(regs, 1331200);
-    EXPECT_EQ(regs.values[switch_mc::kMcLatencyAllowanceGpu0 / 4], 0xaa99bb1eu);
-    EXPECT_EQ(regs.values[switch_mc::kMcLatencyAllowanceGpu20 / 4], 0xcc99dd1eu);
+    EXPECT_EQ(regs.values[switch_mc::kMcLatencyAllowanceGpu0 / 4], 0xaa9abb1eu);
+    EXPECT_EQ(regs.values[switch_mc::kMcLatencyAllowanceGpu20 / 4], 0xcc9add1eu);
 
     switch_mc::programGpuMc(regs, 204000);
     EXPECT_EQ(regs.values[switch_mc::kMcLatencyAllowanceGpu0 / 4], 0xaaffbbc4u);
     EXPECT_EQ(regs.values[switch_mc::kMcLatencyAllowanceGpu20 / 4], 0xccffddc4u);
 
     switch_mc::programGpuMc(regs, 2133000);
-    EXPECT_EQ(regs.values[switch_mc::kMcLatencyAllowanceGpu0 / 4], 0xaa80bb19u);
-    EXPECT_EQ(regs.values[switch_mc::kMcLatencyAllowanceGpu20 / 4], 0xcc80dd19u);
+    EXPECT_EQ(regs.values[switch_mc::kMcLatencyAllowanceGpu0 / 4], 0xaa60bb13u);
+    EXPECT_EQ(regs.values[switch_mc::kMcLatencyAllowanceGpu20 / 4], 0xcc60dd13u);
+    EXPECT_EQ(regs.values[switch_mc::kMcGk2PtsaMin / 4], 0x3fu);
+    EXPECT_EQ(regs.values[switch_mc::kMcGk2PtsaMax / 4], 0x3fu);
 }
 
-TEST(SwitchGpuMcLa, InitClientPtsaAndRateScaledClientLaPreserveDisplayRates)
+TEST(SwitchGpuMcLa, InitClientPtsaAndRateScaledClientLaPreserveCalibratedBoundsAndRates)
 {
     MockMcRegs regs;
     regs.values[switch_mc::kMcMllMpcorerPtsaRate / 4] = 0x100u;
@@ -130,11 +145,34 @@ TEST(SwitchGpuMcLa, InitClientPtsaAndRateScaledClientLaPreserveDisplayRates)
     EXPECT_EQ(regs.values[switch_mc::kMcVicpcPtsaMin / 4], 0x3eu);
     EXPECT_EQ(regs.values[switch_mc::kMcJpgPtsaMin / 4], 0x3eu);
     EXPECT_EQ(regs.values[switch_mc::kMcGkPtsaMin / 4], 0x3eu);
-    EXPECT_EQ(regs.values[switch_mc::kMcGk2PtsaMin / 4], 0x3eu);
+    EXPECT_EQ(regs.values[switch_mc::kMcGk2PtsaMin / 4], 0x3fu);
+    EXPECT_EQ(regs.values[switch_mc::kMcGk2PtsaMax / 4], 0x3fu);
     EXPECT_EQ(regs.values[switch_mc::kMcMllMpcorerPtsaRate / 4], 0x100u);
     EXPECT_EQ(regs.values[switch_mc::kMcSmmuPtsaRate / 4], 0x20u);
     EXPECT_EQ(regs.values[switch_mc::kMcFtopPtsaRate / 4], 0x10u);
     EXPECT_EQ(regs.values[switch_mc::kMcPtsaGrantDecrement / 4], 0x1555u);
+
+    // Pre-calibrated non-zero BPMP bounds are left untouched.
+    MockMcRegs bpmp;
+    bpmp.values[switch_mc::kMcRing2PtsaMin / 4] = 0x3du;
+    bpmp.values[switch_mc::kMcRing2PtsaMax / 4] = 0x02u;
+    bpmp.values[switch_mc::kMcMllMpcorerPtsaMin / 4] = 0x3bu;
+    bpmp.values[switch_mc::kMcMllMpcorerPtsaMax / 4] = 0x06u;
+    bpmp.values[switch_mc::kMcSmmuPtsaMin / 4] = 0x02u;
+    bpmp.values[switch_mc::kMcSmmuPtsaMax / 4] = 0x03u;
+    bpmp.values[switch_mc::kMcGkPtsaMin / 4] = 0x3eu;
+    bpmp.values[switch_mc::kMcGkPtsaMax / 4] = 0x00u;
+    bpmp.values[switch_mc::kMcGk2PtsaMin / 4] = 0x3fu;
+    bpmp.values[switch_mc::kMcGk2PtsaMax / 4] = 0x3fu;
+    switch_mc::initClientMcPtsa(bpmp);
+    EXPECT_EQ(bpmp.values[switch_mc::kMcRing2PtsaMin / 4], 0x3du);
+    EXPECT_EQ(bpmp.values[switch_mc::kMcRing2PtsaMax / 4], 0x02u);
+    EXPECT_EQ(bpmp.values[switch_mc::kMcMllMpcorerPtsaMin / 4], 0x3bu);
+    EXPECT_EQ(bpmp.values[switch_mc::kMcMllMpcorerPtsaMax / 4], 0x06u);
+    EXPECT_EQ(bpmp.values[switch_mc::kMcSmmuPtsaMin / 4], 0x02u);
+    EXPECT_EQ(bpmp.values[switch_mc::kMcSmmuPtsaMax / 4], 0x03u);
+    EXPECT_EQ(bpmp.values[switch_mc::kMcGk2PtsaMin / 4], 0x3fu);
+    EXPECT_EQ(bpmp.values[switch_mc::kMcGk2PtsaMax / 4], 0x3fu);
 
     switch_mc::programClientMcLa(regs, 1600000);
     EXPECT_EQ(regs.values[switch_mc::kMcLatencyAllowanceMpcore0 / 4], 0x00800004u);
@@ -144,8 +182,22 @@ TEST(SwitchGpuMcLa, InitClientPtsaAndRateScaledClientLaPreserveDisplayRates)
     EXPECT_EQ(regs.values[switch_mc::kMcLatencyAllowanceNvdec0 / 4], 0x00800023u);
     EXPECT_EQ(regs.values[switch_mc::kMcLatencyAllowanceNvjpg0 / 4], 0x00800023u);
 
+    switch_mc::programClientMcLa(regs, 816000);
+    EXPECT_EQ(regs.values[switch_mc::kMcLatencyAllowanceMpcore0 / 4], 0x00fb0008u);
+    EXPECT_EQ(regs.values[switch_mc::kMcLatencyAllowanceNvenc0 / 4], 0x00fb0045u);
+    EXPECT_EQ(regs.values[switch_mc::kMcLatencyAllowanceVic0 / 4], 0x00fb0033u);
+    EXPECT_EQ(regs.values[switch_mc::kMcLatencyAllowanceSdmmca0 / 4], 0x00fb008fu);
+
+    switch_mc::programClientMcLa(regs, 2133000);
+    EXPECT_EQ(regs.values[switch_mc::kMcLatencyAllowanceMpcore0 / 4], 0x00600003u);
+    EXPECT_EQ(regs.values[switch_mc::kMcLatencyAllowanceNvenc0 / 4], 0x0060001au);
+    EXPECT_EQ(regs.values[switch_mc::kMcLatencyAllowanceVic0 / 4], 0x00600014u);
+    EXPECT_EQ(regs.values[switch_mc::kMcLatencyAllowanceSdmmca0 / 4], 0x00600037u);
+    EXPECT_EQ(regs.values[switch_mc::kMcLatencyAllowanceNvdec0 / 4], 0x0060001au);
+    EXPECT_EQ(regs.values[switch_mc::kMcLatencyAllowanceNvjpg0 / 4], 0x0060001au);
+
     switch_mc::programClientMcLa(regs, 204000);
-    EXPECT_EQ(regs.values[switch_mc::kMcLatencyAllowanceMpcore0 / 4], (255u << 16) | (4u * 800u / 102u));
+    EXPECT_EQ(regs.values[switch_mc::kMcLatencyAllowanceMpcore0 / 4], (255u << 16) | 31u);
     EXPECT_EQ(regs.values[switch_mc::kMcLatencyAllowanceSdmmca0 / 4], (255u << 16) | 255u);
 }
 

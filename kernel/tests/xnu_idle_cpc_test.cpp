@@ -91,6 +91,16 @@ cpu_data_t *getCpuDatap(void)
     return &gCurrent;
 }
 
+cpu_data_t *cpu_datap(int)
+{
+    return nullptr;
+}
+
+int cpu_signal(cpu_data_t *, unsigned int, void *, void *)
+{
+    return 0;
+}
+
 void ClearIdlePop(int)
 {}
 

@@ -83,6 +83,7 @@ void tgm_chan_wake_push(struct tgm_chan *chan)
 	switch_gpu_jobs_announce_newest(&chan->jobs);
 	if (stats_on())
 		__atomic_fetch_add(&tgm_wstat.pushed, 1, __ATOMIC_RELAXED);
+	switch_idle_note_gpu_kick();
 	gm20b_push_kick(&chan->chan);
 }
 

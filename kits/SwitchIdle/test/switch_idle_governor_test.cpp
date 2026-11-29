@@ -243,6 +243,17 @@ TEST(SwitchIdleGovernor, ADeadlineBeyondTheTimerWakesAtItsReach)
     EXPECT_EQ(switch_idle_timer_ticks(500, 400, kTmrMax), 1u);
 }
 
+TEST(SwitchIdleGovernor, FrameCoreStaysInWfiWhileGpuIsActiveThenResumesC7)
+{
+    const uint64_t now = 10'000 * kMs;
+    const uint64_t far = now + 200 * kMs;
+    EXPECT_EQ(switch_idle_choose_core(1000 * kMs, now, far, 0, true, 1u, 0), SWITCH_IDLE_WFI);
+    EXPECT_EQ(switch_idle_choose_core(1000 * kMs, now, far, 0, true, 0u, now - kMs), SWITCH_IDLE_WFI);
+    EXPECT_EQ(switch_idle_choose_core(1000 * kMs, now, far, 0, true, 0u, now + 10), SWITCH_IDLE_WFI);
+    EXPECT_EQ(switch_idle_choose_core(1000 * kMs, now, far, 0, true, 0u, now - SWITCH_IDLE_GPU_HOLD), SWITCH_IDLE_C7);
+    EXPECT_EQ(switch_idle_choose_core(1000 * kMs, now, far, 0, false, 1u, now), SWITCH_IDLE_C7);
+}
+
 TEST(SwitchIdleHooks, BothTreesIdleAndResumeThroughTheHooks)
 {
     for (const auto &[cpu, init] : {std::pair{CPU_10063, INIT_10063}, {CPU_12377, INIT_12377}}) {

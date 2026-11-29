@@ -33,6 +33,7 @@
 #include <subdev/mc.h>
 #include <subdev/pmu.h>
 
+#include "SwitchGpuZbcPolicy.h"
 #include "TegraGM20BGrFault.h"
 #include "TegraGM20BGrPreemptContext.h"
 #include "TegraGM20BTexTrap.h"
@@ -131,8 +132,7 @@ gf100_gr_zbc_color_get_ex(struct gf100_gr *gr, int format,
 			  bool critical, s32 owner_pid)
 {
 	struct nvkm_ltc *ltc = gr->base.engine.subdev.device->ltc;
-	int free_idx = -1, free_cnt = 0, reclaim = -1, zbc = -ENOSPC, i;
-	bool evicting = false;
+	int free_idx = -1, free_cnt = 0, reclaim = -1, zbc = -ENOSPC, evicting = 0, i;
 
 	for (i = ltc->zbc_color_min; i <= ltc->zbc_color_max; i++) {
 		if (!gr->zbc_color[i].format || gr->zbc_color[i].format != format)
@@ -171,19 +171,19 @@ gf100_gr_zbc_color_get_ex(struct gf100_gr *gr, int format,
 		}
 	}
 
-	if (free_idx >= 0 && (critical || free_cnt > GF100_ZBC_COMP_RESERVE)) {
-		zbc = free_idx;
-	} else if (reclaim >= 0) {
-		zbc = reclaim;
-		evicting = true;
-	} else {
+	zbc = switch_gpu_zbc_pick_slot(free_idx, free_cnt, reclaim, critical,
+				       GF100_ZBC_COMP_RESERVE, &evicting);
+	if (zbc < 0)
 		return -ENOSPC;
-	}
 
 	if (evicting) {
-		if (gf100_gr_wait_idle(gr))
-			return -ENOSPC;
-		nvkm_ltc_invalidate(ltc);
+		if (gf100_gr_wait_idle(gr)) {
+			if (free_idx < 0)
+				return -ENOSPC;
+			zbc = free_idx;
+		} else {
+			nvkm_ltc_invalidate(ltc);
+		}
 	}
 
 	memcpy(gr->zbc_color[zbc].ds, ds, sizeof(gr->zbc_color[zbc].ds));
@@ -223,8 +223,7 @@ gf100_gr_zbc_depth_get_ex(struct gf100_gr *gr, int format,
 			  bool critical, s32 owner_pid)
 {
 	struct nvkm_ltc *ltc = gr->base.engine.subdev.device->ltc;
-	int free_idx = -1, free_cnt = 0, reclaim = -1, zbc = -ENOSPC, i;
-	bool evicting = false;
+	int free_idx = -1, free_cnt = 0, reclaim = -1, zbc = -ENOSPC, evicting = 0, i;
 
 	for (i = ltc->zbc_depth_min; i <= ltc->zbc_depth_max; i++) {
 		if (!gr->zbc_depth[i].format || gr->zbc_depth[i].format != format)
@@ -262,19 +261,19 @@ gf100_gr_zbc_depth_get_ex(struct gf100_gr *gr, int format,
 		}
 	}
 
-	if (free_idx >= 0 && (critical || free_cnt > GF100_ZBC_COMP_RESERVE)) {
-		zbc = free_idx;
-	} else if (reclaim >= 0) {
-		zbc = reclaim;
-		evicting = true;
-	} else {
+	zbc = switch_gpu_zbc_pick_slot(free_idx, free_cnt, reclaim, critical,
+				       GF100_ZBC_COMP_RESERVE, &evicting);
+	if (zbc < 0)
 		return -ENOSPC;
-	}
 
 	if (evicting) {
-		if (gf100_gr_wait_idle(gr))
-			return -ENOSPC;
-		nvkm_ltc_invalidate(ltc);
+		if (gf100_gr_wait_idle(gr)) {
+			if (free_idx < 0)
+				return -ENOSPC;
+			zbc = free_idx;
+		} else {
+			nvkm_ltc_invalidate(ltc);
+		}
 	}
 
 	gr->zbc_depth[zbc].format = format;

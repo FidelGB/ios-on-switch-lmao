@@ -39,6 +39,11 @@ void switch_idle_set_c7_paused(bool paused);
 /* ArmGIC, primary interrupt context, any core: a frame line (display, GPU fences, host1x) fired. */
 void switch_idle_note_frame(void);
 
+/* TegraGM20B, any context: a GPU fence IRQ is imminent (job doorbell, quiet wake, or rail wake) or a thread is
+ * sleeping on a GPU fence wait. Keeps the frame core (ArmGIC frameTarget) in WFI and wakes it from C7 if needed. */
+void switch_idle_note_gpu_kick(void);
+void switch_idle_note_gpu_wait(bool active);
+
 /* When a frame line last fired (timebase ticks; 0: never), and, for the EMC governor, a function run in primary
  * interrupt context when one fires after none for 100 ms (frames start again). */
 uint64_t switch_idle_last_frame(void);

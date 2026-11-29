@@ -3861,3 +3861,37 @@ host_test(
     ],
     cxx_std = "c++17",
 )
+
+host_test(
+    name = "gm20b_tiled_notile_test",
+    srcs = [
+        "gm20b_tiled_notile_test.cpp",
+        "//drivers/TegraGM20B:SwitchGpuBacking.h",
+        "//drivers/TegraGM20B:SwitchGpuPathStats.h",
+        "//drivers/TegraGM20B:SwitchGpuSmmu.h",
+        "//drivers/TegraGM20B:SwitchGpuSurfaceComp.h",
+        "//drivers/TegraGM20B:TegraGM20BABI.h",
+        "//drivers/TegraGM20B:TegraGM20BCopyEmit.h",
+        "//drivers/TegraGM20B:TegraGM20BFences.h",
+        "//drivers/TegraGM20B:TegraGM20BGpu.h",
+        "//drivers/TegraGM20B:TegraGM20BLayout.h",
+        "//drivers/TegraGM20B:TegraGM20BLayoutAsk.h",
+        "//drivers/TegraGM20B:TegraGM20BLayoutFit.h",
+        "//drivers/TegraGM20B:TegraGM20BRelayout.h",
+        "//drivers/TegraGM20B:TegraGM20BTiled.cpp",
+        "//drivers/TegraGM20B:TegraGM20BTiled.h",
+        "//drivers/TegraGM20B:TegraGM20BTiledDecision.h",
+        "//kits/SwitchRefusal:SwitchRefusal.h",
+    ],
+    data = ["//drivers/TegraGM20B:TegraGM20BTiled.cpp"],
+    deps = [":coherency_kernel"],
+)
+
+host_test(
+    name = "switch_gpu_zbc_test",
+    srcs = [
+        "switch_gpu_zbc_test.cpp",
+        "//drivers/TegraGM20B:SwitchGpuZbcPolicy.h",
+    ],
+    data = ["//drivers/TegraGM20B:nouveau/nvkm/engine/gr/gf100.c"],
+)

@@ -33,6 +33,7 @@ host_shims(
     name = "kernel",
     headers = [
         "arm/cpu_data_internal.h",
+        "arm/cpu_internal.h",
         "arm/rtclock.h",
         "arm64/switch_smp.h",
         "kern/clock.h",
@@ -70,6 +71,16 @@ host_test(
 host_test(
     name = "switch_idle_frame_stamp_test",
     srcs = ["switch_idle_frame_stamp_test.cpp"] + IDLE_HEADERS,
+    copts = ["-Ikernel/switch/include"],
+    deps = [
+        ":idle",
+        ":kernel",
+    ],
+)
+
+host_test(
+    name = "switch_idle_gpu_active_test",
+    srcs = ["switch_idle_gpu_active_test.cpp"] + IDLE_HEADERS,
     copts = ["-Ikernel/switch/include"],
     deps = [
         ":idle",

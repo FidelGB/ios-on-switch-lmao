@@ -11,6 +11,7 @@
 #include <switch/idle.h>
 
 #include <arm/cpu_data_internal.h>
+#include <arm/cpu_internal.h>
 #include <arm/rtclock.h>
 #include <arm64/switch_smp.h>
 #include <kern/clock.h>
@@ -36,17 +37,25 @@ struct idle_core {
     int64_t refused_rc;
     uint32_t state;
     bool c7_seen;
+    bool in_c7;
 #if DEVELOPMENT || DEBUG
     struct switch_idle_counts counts;
     bool from_c7; /* back from C7 and no idle entry since: the next frame line paid the exit */
 #endif
 } __attribute__((aligned(64)));
 
+struct idle_gpu_state {
+    uint64_t kick_at;
+    uint32_t waiters;
+} __attribute__((aligned(64)));
+
 static struct idle_core idle_cores[SWITCH_SMP_CORE_COUNT];
+static struct idle_gpu_state idle_gpu;
 static const struct switch_idle_platform *idle_platform;
 static bool idle_c7;
 static bool idle_c7_paused;
 static uint64_t idle_frame_at;
+static uint32_t idle_frame_cpu = SWITCH_SMP_CORE_COUNT - 1u;
 static void (*idle_frames_started)(void);
 static thread_call_t idle_report_call;
 static uint64_t idle_logged[SWITCH_SMP_CORE_COUNT];
@@ -135,9 +144,22 @@ void switch_idle_wfi(struct cpu_data *cdp)
         core->c7_seen = c7;
     }
     const bool c7_allowed = c7 && !os_atomic_load(&idle_c7_paused, acquire);
+    const bool is_frame_core = cpu == os_atomic_load(&idle_frame_cpu, relaxed);
     core->state = c7_allowed
-                      ? switch_idle_choose(core->predicted, now, deadline, os_atomic_load(&idle_frame_at, relaxed))
+                      ? switch_idle_choose_core(core->predicted, now, deadline, os_atomic_load(&idle_frame_at, relaxed),
+                                                is_frame_core, os_atomic_load(&idle_gpu.waiters, acquire),
+                                                os_atomic_load(&idle_gpu.kick_at, acquire))
                       : SWITCH_IDLE_WFI;
+    if (core->state == SWITCH_IDLE_C7 && is_frame_core) {
+        /* Dekker seq_cst pair with switch_idle_note_gpu_{kick,wait}: either a concurrent kick/wait sees in_c7 and
+         * sends SIGPnop, or this re-check observes the updated kick_at/waiters and stays in WFI. */
+        __atomic_store_n(&core->in_c7, true, __ATOMIC_SEQ_CST);
+        if (switch_idle_gpu_busy(__atomic_load_n(&idle_gpu.waiters, __ATOMIC_SEQ_CST), now,
+                                 __atomic_load_n(&idle_gpu.kick_at, __ATOMIC_SEQ_CST))) {
+            __atomic_store_n(&core->in_c7, false, __ATOMIC_RELEASE);
+            core->state = SWITCH_IDLE_WFI;
+        }
+    }
     if (core->state == SWITCH_IDLE_C7) {
         core->wake_at = switch_idle_c7_wake_at(deadline, core->lead);
 #if DEVELOPMENT || DEBUG
@@ -150,6 +172,9 @@ void switch_idle_wfi(struct cpu_data *cdp)
 #endif
         const int64_t rc =
             idle_platform->power_down(cpu, switch_idle_timer_ticks(now, core->wake_at, idle_platform->wake_ticks_max));
+        if (is_frame_core) {
+            __atomic_store_n(&core->in_c7, false, __ATOMIC_RELEASE);
+        }
         idle_pmu_returned(cdp);
         if (rc != 0) {
             idle_refused(core, rc);
@@ -173,6 +198,7 @@ void switch_idle_resumed(struct cpu_data *cdp)
     idle_platform->resumed(cpu);
     ClearIdlePop(FALSE);
     struct idle_core *core = &idle_cores[cpu];
+    __atomic_store_n(&core->in_c7, false, __ATOMIC_RELEASE);
     const uint64_t now = mach_absolute_time();
     const uint64_t exit_latency = switch_idle_c7_exit(now, core->wake_at);
 #if DEVELOPMENT || DEBUG
@@ -208,20 +234,57 @@ void switch_idle_set_c7_paused(bool paused)
     os_atomic_store(&idle_c7_paused, paused, release);
 }
 
+static void idle_wake_frame_core(void)
+{
+    if (!os_atomic_load(&idle_c7, acquire) || os_atomic_load(&idle_c7_paused, acquire)) {
+        return;
+    }
+    const uint32_t frame_cpu = os_atomic_load(&idle_frame_cpu, relaxed);
+    if (frame_cpu >= SWITCH_SMP_CORE_COUNT) {
+        return;
+    }
+    if (!__atomic_load_n(&idle_cores[frame_cpu].in_c7, __ATOMIC_SEQ_CST)) {
+        return;
+    }
+    cpu_data_t *target = cpu_datap((int)frame_cpu);
+    if (target && target != getCpuDatap()) {
+        (void)cpu_signal(target, SIGPnop, NULL, NULL);
+    }
+}
+
+void switch_idle_note_gpu_kick(void)
+{
+    __atomic_store_n(&idle_gpu.kick_at, mach_absolute_time(), __ATOMIC_SEQ_CST);
+    idle_wake_frame_core();
+}
+
+void switch_idle_note_gpu_wait(bool active)
+{
+    if (active) {
+        __atomic_fetch_add(&idle_gpu.waiters, 1u, __ATOMIC_SEQ_CST);
+        idle_wake_frame_core();
+    } else {
+        __atomic_fetch_sub(&idle_gpu.waiters, 1u, __ATOMIC_RELEASE);
+    }
+}
+
 void switch_idle_note_frame(void)
 {
-#if DEVELOPMENT || DEBUG
     const uint32_t cpu = (uint32_t)getCpuDatap()->cpu_number;
-    if (cpu < SWITCH_SMP_CORE_COUNT && idle_cores[cpu].from_c7) {
-        idle_cores[cpu].from_c7 = false;
-        idle_cores[cpu].counts.frame_wakes++;
-    }
+    if (cpu < SWITCH_SMP_CORE_COUNT) {
+        os_atomic_store(&idle_frame_cpu, cpu, relaxed);
+#if DEVELOPMENT || DEBUG
+        if (idle_cores[cpu].from_c7) {
+            idle_cores[cpu].from_c7 = false;
+            idle_cores[cpu].counts.frame_wakes++;
+        }
 #endif
+    }
     /* Only the frame core (ArmGIC frameTarget) writes the stamp. While the frame lines move to it (a core coming
      * online, SC7) two cores may both read an old stamp and both report the start, which started() takes twice. */
     const uint64_t now = mach_absolute_time();
     const uint64_t before = os_atomic_load(&idle_frame_at, relaxed);
-    os_atomic_store(&idle_frame_at, now, relaxed);
+    os_atomic_store(&idle_frame_at, now, release);
     if (now - before >= SWITCH_IDLE_FRAME_WINDOW) {
         void (*started)(void) = os_atomic_load(&idle_frames_started, acquire);
         if (started) {
@@ -232,7 +295,7 @@ void switch_idle_note_frame(void)
 
 uint64_t switch_idle_last_frame(void)
 {
-    return os_atomic_load(&idle_frame_at, relaxed);
+    return os_atomic_load(&idle_frame_at, acquire);
 }
 
 void switch_idle_set_frames_started(void (*started)(void))

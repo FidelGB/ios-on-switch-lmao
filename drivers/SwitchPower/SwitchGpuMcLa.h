@@ -60,12 +60,15 @@ constexpr uint32_t kSdmmcaReadInitLa = 0x49u;
 constexpr uint32_t kNvdecReadInitLa = 0x23u;
 constexpr uint32_t kNvjpgReadInitLa = 0x23u;
 constexpr uint32_t kClientWriteInitLa = 0x80u;
+constexpr uint32_t kLaMinValue = 1u;
 constexpr uint32_t kLaMaxValue = 255u;
 constexpr uint32_t kGpuReadMask = 0x000000ffu;
 constexpr uint32_t kGpuWriteShift = 16u;
 constexpr uint32_t kGpuWriteMask = 0x00ff0000u;
 constexpr uint32_t kGkPtsaMin = 0x3eu;  // (-2) & 0x3f in tegra21x_la.c t21x_init_ptsa
 constexpr uint32_t kGkPtsaMax = 0x00u;
+constexpr uint32_t kGk2PtsaMin = 0x3fu;
+constexpr uint32_t kGk2PtsaMax = 0x3fu;
 constexpr uint32_t kMllMpcorerPtsaMin = 0x3cu;  // (-4) & 0x3f in tegra21x_la.c t21x_init_ptsa
 constexpr uint32_t kMllMpcorerPtsaMax = 0x04u;
 constexpr uint32_t kSmmuPtsaMin = 0x01u;
@@ -128,15 +131,21 @@ constexpr ClientPtsaSpec kInitClientPtsa[] = {
     {kMcVicpcPtsaMin, kMcVicpcPtsaMax, kGkPtsaMin, kGkPtsaMax},
     {kMcJpgPtsaMin, kMcJpgPtsaMax, kGkPtsaMin, kGkPtsaMax},
     {kMcGkPtsaMin, kMcGkPtsaMax, kGkPtsaMin, kGkPtsaMax},
-    {kMcGk2PtsaMin, kMcGk2PtsaMax, kGkPtsaMin, kGkPtsaMax},
+    {kMcGk2PtsaMin, kMcGk2PtsaMax, kGk2PtsaMin, kGk2PtsaMax},
 };
 
+// Inverse EMC-clock scaling across all rates including >800 MHz (2133 MT/s -> 1066 MHz),
+// rounded to nearest so 1066 MHz reproduces BPMP's calibrated 0x600013 (rd=19, wr=96).
 inline uint32_t scaleAllowance(uint32_t initLa, uint32_t refClkMhz, uint32_t emcFreqMhz)
 {
-    if (!emcFreqMhz || refClkMhz <= emcFreqMhz)
+    if (!initLa)
+        return 0u;
+    if (!emcFreqMhz)
         return initLa > kLaMaxValue ? kLaMaxValue : initLa;
-    const uint32_t scaled = (initLa * refClkMhz) / emcFreqMhz;
-    return scaled > kLaMaxValue ? kLaMaxValue : scaled;
+    const uint64_t scaled = (uint64_t{initLa} * refClkMhz + emcFreqMhz / 2u) / emcFreqMhz;
+    if (scaled < kLaMinValue)
+        return kLaMinValue;
+    return scaled > kLaMaxValue ? kLaMaxValue : uint32_t(scaled);
 }
 
 inline GpuMcPlan gpuMcPlan(uint32_t dramKhz)
@@ -163,13 +172,14 @@ template <class Registers> void programGpuMc(Registers &regs, uint32_t dramKhz)
     writeLaPair(regs, kMcLatencyAllowanceGpu20, plan.gpusrd, plan.gpuswr);
     regs[kMcGkPtsaMin / 4] = plan.ptsaMin;
     regs[kMcGkPtsaMax / 4] = plan.ptsaMax;
-    regs[kMcGk2PtsaMin / 4] = plan.ptsaMin;
-    regs[kMcGk2PtsaMax / 4] = plan.ptsaMax;
 }
 
+// Preserves non-zero BPMP-calibrated client PTSA bounds while initializing reset-zeroed (0/0) pairs.
 template <class Registers> void initClientMcPtsa(Registers &regs)
 {
     for (const ClientPtsaSpec &spec : kInitClientPtsa) {
+        if (uint32_t(regs[spec.minReg / 4]) != 0u || uint32_t(regs[spec.maxReg / 4]) != 0u)
+            continue;
         regs[spec.minReg / 4] = spec.minVal;
         regs[spec.maxReg / 4] = spec.maxVal;
     }

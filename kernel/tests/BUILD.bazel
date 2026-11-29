@@ -347,6 +347,7 @@ host_shims(
     name = "idle_cpc_kernel",
     headers = [
         "arm/cpu_data_internal.h",
+        "arm/cpu_internal.h",
         "arm/rtclock.h",
         "arm64/switch_smp.h",
         "kern/clock.h",

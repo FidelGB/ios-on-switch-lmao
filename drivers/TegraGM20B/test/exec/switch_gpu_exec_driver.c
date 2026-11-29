@@ -302,3 +302,7 @@ void switch_gpu_timeline_visibility(struct switch_gpu_timeline *timeline,
 void switch_emc_gpu_submit(void)
 {
 }
+
+void switch_idle_note_gpu_kick(void)
+{
+}
