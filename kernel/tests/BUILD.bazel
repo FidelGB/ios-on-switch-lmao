@@ -114,6 +114,8 @@
 #                            its call, bulk class requests on Data go through getattrlist
 #   switch_cpulimit_test     <switch/cpulimit.h>: a blocking per-thread CPU limit's share scaled to this CPU, lifted at
 #                            a whole core, and its hook in both trees' thread_set_cpulimit
+#   switch_sched_clutch_ageout_test  <switch/sched_clutch_ageout.h>: clutch pending ageout when cpu_blocked decays to 0,
+#                            uint8 interval clamping, and non-dispatch removals keeping scct_timestamp in both trees
 #   switch_commpage_test     <switch/commpage.h>: the ARMv8 crypto features from ID_AA64ISAR0_EL1 into the commpage and
 #                            hw.optional.arm.FEAT_*, and its hook in both trees' commpage_init_arm_optional_features_isar0
 #   switch_spawn_test        <switch/spawn.h>: iOS 27's posix_spawn attribute block (xnu-13432's layout, 24B119's
@@ -1257,6 +1259,29 @@ host_test(
     defines = [
         'THREAD_10063=\\"$(rootpath //kernel/xnu-10063.141.1/osfmk:kern/thread.c)\\"',
         'THREAD_12377=\\"$(rootpath //kernel/xnu-12377.121.6/osfmk:kern/thread.c)\\"',
+    ],
+    includes = ["."],
+)
+
+copy_file(
+    name = "switch_sched_clutch_ageout",
+    src = "//kernel/switch:include/switch/sched_clutch_ageout.h",
+    out = "switch/sched_clutch_ageout.h",
+)
+
+host_test(
+    name = "switch_sched_clutch_ageout_test",
+    srcs = [
+        "switch/sched_clutch_ageout.h",
+        "switch_sched_clutch_ageout_test.cpp",
+    ],
+    data = [
+        "//kernel/xnu-10063.141.1/osfmk:kern/sched_clutch.c",
+        "//kernel/xnu-12377.121.6/osfmk:kern/sched_clutch.c",
+    ],
+    defines = [
+        'SCHED_CLUTCH_10063=\\"$(rootpath //kernel/xnu-10063.141.1/osfmk:kern/sched_clutch.c)\\"',
+        'SCHED_CLUTCH_12377=\\"$(rootpath //kernel/xnu-12377.121.6/osfmk:kern/sched_clutch.c)\\"',
     ],
     includes = ["."],
 )
@@ -2536,6 +2561,33 @@ host_test(
         "//kernel/xnu-12377.121.6/osfmk:vm/vm_pageout.c",
         "//kernel/xnu-12377.121.6/osfmk:vm/vm_resident.c",
         "//kernel/xnu-12377.121.6/osfmk:vm/vm_shared_region.c",
+    ],
+    includes = ["."],
+)
+
+copy_file(
+    name = "switch_connectivity_tg",
+    src = "//kernel/switch:include/switch/connectivity_tg.h",
+    out = "switch/connectivity_tg.h",
+)
+
+host_test(
+    name = "switch_connectivity_tg_test",
+    srcs = [
+        "switch/connectivity_tg.h",
+        "switch_connectivity_tg_test.cpp",
+    ],
+    data = [
+        "//kernel/xnu-10063.141.1/bsd:kern/kern_exec.c",
+        "//kernel/xnu-10063.141.1/osfmk:kern/coalition.c",
+        "//kernel/xnu-10063.141.1/osfmk:kern/sched_clutch.c",
+        "//kernel/xnu-10063.141.1/osfmk:kern/task.c",
+        "//kernel/xnu-10063.141.1/osfmk:kern/thread_group.c",
+        "//kernel/xnu-12377.121.6/bsd:kern/kern_exec.c",
+        "//kernel/xnu-12377.121.6/osfmk:kern/coalition.c",
+        "//kernel/xnu-12377.121.6/osfmk:kern/sched_clutch.c",
+        "//kernel/xnu-12377.121.6/osfmk:kern/task.c",
+        "//kernel/xnu-12377.121.6/osfmk:kern/thread_group.c",
     ],
     includes = ["."],
 )

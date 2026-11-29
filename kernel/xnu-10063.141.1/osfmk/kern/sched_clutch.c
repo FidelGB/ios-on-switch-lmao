@@ -45,6 +45,8 @@
 #include <machine/atomic.h>
 #include <kern/sched_clutch.h>
 #include <sys/kdebug.h>
+#include <switch/connectivity_tg.h>
+#include <switch/sched_clutch_ageout.h>
 #include <switch/ui_critical_tg.h>
 
 #if CONFIG_SCHED_EDGE
@@ -114,7 +116,7 @@ static uint32_t sched_clutch_run_bucket_decr(sched_clutch_t, sched_bucket_t);
 
 /* Clutch membership management */
 static boolean_t sched_clutch_thread_insert(sched_clutch_root_t, thread_t, integer_t);
-static void sched_clutch_thread_remove(sched_clutch_root_t, thread_t, uint64_t, sched_clutch_bucket_options_t);
+static void sched_clutch_thread_remove(sched_clutch_root_t, thread_t, uint64_t, sched_clutch_bucket_options_t, bool);
 static thread_t sched_clutch_thread_highest_remove(sched_clutch_root_t);
 
 /* Clutch properties updates */
@@ -158,7 +160,11 @@ static uint32_t sched_clutch_root_bucket_wcel_us[TH_BUCKET_SCHED_MAX] = {
 	SCHED_CLUTCH_INVALID_TIME_32,                   /* FIXPRI */
 	0,                                              /* FG */
 	37500,                                          /* IN (37.5ms) */
+#if !CONFIG_SCHED_EDGE
+	SWITCH_SCHED_CLUTCH_DF_WCEL_US,                 /* DF (40ms) */
+#else
 	75000,                                          /* DF (75ms) */
+#endif
 	150000,                                         /* UT (150ms) */
 	250000                                          /* BG (250ms) */
 };
@@ -210,7 +216,11 @@ static uint32_t sched_clutch_thread_quantum_us[TH_BUCKET_SCHED_MAX] = {
 	10000,                                          /* FIXPRI (10ms) */
 	10000,                                          /* FG (10ms) */
 	8000,                                           /* IN (8ms) */
+#if !CONFIG_SCHED_EDGE
+	SWITCH_SCHED_CLUTCH_DF_QUANTUM_US,              /* DF (10ms) */
+#else
 	6000,                                           /* DF (6ms) */
+#endif
 	4000,                                           /* UT (4ms) */
 	2000                                            /* BG (2ms) */
 };
@@ -1082,7 +1092,11 @@ static uint32_t sched_clutch_bucket_group_pending_delta_us[TH_BUCKET_SCHED_MAX] 
 	SCHED_CLUTCH_INVALID_TIME_32,           /* FIXPRI */
 	10000,                                  /* FG */
 	37500,                                  /* IN */
+#if !CONFIG_SCHED_EDGE
+	SWITCH_SCHED_CLUTCH_DF_WCEL_US,         /* DF */
+#else
 	75000,                                  /* DF */
+#endif
 	150000,                                 /* UT */
 	250000,                                 /* BG */
 };
@@ -1623,29 +1637,6 @@ sched_clutch_bucket_group_cpu_usage_update(
 }
 
 /*
- * sched_clutch_bucket_group_cpu_pending_adjust()
- *
- * Routine to calculate the adjusted CPU usage value based on the pending intervals. The calculation is done
- * such that one "pending interval" provides one point improvement in interactivity score.
- */
-static inline uint64_t
-sched_clutch_bucket_group_cpu_pending_adjust(
-	uint64_t cpu_used,
-	uint64_t cpu_blocked,
-	uint8_t pending_intervals)
-{
-	uint64_t cpu_used_adjusted = 0;
-	if (cpu_blocked < cpu_used) {
-		cpu_used_adjusted = (sched_clutch_bucket_group_interactive_pri * cpu_blocked * cpu_used);
-		cpu_used_adjusted = cpu_used_adjusted / ((sched_clutch_bucket_group_interactive_pri * cpu_blocked) + (cpu_used * pending_intervals));
-	} else {
-		uint64_t adjust_factor = (cpu_blocked * pending_intervals) / sched_clutch_bucket_group_interactive_pri;
-		cpu_used_adjusted = (adjust_factor > cpu_used) ? 0 : (cpu_used - adjust_factor);
-	}
-	return cpu_used_adjusted;
-}
-
-/*
  * sched_clutch_bucket_group_cpu_adjust()
  *
  * Routine to scale the cpu usage and blocked time once the sum gets bigger
@@ -1662,6 +1653,8 @@ sched_clutch_bucket_group_cpu_adjust(
 {
 	sched_clutch_bucket_cpu_data_t old_cpu_data = {};
 	sched_clutch_bucket_cpu_data_t new_cpu_data = {};
+	uint8_t old_score = (uint8_t)os_atomic_load(&clutch_bucket_group->scbg_interactivity_data.scct_count, relaxed);
+	uint64_t min_window = sched_clutch_bucket_group_adjust_threshold / SCHED_CLUTCH_BUCKET_GROUP_ADJUST_RATIO;
 	os_atomic_rmw_loop(&clutch_bucket_group->scbg_cpu_data.scbcd_cpu_data_packed, old_cpu_data.scbcd_cpu_data_packed, new_cpu_data.scbcd_cpu_data_packed, relaxed, {
 		clutch_cpu_data_t cpu_used = old_cpu_data.cpu_data.scbcd_cpu_used;
 		clutch_cpu_data_t cpu_blocked = old_cpu_data.cpu_data.scbcd_cpu_blocked;
@@ -1676,7 +1669,8 @@ sched_clutch_bucket_group_cpu_adjust(
 		        cpu_blocked = cpu_blocked / SCHED_CLUTCH_BUCKET_GROUP_ADJUST_RATIO;
 		}
 		/* Use the shift passed in to ageout the CPU usage */
-		cpu_used = (clutch_cpu_data_t)sched_clutch_bucket_group_cpu_pending_adjust(cpu_used, cpu_blocked, pending_intervals);
+		switch_sched_clutch_pending_adjust(&cpu_used, &cpu_blocked, pending_intervals,
+		    sched_clutch_bucket_group_interactive_pri, old_score, min_window);
 		new_cpu_data.cpu_data.scbcd_cpu_used = cpu_used;
 		new_cpu_data.cpu_data.scbcd_cpu_blocked = cpu_blocked;
 	});
@@ -2105,7 +2099,8 @@ sched_clutch_bucket_group_thr_count_inc(
 static void
 sched_clutch_bucket_group_thr_count_dec(
 	sched_clutch_bucket_group_t clutch_bucket_group,
-	uint64_t timestamp)
+	uint64_t timestamp,
+	bool advance_pending_ts)
 {
 	sched_clutch_counter_time_t old_pending_data;
 	sched_clutch_counter_time_t new_pending_data;
@@ -2113,8 +2108,10 @@ sched_clutch_bucket_group_thr_count_dec(
 		new_pending_data.scct_count = old_pending_data.scct_count - 1;
 		if (new_pending_data.scct_count == 0) {
 		        new_pending_data.scct_timestamp = SCHED_CLUTCH_BUCKET_GROUP_PENDING_INVALID;
-		} else {
+		} else if (advance_pending_ts) {
 		        new_pending_data.scct_timestamp = timestamp;
+		} else {
+		        new_pending_data.scct_timestamp = old_pending_data.scct_timestamp;
 		}
 	});
 }
@@ -2145,11 +2142,11 @@ sched_clutch_bucket_group_pending_ageout(
 		    sched_clutch_bucket_group_pending_delta[clutch_bucket_group->scbg_bucket],
 		    sched_clutch_thread_quantum[clutch_bucket_group->scbg_bucket],
 		    bucket_load, (int)processor_avail_count);
-		if (pending_delta < interactivity_delta) {
+		if (interactivity_delta == 0 || pending_delta < interactivity_delta) {
 		        os_atomic_rmw_loop_give_up();
 		}
 		uint64_t shifts = pending_delta / interactivity_delta;
-		cpu_usage_shift = shifts > UINT8_MAX ? UINT8_MAX : (uint8_t)shifts;
+		cpu_usage_shift = switch_sched_clutch_pending_intervals(pending_delta, interactivity_delta);
 		new_pending_data.scct_timestamp = old_pending_ts + (shifts * interactivity_delta);
 		new_pending_data.scct_count = old_pending_data.scct_count;
 	});
@@ -2220,13 +2217,14 @@ sched_clutch_bucket_group_thr_count_inc(
 static void
 sched_clutch_bucket_group_thr_count_dec(
 	sched_clutch_bucket_group_t clutch_bucket_group,
-	uint64_t timestamp)
+	uint64_t timestamp,
+	bool advance_pending_ts)
 {
 	sched_clutch_hierarchy_locked_assert(&pset0.pset_clutch_root);
 	clutch_bucket_group->scbg_pending_data.scct_count--;
 	if (clutch_bucket_group->scbg_pending_data.scct_count == 0) {
 		clutch_bucket_group->scbg_pending_data.scct_timestamp = SCHED_CLUTCH_BUCKET_GROUP_PENDING_INVALID;
-	} else {
+	} else if (advance_pending_ts) {
 		clutch_bucket_group->scbg_pending_data.scct_timestamp = timestamp;
 	}
 }
@@ -2250,11 +2248,11 @@ sched_clutch_bucket_group_pending_ageout(
 	    sched_clutch_bucket_group_pending_delta[clutch_bucket_group->scbg_bucket],
 	    sched_clutch_thread_quantum[clutch_bucket_group->scbg_bucket],
 	    bucket_load, (int)processor_avail_count);
-	if (pending_delta < interactivity_delta) {
+	if (interactivity_delta == 0 || pending_delta < interactivity_delta) {
 		return 0;
 	}
 	uint64_t shifts = pending_delta / interactivity_delta;
-	uint8_t cpu_usage_shift = shifts > UINT8_MAX ? UINT8_MAX : (uint8_t)shifts;
+	uint8_t cpu_usage_shift = switch_sched_clutch_pending_intervals(pending_delta, interactivity_delta);
 	clutch_bucket_group->scbg_pending_data.scct_timestamp = old_pending_ts + (shifts * interactivity_delta);
 	return cpu_usage_shift;
 }
@@ -2460,7 +2458,8 @@ sched_clutch_thread_remove(
 	sched_clutch_root_t root_clutch,
 	thread_t thread,
 	uint64_t current_timestamp,
-	sched_clutch_bucket_options_t options)
+	sched_clutch_bucket_options_t options,
+	bool dispatched)
 {
 	sched_clutch_hierarchy_locked_assert(root_clutch);
 #if CONFIG_SCHED_EDGE
@@ -2496,7 +2495,7 @@ sched_clutch_thread_remove(
 
 	/* Update counts at various levels of the hierarchy */
 	os_atomic_dec(&clutch->sc_thr_count, relaxed);
-	sched_clutch_bucket_group_thr_count_dec(clutch_bucket->scb_group, current_timestamp);
+	sched_clutch_bucket_group_thr_count_dec(clutch_bucket->scb_group, current_timestamp, dispatched);
 	sched_clutch_thr_count_dec(&root_clutch->scr_thr_count);
 	sched_clutch_thr_count_dec(&clutch_bucket->scb_thr_count);
 
@@ -2564,7 +2563,7 @@ sched_clutch_thread_highest_remove(
 	} else {
 		highest_thread = sched_clutch_thread_unbound_lookup(root_clutch, root_bucket);
 	}
-	sched_clutch_thread_remove(root_clutch, highest_thread, current_timestamp, SCHED_CLUTCH_BUCKET_OPTIONS_SAMEPRI_RR);
+	sched_clutch_thread_remove(root_clutch, highest_thread, current_timestamp, SCHED_CLUTCH_BUCKET_OPTIONS_SAMEPRI_RR, true);
 	return highest_thread;
 }
 
@@ -2654,7 +2653,7 @@ sched_clutch_root_highest_foreign_thread_remove(
 	}
 	sched_clutch_bucket_t clutch_bucket = priority_queue_max(&root_clutch->scr_foreign_buckets, struct sched_clutch_bucket, scb_foreignlink);
 	thread = priority_queue_max(&clutch_bucket->scb_thread_runq, struct thread, th_clutch_runq_link);
-	sched_clutch_thread_remove(root_clutch, thread, mach_absolute_time(), 0);
+	sched_clutch_thread_remove(root_clutch, thread, mach_absolute_time(), 0, true);
 	return thread;
 }
 
@@ -3070,7 +3069,7 @@ sched_clutch_processor_queue_remove(
 		 */
 		if (SCHED_CLUTCH_THREAD_ELIGIBLE(thread)) {
 			sched_clutch_root_t pset_clutch_root = sched_clutch_processor_root_clutch(processor);
-			sched_clutch_thread_remove(pset_clutch_root, thread, mach_absolute_time(), SCHED_CLUTCH_BUCKET_OPTIONS_NONE);
+			sched_clutch_thread_remove(pset_clutch_root, thread, mach_absolute_time(), SCHED_CLUTCH_BUCKET_OPTIONS_NONE, false);
 		} else {
 			run_queue_t rq = sched_clutch_thread_bound_runq(processor, thread);
 			run_queue_remove(rq, thread);
@@ -3984,7 +3983,7 @@ sched_edge_steal_thread(processor_set_t pset, uint64_t candidate_pset_bitmap)
 			uint64_t current_timestamp = mach_absolute_time();
 			sched_clutch_root_bucket_t root_bucket = sched_clutch_root_highest_root_bucket(&steal_from_pset->pset_clutch_root, current_timestamp, SCHED_CLUTCH_HIGHEST_ROOT_BUCKET_UNBOUND_ONLY);
 			thread = sched_clutch_thread_unbound_lookup(&steal_from_pset->pset_clutch_root, root_bucket);
-			sched_clutch_thread_remove(&steal_from_pset->pset_clutch_root, thread, current_timestamp, SCHED_CLUTCH_BUCKET_OPTIONS_SAMEPRI_RR);
+			sched_clutch_thread_remove(&steal_from_pset->pset_clutch_root, thread, current_timestamp, SCHED_CLUTCH_BUCKET_OPTIONS_SAMEPRI_RR, true);
 			KDBG(MACHDBG_CODE(DBG_MACH_SCHED_CLUTCH, MACH_SCHED_EDGE_STEAL) | DBG_FUNC_NONE, thread_tid(thread), pset->pset_cluster_id, steal_from_pset->pset_cluster_id, 0);
 			sched_update_pset_load_average(steal_from_pset, current_timestamp);
 		}
@@ -4592,7 +4591,7 @@ sched_edge_clutch_bucket_threads_drain(sched_clutch_bucket_t clutch_bucket, sche
 	thread_t thread = THREAD_NULL;
 	uint64_t current_timestamp = mach_approximate_time();
 	qe_foreach_element_safe(thread, &clutch_bucket->scb_thread_timeshare_queue, th_clutch_timeshare_link) {
-		sched_clutch_thread_remove(root_clutch, thread, current_timestamp, SCHED_CLUTCH_BUCKET_OPTIONS_NONE);
+		sched_clutch_thread_remove(root_clutch, thread, current_timestamp, SCHED_CLUTCH_BUCKET_OPTIONS_NONE, false);
 		enqueue_tail(clutch_threads, &thread->runq_links);
 	}
 }

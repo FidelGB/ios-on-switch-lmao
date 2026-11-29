@@ -909,6 +909,58 @@ thread_resolve_and_enforce_thread_group_hierarchy_if_needed(thread_t t)
 }
 #endif
 
+void
+switch_task_isolate_thread_group(task_t task, const char *name)
+{
+	if (task == TASK_NULL || name == NULL) {
+		return;
+	}
+	struct thread_group *existing = os_atomic_load(&task->switch_thread_group, acquire);
+	if (existing != NULL) {
+		thread_group_set_name(existing, name);
+		return;
+	}
+	struct thread_group *tg = thread_group_create_and_retain(
+		THREAD_GROUP_FLAGS_DEFAULT | THREAD_GROUP_FLAGS_STRICT_TIMERS);
+	thread_group_set_name(tg, name);
+
+	task_lock(task);
+	if (task->switch_thread_group != NULL) {
+		task_unlock(task);
+		thread_group_release(tg);
+		return;
+	}
+	os_atomic_store(&task->switch_thread_group, tg, release);
+
+	thread_t thread;
+	queue_iterate(&task->threads, thread, thread_t, task_threads) {
+		spl_t s = splsched();
+		thread_lock(thread);
+		struct thread_group *old_tg = thread->thread_group;
+		struct thread_group *resolved_tg = NULL;
+		if (thread_compute_resolved_thread_group(thread, &resolved_tg)) {
+			if ((thread->state & (TH_RUN | TH_IDLE)) != TH_RUN) {
+				thread->thread_group = resolved_tg;
+				thread_mark_thread_group_hierarchy_resolved(thread);
+			} else if (thread == current_thread()) {
+				thread_set_resolved_thread_group(thread, old_tg, resolved_tg, true);
+			} else if (thread_run_queue_remove(thread)) {
+				thread_set_resolved_thread_group(thread, old_tg, resolved_tg, false);
+				thread_run_queue_reinsert(thread, SCHED_TAILQ);
+			} else {
+#if CONFIG_PREADOPT_TG
+				thread_set_reevaluate_tg_hierarchy_locked(thread);
+#else
+				thread->thread_group = resolved_tg;
+#endif
+			}
+		}
+		thread_unlock(thread);
+		splx(s);
+	}
+	task_unlock(task);
+}
+
 #if CONFIG_PREADOPT_TG
 /*
  * The thread being passed can be the current thread and it can also be another

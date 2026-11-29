@@ -44,6 +44,8 @@ static const char *const band_names[] = {
 	"axassetsd", "knowledgeconstructiond", "mlhostd", "tipsd", "languageassetd", "managedappdistributiond",
 	"remotemanagementd", "itunescloudd", "duetexpertd", "linkd", "AppPredictionIntentsHelperService", "ReportCrash",
 	"OTAUpdate", "SafariBookmarksSyncAgent", "webbookmarksd", "com.apple.MapKit.SnapshotService",
+	"modelcatalogd", "searchpartyd", "gamed", "geod", "appstored", "amsaccountsd", "amsengagementd",
+	"itunesstored", "storekitd", "parsecd", "generativeexperiencesd", "contextstored",
 };
 
 static LCK_GRP_DECLARE(band_lck_grp, "switch_boot_band");

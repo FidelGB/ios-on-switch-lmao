@@ -114,6 +114,7 @@ void            thread_group_set_flags_locked(struct thread_group *tg, uint32_t 
 void            thread_group_clear_flags_locked(struct thread_group *tg, uint32_t flags);
 void            thread_group_mark_ui_critical(struct thread_group *tg);
 void            switch_task_mark_ui_critical(task_t task);
+void            switch_task_isolate_thread_group(task_t task, const char *name);
 boolean_t       thread_group_valid_flags(uint32_t flags);
 struct thread_group *thread_group_find_by_name_and_retain(char *name);
 struct thread_group *thread_group_find_by_id_and_retain(uint64_t id);

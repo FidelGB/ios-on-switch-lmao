@@ -425,6 +425,8 @@ static errno_t exec_handle_exception_port_actions(const struct image_params *img
 extern int switch_boot_band_classify(const char *path);
 extern void switch_boot_band_spawned(task_t task, int band_class);
 extern void switch_task_mark_ui_critical(task_t task);
+extern void switch_task_isolate_thread_group(task_t task, const char *name);
+#include <switch/connectivity_tg.h>
 #include <switch/ui_critical_tg.h>
 extern void switch_stall_exec(thread_t thread);
 /* drivers/SwitchPower/SwitchPerfGovernor.cpp (SwitchPower.h SWITCH_PERF_HINT_LAUNCH = 3): the CPU at its top clock
@@ -3182,6 +3184,7 @@ encapsulated_binary:
 		 */
 		imgp->ip_switch_band = switch_boot_band_classify(imgp->ip_strings + strlen(EXECUTABLE_KEY));
 		imgp->ip_switch_ui_critical = switch_ui_critical_exec_path(imgp->ip_strings + strlen(EXECUTABLE_KEY));
+		imgp->ip_switch_connectivity_tg = switch_connectivity_tg_exec_name(imgp->ip_strings + strlen(EXECUTABLE_KEY));
 
 		/*
 		 * Switch: an app is starting (its executable sits in a .app bundle: /Applications, the containers'
@@ -5567,6 +5570,9 @@ bad:
 		if (imgp->ip_switch_ui_critical) {
 			switch_task_mark_ui_critical(get_threadtask(imgp->ip_new_thread));
 		}
+		if (imgp->ip_switch_connectivity_tg != NULL) {
+			switch_task_isolate_thread_group(get_threadtask(imgp->ip_new_thread), imgp->ip_switch_connectivity_tg);
+		}
 		switch_stall_exec(imgp->ip_new_thread);
 	}
 
@@ -6298,6 +6304,9 @@ __mac_execve(proc_t p, struct __mac_execve_args *uap, int32_t *retval __unused)
 		switch_boot_band_spawned(new_task, imgp->ip_switch_band);
 		if (imgp->ip_switch_ui_critical) {
 			switch_task_mark_ui_critical(new_task);
+		}
+		if (imgp->ip_switch_connectivity_tg != NULL) {
+			switch_task_isolate_thread_group(new_task, imgp->ip_switch_connectivity_tg);
 		}
 		switch_stall_exec(imgp->ip_new_thread);
 	}
