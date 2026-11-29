@@ -115,8 +115,10 @@ TEST(XnuKallocNoFail, CustomXnuHooksNeverPassZNoFail)
         EXPECT_THAT(stripComments(kprof), Not(HasSubstr("Z_NOFAIL"))) << tree << " switch_kprof.c";
 
         const std::string exec = SourceText(std::string("../") + tree + "/bsd/kern/kern_exec.c");
-        const std::string env = Body(exec, "\nswitch_bootstrap_environment(");
-        ASSERT_FALSE(env.empty()) << tree;
-        EXPECT_THAT(stripComments(env), Not(HasSubstr("Z_NOFAIL"))) << tree << " switch_bootstrap_environment";
+        for (const char *fn : {"\nswitch_bootstrap_environment(", "\nswitch_compat_environment("}) {
+            const std::string env = Body(exec, fn);
+            ASSERT_FALSE(env.empty()) << tree << " " << fn;
+            EXPECT_THAT(stripComments(env), Not(HasSubstr("Z_NOFAIL"))) << tree << " " << fn;
+        }
     }
 }

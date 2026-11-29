@@ -40,6 +40,10 @@ kernel_driver(
         "drivers/TegraSE",
         "kits/SwitchRefusal",
     ],
+    prelink = select({
+        "//ipsw:21H461": [],
+        "//ipsw:24B119": ["com.apple.driver.FairPlayIOKit"],
+    }),
 )
 
 switch_abi_bindings(

@@ -137,6 +137,7 @@ struct image_params {
 	                                         * (exec_activate_image; switch_boot_band.c) */
 	bool            ip_switch_ui_critical;
 	bool            ip_switch_tweaks;
+	const char      *ip_switch_compat;
 	bool            ip_switch_package_exec;
 };
 

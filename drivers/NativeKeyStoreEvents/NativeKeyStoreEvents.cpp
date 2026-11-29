@@ -6,8 +6,8 @@
 //
 // Selectors and layouts read from the target's AppleKeyStore.framework (21H461; libaks, the same code securityd links
 // statically), IOConnectCallMethod(conn, selector, scalars in, struct in, scalars out, struct out):
-//   0, 4, 5, 9, 12, 13, 26, 27, 55, 101, 102   succeed, no outputs (open handshake, bag/assertion/notify bookkeeping; the set
-//            iOS 16.7 needs was established on hardware by github.com/dipa-studio/ios-sweet)
+//   0, 4, 5, 8, 9, 12, 13, 26, 27, 32, 55, 100, 101, 115
+//            succeed, no outputs (open handshake, lock/bag/assertion/prewarm bookkeeping)
 //   7        aks_get_lock_state(bag)                in [bag]; out [state]: bit 2 = unlocked since boot
 //   10       aks_wrap_key(key, len, class, bag)     in [bag, class] + key; out [class] + RFC 3394 blob (len + 8)
 //   11       aks_unwrap_key(blob, len, class, bag)  in [bag, class] + blob; out key (len - 8); a blob that fails the integrity
@@ -22,12 +22,15 @@
 //   23       aks_get_bag_uuid(bag)                  in [bag]; struct out 16-byte UUID, stable per keybag on this console
 //   31, 57, 135, 139 aks_get_configuration / aks_remote_peer_get_state / aks_bak_get_beacon / aks_memento_get_state:
 //            e00002f0 not found (no configuration, remote peer, BAK beacon, or recovery passcode)
+//   40       aks_generation                         out [0] when scalar output requested
+//   102, 103 aks_notify_state_set / _is_set         latches and returns whether first-unlock notification was posted
 // Malformed requests answer e00002c2, a keybag other than 0 e00002f0; every other selector e00002c7 and one console line.
 // aks_register_for_notifications (IOConnectSetNotificationPort, keybagd at start) is accepted.
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <pexpert/pexpert.h>
 #include "AKSKeyWrap.h"
+#include "AKSSelectors.h"
 #if DEVELOPMENT || DEBUG
 #include <kern/clock.h>
 #include <sys/proc.h>
@@ -44,11 +47,19 @@ extern "C" IOReturn native_aks_bag_uuid(uint32_t keybag, uint8_t uuid[16]);
 extern "C" void native_aks_unsupported(uint32_t selector);
 
 namespace {
-constexpr uint32_t kSelCreateBag = 2, kSelLockState = 7, kSelWrapKey = 10, kSelUnwrapKey = 11, kSelGetSystem = 14,
-                   kSelDeviceState = 17, kSelGetBagUUID = 23, kSelGetConfiguration = 31, kSelExtendedDeviceState = 35,
-                   kSelOperation = 43, kSelRemotePeerState = 57, kSelSeSupportInRecovery = 107, kSelBakGetBeacon = 135,
-                   kSelMementoState = 139, kSelInternalState = 142;
+using aks::kSelDeviceState;
+using aks::kSelExtendedDeviceState;
+using aks::kSelGetBagUUID;
+using aks::kSelGetConfiguration;
+using aks::kSelGetSystem;
+using aks::kSelLockState;
+using aks::kSelMementoState;
+using aks::kSelUnwrapKey;
+using aks::kSelWrapKey;
+constexpr uint32_t kSelCreateBag = 2, kSelOperation = 43, kSelRemotePeerState = 57, kSelBakGetBeacon = 135,
+                   kSelInternalState = 142;
 constexpr uint64_t kUnlockedSinceBoot = 4;
+uint32_t gNotifyState = 0;
 #if DEVELOPMENT || DEBUG
 constexpr uint64_t kSlowCallNs = 20000000;
 constexpr uint32_t kSlowCallLogCap = 64;
@@ -256,24 +267,12 @@ OSDeclareDefaultStructors(AppleKeyStoreUserClient) public : IOReturn clientClose
         IOReturn rc = kAksUnsupported;
         if (!args) {
             rc = kAksError;
+        } else if (const auto simple = aks::dispatchSimpleSelector(
+                       selector, args->scalarInputCount, &args->scalarOutputCount, args->scalarOutput, &gNotifyState);
+                   simple.handled) {
+            rc = static_cast<IOReturn>(simple.result);
         } else {
             switch (selector) {
-            // Handshake right after IOServiceOpen (a failure makes libaks drop the connection and reopen on every call), and the
-            // bag/assertion/notification calls that need no answer in an environment without keybags.
-            case 0:
-            case 4:
-            case 5:
-            case 9:
-            case 12:
-            case 13:
-            case 26:
-            case 27:
-            case 55:
-            case 101:
-            case 102:
-                args->scalarOutputCount = 0;
-                rc = kIOReturnSuccess;
-                break;
             case kSelGetSystem:
                 if (args->scalarOutputCount < 1 || !args->scalarOutput) {
                     rc = kIOReturnBadArgument;
@@ -330,15 +329,6 @@ OSDeclareDefaultStructors(AppleKeyStoreUserClient) public : IOReturn clientClose
                     rc = writeStructure(args, uuid, sizeof uuid);
                 break;
             }
-            // aks_se_support_in_rm_is_set (iOS 27's keybagd): no Secure Enclave, so no SE support in recovery mode.
-            case kSelSeSupportInRecovery:
-                if (args->scalarInputCount != 0 || args->scalarOutputCount != 1 || !args->scalarOutput) {
-                    rc = kAksBadArgument;
-                    break;
-                }
-                args->scalarOutput[0] = 0;
-                rc = kIOReturnSuccess;
-                break;
             case kSelGetConfiguration:
             case kSelMementoState:
                 rc = (args->scalarInputCount == 1 && args->scalarOutputCount == 0) ? kAksNotFound : kAksBadArgument;
@@ -351,6 +341,11 @@ OSDeclareDefaultStructors(AppleKeyStoreUserClient) public : IOReturn clientClose
                 native_aks_unsupported(selector);
                 break;
             }
+        }
+        // An async call transfers a wake-port send right to the driver on success; drop it since no completion is queued.
+        if (aks::shouldReleaseAsyncReference(static_cast<uint32_t>(rc),
+                                             args && args->asyncWakePort != MACH_PORT_NULL)) {
+            releaseAsyncReference64(args->asyncReference);
         }
 #if DEVELOPMENT || DEBUG
         uint64_t ns = 0;

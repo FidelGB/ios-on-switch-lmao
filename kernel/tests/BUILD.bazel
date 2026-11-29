@@ -1209,16 +1209,22 @@ host_test(
     ],
     data = [
         "//kernel/xnu-12377.121.6/bsd:kern/kern_descrip.c",
+        "//kernel/xnu-12377.121.6/bsd:vfs/kpi_vfs.c",
         "//kernel/xnu-12377.121.6/bsd:vfs/vfs_attrlist.c",
+        "//kernel/xnu-12377.121.6/bsd:vfs/vfs_lookup.c",
         "//kernel/xnu-12377.121.6/bsd:vfs/vfs_subr.c",
         "//kernel/xnu-12377.121.6/bsd:vfs/vfs_syscalls.c",
+        "//kernel/xnu-12377.121.6/bsd:vfs/vfs_vnops.c",
         "//kernel/xnu-12377.121.6/bsd:vfs/vfs_xattr.c",
     ],
     defines = [
         'KERN_DESCRIP_12377=\\"$(rootpath //kernel/xnu-12377.121.6/bsd:kern/kern_descrip.c)\\"',
+        'KPI_VFS_12377=\\"$(rootpath //kernel/xnu-12377.121.6/bsd:vfs/kpi_vfs.c)\\"',
         'VFS_ATTRLIST_12377=\\"$(rootpath //kernel/xnu-12377.121.6/bsd:vfs/vfs_attrlist.c)\\"',
+        'VFS_LOOKUP_12377=\\"$(rootpath //kernel/xnu-12377.121.6/bsd:vfs/vfs_lookup.c)\\"',
         'VFS_SUBR_12377=\\"$(rootpath //kernel/xnu-12377.121.6/bsd:vfs/vfs_subr.c)\\"',
         'VFS_SYSCALLS_12377=\\"$(rootpath //kernel/xnu-12377.121.6/bsd:vfs/vfs_syscalls.c)\\"',
+        'VFS_VNOPS_12377=\\"$(rootpath //kernel/xnu-12377.121.6/bsd:vfs/vfs_vnops.c)\\"',
         'VFS_XATTR_12377=\\"$(rootpath //kernel/xnu-12377.121.6/bsd:vfs/vfs_xattr.c)\\"',
     ],
     includes = ["."],
@@ -2093,6 +2099,50 @@ host_test(
         ":bootstrap_environment_27",
     ],
     additional_compiler_inputs = ["//kernel/switch:include/switch/bootstrap_rules.h"],
+    includes = ["."],
+)
+
+[genrule(
+    name = "compat_environment_" + version,
+    srcs = ["//kernel/xnu-" + xnu + "/bsd:kern/kern_exec.c"],
+    outs = ["compat_environment_" + version + ".h"],
+    cmd = """awk '
+        /imgp->ip_switch_compat =$$/ {
+            print "static void switch_compat_snapshot_%s(struct image_params *imgp) {"
+            snapshot = 1
+        }
+        snapshot {
+            print
+            if (/;$$/) { print "}"; snapshot = 0 }
+        }
+        /^switch_compat_environment\\(/ { on = 1; print "static int" }
+        on { sub(/switch_compat_environment\\(/, "switch_compat_environment_%s("); print }
+        on && /^}/ { exit }
+    ' $< > $@""" % (version, version),
+) for version, xnu in [
+    ("17", "10063.141.1"),
+    ("27", "12377.121.6"),
+]]
+
+host_test(
+    name = "switch_compat_inject_test",
+    srcs = [
+        "switch_compat_inject_test.cpp",
+        ":bootstrap_environment_17",
+        ":bootstrap_environment_27",
+        ":compat_environment_17",
+        ":compat_environment_27",
+    ],
+    additional_compiler_inputs = [
+        "//kernel/switch:include/switch/bootstrap_rules.h",
+        "//kernel/switch:include/switch/compat_inject_rules.h",
+    ],
+    data = [
+        "//kernel/xnu-10063.141.1/bsd:kern/kern_exec.c",
+        "//kernel/xnu-10063.141.1/bsd:sys/imgact.h",
+        "//kernel/xnu-12377.121.6/bsd:kern/kern_exec.c",
+        "//kernel/xnu-12377.121.6/bsd:sys/imgact.h",
+    ],
     includes = ["."],
 )
 

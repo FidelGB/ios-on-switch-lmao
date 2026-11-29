@@ -1,0 +1,65 @@
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//kernel/rules:package.bzl", "ios_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+exports_files(glob(
+    ["**"],
+    exclude = ["BUILD.bazel"],
+))
+
+ios_binary(
+    name = "SwitchActivation",
+    srcs = ["SwitchActivation.mm"],
+    out = "build/switch-appleid/libSwitchActivation.dylib",
+    hdrs = ["SwitchActivation.h"],
+    copts = [
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fobjc-arc",
+        "-lc++",
+        "-dynamiclib",
+        "-Wl,-not_for_dyld_shared_cache",
+        "-install_name",
+        "/usr/lib/libSwitchActivation.dylib",
+        "-framework",
+        "CoreFoundation",
+        "-framework",
+        "Foundation",
+        "-lMobileGestalt",
+    ],
+    sign_identifier = "com.brunostjohn.switch.activation",
+)
+
+ios_binary(
+    name = "SwitchAppleID",
+    srcs = ["SwitchAppleID.mm"],
+    out = "build/switch-appleid/libSwitchAppleID.dylib",
+    hdrs = [
+        "AbsintheBag.h",
+        "SwitchAppleID.h",
+    ],
+    copts = [
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fobjc-arc",
+        "-lc++",
+        "-dynamiclib",
+        "-Wl,-not_for_dyld_shared_cache",
+        "-install_name",
+        "/usr/lib/libSwitchAppleID.dylib",
+        "-framework",
+        "CoreFoundation",
+        "-framework",
+        "Foundation",
+        "-framework",
+        "Security",
+    ],
+    sign_identifier = "com.brunostjohn.switch.appleid",
+)

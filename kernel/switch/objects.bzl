@@ -35,6 +35,7 @@ SWITCH_OBJECTS = {
         ("bsd/kern/kern_exec.c", "security/bootstrap_apps.c", ["-include", "{owner_header}"]),
         ("bsd/kern/kern_exec.c", "security/bootstrap_persona.c", []),
         ("bsd/kern/kern_exec.c", "security/bootstrap_dyld.c", ["-include", "{owner_header}"]),
+        ("bsd/kern/kern_exec.c", "security/compat_inject.c", []),
         ("bsd/kern/ubc_subr.c", "security/bootstrap_signature.c", []),
         ("bsd/kern/kern_exec.c", "security/entitlements_factory.c", []),
         ("bsd/kern/kern_exec.c", "boot/icon_cache.c", []),

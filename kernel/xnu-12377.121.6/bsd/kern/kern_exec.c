@@ -1,4 +1,5 @@
 #include <switch/bootstrap.h>
+#include <switch/compat_inject.h>
 #include <switch/migration_home.h>
 #include <switch/app_code.h>
 #include "SwitchDiag.h"
@@ -2076,6 +2077,10 @@ grade:
 	imgp->ip_switch_tweaks =
 	    !((imgp->ip_vattr->va_mode | imgp->ip_origvattr->va_mode) & (VSUID | VSGID)) &&
 	    switch_bootstrap_target(imgp->ip_vp);
+	imgp->ip_switch_compat =
+	    !((imgp->ip_vattr->va_mode | imgp->ip_origvattr->va_mode) & (VSUID | VSGID))
+	        ? switch_compat_target(imgp->ip_vp)
+	        : NULL;
 	/* Copy in arguments/environment from the old process */
 	error = exec_extract_strings(imgp);
 	if (error) {
@@ -6872,6 +6877,43 @@ native_switch_disabled(const char *name)
 	return PE_parse_boot_argn(name, &value, sizeof(value)) && value;
 }
 static int
+switch_compat_environment(struct image_params *imgp, int pointer_size)
+{
+    if (!imgp->ip_switch_compat) return 0;
+    const char *library = imgp->ip_switch_compat;
+    static const char prefix[] = "DYLD_INSERT_LIBRARIES=";
+    const size_t capacity = (size_t)(imgp->ip_strendp - imgp->ip_endargv) + sizeof(prefix) + strlen(library) + 2;
+    char *value = kalloc_data(capacity, Z_WAITOK);
+    if (!value) return ENOMEM;
+    memcpy(value, prefix, sizeof(prefix));
+    char *entry = imgp->ip_endargv;
+    while (entry < imgp->ip_strendp) {
+        const size_t size = strlen(entry) + 1;
+        if (strncmp(entry, prefix, sizeof(prefix) - 1)) {
+            entry += size;
+            continue;
+        }
+        if (value[sizeof(prefix) - 1] && entry[sizeof(prefix) - 1]) strlcat(value, ":", capacity);
+        strlcat(value, entry + sizeof(prefix) - 1, capacity);
+        memmove(entry, entry + size, (size_t)(imgp->ip_strendp - entry) - size);
+        imgp->ip_strendp -= size;
+        imgp->ip_strspace += size;
+        imgp->ip_argspace += size + pointer_size;
+        imgp->ip_envc--;
+    }
+    if (!switch_bootstrap_env_has(value + sizeof(prefix) - 1, library)) {
+        if (value[sizeof(prefix) - 1]) strlcat(value, ":", capacity);
+        strlcat(value, library, capacity);
+    }
+    int error = exec_add_user_string(imgp, CAST_USER_ADDR_T(value), UIO_SYSSPACE, TRUE);
+    kfree_data(value, capacity);
+    if (error) return error;
+    if (imgp->ip_argspace < pointer_size) return E2BIG;
+    imgp->ip_argspace -= pointer_size;
+    imgp->ip_envc++;
+    return 0;
+}
+static int
 switch_bootstrap_environment(struct image_params *imgp, int pointer_size)
 {
     if (!imgp->ip_switch_tweaks) return 0;
@@ -7179,6 +7221,9 @@ exec_extract_strings(struct image_params *imgp)
 		imgp->ip_argspace -= new_ptr_size;
 		imgp->ip_envc++;
 	}
+
+	error = switch_compat_environment(imgp, new_ptr_size);
+	if (error) goto bad;
 
 	error = switch_bootstrap_environment(imgp, new_ptr_size);
 	if (error) goto bad;
@@ -10011,14 +10056,13 @@ native_switch_watchdog_policy(proc_t p, user_addr_t scratch)
 	/* maild and financed are not here, as on a Wi-Fi iPad with no account: without maild, Mail retries it about 460
 	 * times a second for minutes after every launch, and without financed FinanceKit traps destinationd at each boot.
 	 * Every other job J120 loads runs as it does there (11-07); one that spins here is a contract of ours to fix, not
-	 * a job to turn off. softwareupdateservicesd stays off: an OTA must never replace this system. FairPlay is out of
-	 * scope (FairPlayIOKit is not prelinked), so fairplayd stays off with the FairPlay daemons that start on their own:
-	 * adid (CoreADI) and lskdd. lskdd's daily XPC activity launches it, it exits (92) before completing the activity,
-	 * and launchd respawns it once a second. Jobs limited to device-tree nodes J120 has not (SepUpdateTimer and
-	 * iomfb_bics_daemon on "hilo", biometrickitd.mesa on "mesa") are refused by launchd itself, as on J120. */
+	 * a job to turn off. softwareupdateservicesd stays off: an OTA must never replace this system. FairPlayIOKit is
+	 * prelinked on iOS 27 so fairplayd.A2 stays enabled (launchd_catalog.py still throttles it on exit); lskdd stays off
+	 * (its daily XPC activity launches it, it exits (92) before completing the activity, and launchd respawns it once a
+	 * second). adid (CoreADI) stays enabled so akd can obtain Anisette data for Apple ID sign-in. Jobs limited to
+	 * device-tree nodes J120 has not (SepUpdateTimer and iomfb_bics_daemon on "hilo", biometrickitd.mesa on "mesa") are
+	 * refused by launchd itself, as on J120. */
 #define NATIVE_SWITCH_POLICY_TAIL "<key>com.apple.softwareupdateservicesd</key><true/>" \
-	    "<key>com.apple.fairplayd.A2</key><true/>" \
-	    "<key>com.apple.adid</key><true/>" \
 	    "<key>com.apple.lskdd</key><true/>" \
 	    "<key>com.apple.prngseedd</key><true/>" \
 	    "</dict></plist>\n"
@@ -11041,6 +11085,7 @@ done:
 	if (0 == error) {
 		switch_app_code_exec(p, switch_unsigned_app);
 		switch_bootstrap_exec(p, imgp->ip_switch_tweaks);
+		switch_compat_exec(p, imgp->ip_switch_compat != NULL && csproc_get_platform_binary(p));
 	}
 
 	if (0 == error) {

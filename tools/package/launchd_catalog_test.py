@@ -7,6 +7,7 @@ from pathlib import Path
 from launchd_catalog import (
     APPS_JOB_PATH,
     APPS_LABEL,
+    FAIRPLAYD_THROTTLE,
     JOB_PATH,
     LABEL,
     SDWAKE_JOB_PATH,
@@ -76,6 +77,28 @@ class LaunchdCatalogTest(unittest.TestCase):
         ):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'invalid shared SD wake'):
                 add_bootstrap_jobs(self.catalog, self.job, self.apps_job, self.sdwake_job | change)
+
+    def test_fairplayd_jobs_are_throttled_without_affecting_other_daemons(self):
+        self.native['LaunchDaemons']['/System/Library/LaunchDaemons/com.apple.fairplayd.A2.plist'] = {
+            'Label': 'com.apple.fairplayd.A2',
+            'KeepAlive': True,
+            'MachServices': {'com.apple.fairplayd.versioned': True},
+        }
+        self.native['LaunchDaemons']['/System/Library/LaunchDaemons/com.apple.fairplaydeviceidentityd.plist'] = {
+            'Label': 'com.apple.fairplaydeviceidentityd',
+            'KeepAlive': True,
+        }
+        result = add_bootstrap_jobs(
+            plistlib.dumps(self.native, fmt=plistlib.FMT_BINARY), self.job, self.apps_job, self.sdwake_job
+        )
+        jobs = plistlib.loads(result, fmt=plistlib.FMT_BINARY)['LaunchDaemons']
+        fairplay = jobs['/System/Library/LaunchDaemons/com.apple.fairplayd.A2.plist']
+        self.assertIs(fairplay['KeepAlive'], False)
+        self.assertEqual(fairplay['ThrottleInterval'], FAIRPLAYD_THROTTLE)
+        self.assertEqual(fairplay['MachServices'], {'com.apple.fairplayd.versioned': True})
+        identity = jobs['/System/Library/LaunchDaemons/com.apple.fairplaydeviceidentityd.plist']
+        self.assertIs(identity['KeepAlive'], True)
+        self.assertNotIn('ThrottleInterval', identity)
 
     def test_both_input_files_must_match_their_pins(self):
         with tempfile.TemporaryDirectory() as temporary:

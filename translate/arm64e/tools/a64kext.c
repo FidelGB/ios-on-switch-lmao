@@ -123,6 +123,21 @@ int a64x_cmd_kext(int argc, char **argv)
                 uint64_t w = (j.f[k] - lo) / 4;
                 fsb[w / 8] |= (uint8_t)(1u << (w & 7));
             }
+        // Inline jump tables inside a function (e.g. FairPlayIOKit) resume code at a BTI landing pad without an
+        // LC_FUNCTION_STARTS entry; mark BTI c/j/jc as run boundaries so a table's sticky flag cannot hide code.
+        for (int i = 0; i < j.nr; i++) {
+            uint64_t rlo = j.r[i][0], rhi = rlo + j.r[i][1];
+            for (uint64_t va = rlo; va + 4 <= rhi; va += 4) {
+                if (va < base || va - base + 4 > n)
+                    continue;
+                uint32_t insn;
+                memcpy(&insn, orig + (va - base), 4);
+                if (insn == 0xD503245Fu || insn == 0xD503249Fu || insn == 0xD50324DFu) {
+                    uint64_t w = (va - lo) / 4;
+                    fsb[w / 8] |= (uint8_t)(1u << (w & 7));
+                }
+            }
+        }
         struct a64x_islands is = {isl, fsb, 0, 0, false, false, 0, 0, 0, 0};
         for (uint64_t va = lo; va < hi; va += 4096) {
             uint32_t in[1024] = {0};

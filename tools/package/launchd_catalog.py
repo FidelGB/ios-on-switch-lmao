@@ -13,6 +13,8 @@ APPS_LABEL = 'com.brunostjohn.switch.bootstrap-apps'
 APPS_JOB_PATH = f'/System/Library/LaunchDaemons/{APPS_LABEL}.plist'
 SDWAKE_LABEL = 'com.brunostjohn.switch.sdwake'
 SDWAKE_JOB_PATH = f'/System/Library/LaunchDaemons/{SDWAKE_LABEL}.plist'
+FAIRPLAYD_PREFIX = 'com.apple.fairplayd.'
+FAIRPLAYD_THROTTLE = 600
 SDWAKE_MATCH = {
     'com.apple.iokit.matching': {
         'com.brunostjohn.switch.sdwake.shared-volume': {
@@ -25,6 +27,14 @@ SDWAKE_MATCH = {
         }
     }
 }
+
+
+def quiet_fairplayd_jobs(jobs: dict) -> None:
+    for entry in jobs.values():
+        label = entry.get('Label')
+        if isinstance(label, str) and label.startswith(FAIRPLAYD_PREFIX):
+            entry['KeepAlive'] = False
+            entry['ThrottleInterval'] = FAIRPLAYD_THROTTLE
 
 
 def add_bootstrap_jobs(catalog: bytes, job: dict, apps_job: dict, sdwake_job: dict | None = None) -> bytes:
@@ -65,6 +75,7 @@ def add_bootstrap_jobs(catalog: bytes, job: dict, apps_job: dict, sdwake_job: di
         if path in jobs or any(existing.get('Label') == entry['Label'] for existing in jobs.values()):
             raise ValueError(f'{entry["Label"]} is already in the native catalogue')
         jobs[path] = entry
+    quiet_fairplayd_jobs(jobs)
     return plistlib.dumps(value, fmt=plistlib.FMT_BINARY, sort_keys=False)
 
 
