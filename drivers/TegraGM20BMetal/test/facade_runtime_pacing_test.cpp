@@ -38,24 +38,6 @@ std::string pathOf(id<MTLCommandBuffer> cb)
     return p ? p.UTF8String : "";
 }
 
-struct SemGuard {
-    dispatch_semaphore_t sem;
-    bool released = false;
-
-    void release()
-    {
-        if (!released) {
-            released = true;
-            dispatch_semaphore_signal(sem);
-        }
-    }
-
-    ~SemGuard()
-    {
-        release();
-    }
-};
-
 std::vector<gm20b::PackEntry> fragmentTexEntry()
 {
     gm20b::PackEntry texture = {};
@@ -381,37 +363,23 @@ void packReadyComputeEncodesAheadAndEarlySchedules()
         drawPass(blocker, scratch, renderState, MTLLoadActionClear);
 
         kernel_model::Model &m = kernel_model::model;
-        dispatch_semaphore_t inBlock = dispatch_semaphore_create(0);
-        dispatch_semaphore_t releaseBlock = dispatch_semaphore_create(0);
-        dispatch_semaphore_t inJob = dispatch_semaphore_create(0);
-        dispatch_semaphore_t releaseJob = dispatch_semaphore_create(0);
-        std::atomic<int> jobNo{0};
         const kernel_model::HooksCleared cleared;
-        SemGuard blockGuard{releaseBlock};
-        SemGuard jobGuard{releaseJob};
+        SubmitPauseGate gate(2);
         size_t promisesBefore = 0;
         {
             std::lock_guard<std::mutex> l(kernel_model::callLock);
             promisesBefore = m.promiseCalls.size();
-            m.jobAdded = [&m, &jobNo, inBlock, releaseBlock, inJob, releaseJob] {
+            m.jobAdded = [&m] {
                 const auto &j = m.jobs.back();
                 __atomic_store_n(&m.fence(j.channel - 1).completed, j.seqno, __ATOMIC_RELEASE);
-                const int n = jobNo.fetch_add(1, std::memory_order_acq_rel) + 1;
-                if (n == 1) {
-                    dispatch_semaphore_signal(inBlock);
-                    dispatch_semaphore_wait(releaseBlock, DISPATCH_TIME_FOREVER);
-                } else if (n == 2) {
-                    dispatch_semaphore_signal(inJob);
-                    dispatch_semaphore_wait(releaseJob, DISPATCH_TIME_FOREVER);
-                }
             };
         }
 
         [blocker commit];
-        ASSERT_FALSE(dispatch_semaphore_wait(inBlock, dispatch_time(DISPATCH_TIME_NOW, 10 * int64_t(NSEC_PER_SEC))));
+        ASSERT_TRUE(gate.waitEntered(0));
         [cb commit];
-        blockGuard.release();
-        ASSERT_FALSE(dispatch_semaphore_wait(inJob, dispatch_time(DISPATCH_TIME_NOW, 10 * int64_t(NSEC_PER_SEC))));
+        gate.release(0);
+        ASSERT_TRUE(gate.waitEntered(1));
 
         dispatch_semaphore_t scheduledDone = dispatch_semaphore_create(0);
         std::thread waiter([cb, scheduledDone] {
@@ -421,7 +389,7 @@ void packReadyComputeEncodesAheadAndEarlySchedules()
         const bool early =
             dispatch_semaphore_wait(scheduledDone, dispatch_time(DISPATCH_TIME_NOW, 2 * int64_t(NSEC_PER_SEC))) == 0;
         EXPECT_TRUE(early) << "RenderServer CB with pack-ready OpCompute must early-schedule";
-        jobGuard.release();
+        gate.release(1);
         waiter.join();
         [blocker waitUntilCompleted];
         [cb waitUntilCompleted];
@@ -449,35 +417,28 @@ void renderServerLargeCommandBufferSplitsBeyondThreeRanges()
 
     // Hold gm20b.submit briefly so the 48-pass RenderServer CB reaches splitCommittedRange as one committed segment.
     kernel_model::Model &m = kernel_model::model;
-    dispatch_semaphore_t inBlock = dispatch_semaphore_create(0);
-    dispatch_semaphore_t releaseBlock = dispatch_semaphore_create(0);
-    std::atomic<int> jobNo{0};
     const kernel_model::HooksCleared cleared;
-    SemGuard blockGuard{releaseBlock};
+    SubmitPauseGate gate(1);
     size_t jobsBefore = 0;
     {
         std::lock_guard<std::mutex> l(kernel_model::callLock);
         jobsBefore = m.jobs.size();
-        m.jobAdded = [&m, &jobNo, inBlock, releaseBlock] {
+        m.jobAdded = [&m] {
             const auto &j = m.jobs.back();
             __atomic_store_n(&m.fence(j.channel - 1).completed, j.seqno, __ATOMIC_RELEASE);
-            if (jobNo.fetch_add(1, std::memory_order_acq_rel) == 0) {
-                dispatch_semaphore_signal(inBlock);
-                dispatch_semaphore_wait(releaseBlock, DISPATCH_TIME_FOREVER);
-            }
         };
     }
 
     id<MTLCommandBuffer> blocker = [otherQueue commandBuffer];
     drawPass(blocker, targets[0], o.state, MTLLoadActionClear);
     [blocker commit];
-    ASSERT_FALSE(dispatch_semaphore_wait(inBlock, dispatch_time(DISPATCH_TIME_NOW, 10 * int64_t(NSEC_PER_SEC))));
+    ASSERT_TRUE(gate.waitEntered(0));
 
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     for (int i = 0; i < 48; ++i)
         drawPass(cb, targets[size_t(i % 4)], o.state, i < 4 ? MTLLoadActionClear : MTLLoadActionLoad);
     [cb commit];
-    blockGuard.release();
+    gate.release(0);
 
     [blocker waitUntilCompleted];
     [cb waitUntilCompleted];

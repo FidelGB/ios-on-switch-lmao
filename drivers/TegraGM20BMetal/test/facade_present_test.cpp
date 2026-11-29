@@ -1490,17 +1490,13 @@ void clientSurfaceDrawableAtCommitEarlySchedulesUnbackedAndDefersWhenBackedUp()
         for (int i = 0; i < 200 && gRM->waitingCommitted.load(std::memory_order_acquire) != 0; ++i)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         ASSERT_EQ(gRM->waitingCommitted.load(std::memory_order_acquire), 0u);
-        dispatch_semaphore_t inJob = dispatch_semaphore_create(0);
-        dispatch_semaphore_t releaseJob = dispatch_semaphore_create(0);
         const kernel_model::HooksCleared cleared;
-        SemGuard jobGuard{releaseJob};
+        SubmitPauseGate gate(1);
         {
             std::lock_guard<std::mutex> l(kernel_model::callLock);
-            m.jobAdded = [&m, inJob, releaseJob] {
+            m.jobAdded = [&m] {
                 const auto &j = m.jobs.back();
                 __atomic_store_n(&m.fence(j.channel - 1).completed, j.seqno, __ATOMIC_RELEASE);
-                dispatch_semaphore_signal(inJob);
-                dispatch_semaphore_wait(releaseJob, DISPATCH_TIME_FOREVER);
             };
         }
 
@@ -1521,8 +1517,8 @@ void clientSurfaceDrawableAtCommitEarlySchedulesUnbackedAndDefersWhenBackedUp()
         EXPECT_EQ(events[0].kind, RecordedPresent::Kind::Immediate);
         EXPECT_EQ(events[0].threadName, "test.bg.commit");
 
-        ASSERT_FALSE(dispatch_semaphore_wait(inJob, dispatch_time(DISPATCH_TIME_NOW, 10 * int64_t(NSEC_PER_SEC))));
-        jobGuard.release();
+        ASSERT_TRUE(gate.waitEntered(0));
+        gate.release(0);
         [cb waitUntilCompleted];
         EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted);
         {
@@ -1535,35 +1531,21 @@ void clientSurfaceDrawableAtCommitEarlySchedulesUnbackedAndDefersWhenBackedUp()
 
     // Backed-up submit worker: commit defers promise creation and present until gm20b.submit reaches queueHead.
     {
-        dispatch_semaphore_t inBlock = dispatch_semaphore_create(0);
-        dispatch_semaphore_t releaseBlock = dispatch_semaphore_create(0);
-        dispatch_semaphore_t inSecond = dispatch_semaphore_create(0);
-        dispatch_semaphore_t releaseSecond = dispatch_semaphore_create(0);
-        std::atomic<int> jobNo{0};
         const kernel_model::HooksCleared cleared;
-        SemGuard blockGuard{releaseBlock};
-        SemGuard secondGuard{releaseSecond};
+        SubmitPauseGate gate(2);
         size_t promisesBefore = 0;
         {
             std::lock_guard<std::mutex> l(kernel_model::callLock);
             promisesBefore = m.promiseCalls.size();
-            m.jobAdded = [&m, &jobNo, inBlock, releaseBlock, inSecond, releaseSecond] {
+            m.jobAdded = [&m] {
                 const auto &j = m.jobs.back();
                 __atomic_store_n(&m.fence(j.channel - 1).completed, j.seqno, __ATOMIC_RELEASE);
-                const int n = jobNo.fetch_add(1, std::memory_order_acq_rel) + 1;
-                if (n == 1) {
-                    dispatch_semaphore_signal(inBlock);
-                    dispatch_semaphore_wait(releaseBlock, DISPATCH_TIME_FOREVER);
-                } else if (n == 2) {
-                    dispatch_semaphore_signal(inSecond);
-                    dispatch_semaphore_wait(releaseSecond, DISPATCH_TIME_FOREVER);
-                }
             };
         }
 
         id<MTLCommandBuffer> blocker = makeNonDirect(otherQueue, scratch, nil);
         [blocker commit];
-        ASSERT_FALSE(dispatch_semaphore_wait(inBlock, dispatch_time(DISPATCH_TIME_NOW, 10 * int64_t(NSEC_PER_SEC))));
+        ASSERT_TRUE(gate.waitEntered(0));
 
         SurfaceDrawable *drawable = [SurfaceDrawable new];
         drawable.texture = frame;
@@ -1578,15 +1560,15 @@ void clientSurfaceDrawableAtCommitEarlySchedulesUnbackedAndDefersWhenBackedUp()
             << "backed-up submit worker must not early-schedule at commit";
         EXPECT_EQ(drawable.presents, 0) << "backed-up submit worker must defer present until queueHead";
 
-        blockGuard.release();
-        ASSERT_FALSE(dispatch_semaphore_wait(inSecond, dispatch_time(DISPATCH_TIME_NOW, 10 * int64_t(NSEC_PER_SEC))));
+        gate.release(0);
+        ASSERT_TRUE(gate.waitEntered(1));
         [cb waitUntilScheduled];
         EXPECT_EQ(drawable.presents, 1);
         const std::vector<RecordedPresent> events = [drawable recorded];
         ASSERT_EQ(events.size(), 1u);
         EXPECT_EQ(events[0].threadName, "com.brunostjohn.switch.gm20b.handlers");
 
-        secondGuard.release();
+        gate.release(1);
         [blocker waitUntilCompleted];
         [cb waitUntilCompleted];
         EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted);

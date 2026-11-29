@@ -218,6 +218,7 @@ struct Model {
     bool inFlight = false;  // jobs run until a kill
     // A test's GPU: each job is in flight until it ran, and a WaitFence on it waits up to then (false: it timed out)
     std::function<void()> jobAdded;
+    std::function<void()> afterSubmitJob;
     std::function<void(const TegraGM20BAbiBindOp &op)> bound;  // each VmBind's op, as the kernel takes it
     std::function<bool(uint32_t channel, uint32_t seqno)> blockUntil;
     // the shader compiler broker (SwitchGpuShaderCompiler.cpp): none while its info flags are 0; each compile's answer is
@@ -857,6 +858,7 @@ inline void clearHooks()
     const auto clear = [](Model &m) {
         m.bound = nullptr;
         m.jobAdded = nullptr;
+        m.afterSubmitJob = nullptr;
         m.promiseCalled = nullptr;
         m.compiler = nullptr;
         m.asyncCompile = false;
@@ -1127,9 +1129,17 @@ extern "C" kern_return_t IOConnectCallStructMethod(mach_port_t connection, uint3
                                *static_cast<TegraGM20BAbiResourceSetCreateReply *>(output));
     case TegraGM20BMethodResourceSetRelease:
         return model.setRelease(*static_cast<const TegraGM20BAbiResourceSetRelease *>(input));
-    case TegraGM20BMethodSubmitJob:
-        return model.submitJob(*static_cast<const TegraGM20BAbiSubmitAddress *>(input),
-                               *static_cast<TegraGM20BAbiExecReply *>(output));
+    case TegraGM20BMethodSubmitJob: {
+        const int kr = model.submitJob(*static_cast<const TegraGM20BAbiSubmitAddress *>(input),
+                                       *static_cast<TegraGM20BAbiExecReply *>(output));
+        if (kr == KERN_SUCCESS) {
+            std::function<void()> hook = model.afterSubmitJob;
+            hold.unlock();
+            if (hook)
+                hook();
+        }
+        return kr;
+    }
     case TegraGM20BMethodMap: {
         const auto &in = *static_cast<const TegraGM20BAbiMap *>(input);
         auto &reply = *static_cast<TegraGM20BAbiMapReply *>(output);
