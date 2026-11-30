@@ -198,10 +198,12 @@ static CFDataRef readFile(const char *path)
     CFMutableDataRef data = NULL;
     if (!fstat(fd, &st) && st.st_size > 0 && st.st_size < 65536) {
         data = CFDataCreateMutable(kCFAllocatorDefault, st.st_size);
-        CFDataSetLength(data, st.st_size);
-        if (read(fd, CFDataGetMutableBytePtr(data), st.st_size) != st.st_size) {
-            CFRelease(data);
-            data = NULL;
+        if (data) {
+            CFDataSetLength(data, st.st_size);
+            if (read(fd, CFDataGetMutableBytePtr(data), st.st_size) != st.st_size) {
+                CFRelease(data);
+                data = NULL;
+            }
         }
     }
     close(fd);
@@ -295,9 +297,13 @@ static void sessionEvent(BTSession session, int event, int result, void *context
     }
     // Records already published, then any the rail driver publishes while this process lives.
     port = IONotificationPortCreate(kIOMainPortDefault);
+    CFMutableDictionaryRef match = port ? IOServiceMatching("SwitchJoyConPairing") : NULL;
+    if (!port || !match) {
+        os_log_error(logger, "joyconpaird: notification setup failed");
+        quit(false);
+    }
     IONotificationPortSetDispatchQueue(port, queue);
-    kern_return_t kr = IOServiceAddMatchingNotification(
-        port, kIOFirstMatchNotification, IOServiceMatching("SwitchJoyConPairing"), matched, NULL, &records);
+    kern_return_t kr = IOServiceAddMatchingNotification(port, kIOFirstMatchNotification, match, matched, NULL, &records);
     if (kr != KERN_SUCCESS) {
         os_log_error(logger, "joyconpaird: IOServiceAddMatchingNotification: %#x", kr);
         quit(false);

@@ -75,7 +75,7 @@ void SwitchEMC::setDisplayPower(bool on)
     const bool prev = __atomic_exchange_n(&displayOn, on, __ATOMIC_RELEASE);
     updateHoldTicks();
     if (prev != on && hasBoostRates())
-        loop->runAction(&SwitchEMC::boostCapAction, this);
+        kickPolicy(kPolicyBoostCap);
 }
 
 void SwitchEMC::setPowerMode(bool lpm, bool game)
@@ -84,7 +84,7 @@ void SwitchEMC::setPowerMode(bool lpm, bool game)
     __atomic_store_n(&gameMode, game, __ATOMIC_RELEASE);
     updateHoldTicks();
     if (prevLpm != lpm && hasBoostRates())
-        loop->runAction(&SwitchEMC::boostCapAction, this);
+        kickPolicy(kPolicyBoostCap);
 }
 
 // The CPU governor's tick (interrupts masked, one CPU at a time), ending a window with `busy` of CPU time: the loop woken
@@ -103,20 +103,9 @@ void SwitchEMC::tick(uint64_t now, uint64_t busy)
         signal[cpu]->interruptOccurred(nullptr, nullptr, 0);
 }
 
-IOReturn SwitchEMC::retickAction(OSObject *owner, void *, void *, void *, void *)
-{
-    auto *self = static_cast<SwitchEMC *>(owner);
-    if (!self->governing)
-        return kIOReturnSuccess;
-    if (!switchperf::running())
-        self->moveTo(self->topRow(), SWITCH_EMC_REASON_UNTICKED);
-    self->program();
-    return kIOReturnSuccess;
-}
-
 // The CPU governor started or stopped (thread context): the hold is programmed again; with no tick nothing accounts
 // for the CPUs' work, so the EMC goes to its top rate and is held there until the tick runs again.
 void SwitchEMC::retick()
 {
-    loop->runAction(&SwitchEMC::retickAction, this);
+    kickPolicy(kPolicyRetick);
 }

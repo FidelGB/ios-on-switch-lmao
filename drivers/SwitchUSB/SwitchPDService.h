@@ -157,6 +157,8 @@ class SwitchPD : public IOService {
 
     IONotifier *exitNotifier = nullptr;
     bool leaving = false;  // Shut Down or Restart put the settings back: nothing touches the controller again
+    bool alertAdded = false, windowAdded = false, negoAdded = false, railAdded = false, altStopped = false,
+         inNotifyAlt = false;
     // The USB-PD request (SwitchPD.h).
     switchpd::Nego nego = switchpd::Nego::Idle;
     charge::PdChoice choice = {};
@@ -173,6 +175,7 @@ class SwitchPD : public IOService {
     void startSourcing();
     void sendPrSwap();
     void notifyAlt(uint16_t alertBits);
+    static void usbHostPartnerDetected(IOService *pd);
     void notify();
     void stopEvents();
     bool systemReset(uint32_t settleMS, const char *why);
@@ -203,8 +206,11 @@ public:
     }
 
     bool begin(uint16_t &type, uint16_t &revision, uint16_t &config, bool &turnedOff);
+    void stop(IOService *provider) override;
+    void free() override;
     void watchForExit();
     IOReturn addListener(switchpd::Listener listener);
+    void removeListener(switchpd::Listener listener);
     void setAllowSource(bool allow);
     void systemSleep(bool entering);
 
@@ -229,5 +235,6 @@ public:
 };
 
 namespace switchpd {
-LIBKERN_RETURNS_NOT_RETAINED SwitchPD *running();  // the started SwitchPD (kept for the boot), or nullptr
+SwitchPD *retainRunning();  // retained SwitchPD if running, or nullptr
+bool runningAlertWakeArmable();
 }  // namespace switchpd

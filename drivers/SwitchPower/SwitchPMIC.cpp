@@ -60,6 +60,7 @@
 // and is never heard from again; Wi-Fi gets by on the module's internal oscillator. switch_pmic_start() sets both,
 // before the board thread brings up Wi-Fi and Bluetooth.
 #include <IOKit/IOLib.h>
+#include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/rtc/IORTCController.h>
@@ -200,11 +201,13 @@ int64_t rtcRead(char *why, size_t size)
 {
     uint8_t control = 0;
     uint8_t t[kTimeRegs] = {};
+    max77620::rtcLock();
     int err = rtcUpdate(kRtcReadUpdate);
     if (!err)
         err = readByte(kRtc, RTC_CONTROL, &control);
     if (!err)
         err = tegra_i2c_read(kBus, kRtc, RTC_SEC, t, sizeof(t));
+    max77620::rtcUnlock();
     if (err) {
         snprintf(why, size, "I2C5 error %d", err);
         return -1;
@@ -250,6 +253,7 @@ int rtcWrite(int64_t secs)
         static_cast<uint8_t>(month),       static_cast<uint8_t>(year - 2000),
         static_cast<uint8_t>(day),
     };
+    max77620::rtcLock();
     rtcQuiet(true);
     uint8_t control = 0;
     int err = readByte(kRtc, RTC_CONTROL, &control);
@@ -264,6 +268,7 @@ int rtcWrite(int64_t secs)
         err = writeByte(kRtc, static_cast<uint8_t>(RTC_SEC + i), t[i]);
     if (!err)
         err = rtcUpdate(kRtcWriteUpdate);
+    max77620::rtcUnlock();
     return err;
 }
 
@@ -271,6 +276,7 @@ int rtcWrite(int64_t secs)
 // must not change the RTC), all but the weekday compared; or, for secs < 0, every compare off.
 int alarmWrite(int64_t secs)
 {
+    max77620::rtcLock();
     rtcQuiet(true);
     uint8_t control = 0;
     int err = readByte(kRtc, RTC_CONTROL, &control);
@@ -302,6 +308,7 @@ int alarmWrite(int64_t secs)
         err = writeByte(kRtc, static_cast<uint8_t>(RTC_ALARM1 + i), t[i]);
     if (!err)
         err = rtcUpdate(kRtcWriteUpdate);
+    max77620::rtcUnlock();
     return err;
 }
 
@@ -409,6 +416,7 @@ class SwitchRTC : public IORTC {
     // NOLINTNEXTLINE(misc-explicit-constructor): IOKit's structors macro declares the metaclass constructor
     OSDeclareDefaultStructors(SwitchRTC) IOSimpleLock *clockLock = nullptr;
     IOLock *writeLock = nullptr;
+    OSObject *pmSettingHandle = nullptr;
     uint64_t baseNS = 0, baseStamp = 0;  // wall time in ns since 1970 at mach_absolute_time() == baseStamp
     uint64_t rtcNS = 0, rtcStamp = 0;    // the last RTC reading (ns since 1970) and its mach_absolute_time()
     bool writeBack = false;
@@ -416,6 +424,7 @@ class SwitchRTC : public IORTC {
 
 public:
     bool initAt(int64_t secs, uint64_t stamp, bool write);
+    void stop(IOService *provider) override;
     void free() override;
     long getGMTTimeOfDay() override;
     void setGMTTimeOfDay(long secs) override;
@@ -437,6 +446,26 @@ public:
     volatile bool alarmFired = false;  // RTCINT ALARM1 seen (here or by SwitchButtons' PMIC interrupt)
 };
 
+namespace {
+SwitchRTC *volatile gRTC;
+uint8_t gSavedOnOffCnfg1, gSavedOnOffCnfg2;
+bool gPmicSuspended;
+
+volatile uint8_t *mapTempMmio(vm_offset_t pa, vm_size_t size, IOMemoryMap **outMap)
+{
+    *outMap = nullptr;
+    IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(pa, size, kIODirectionInOut);
+    if (!desc)
+        return nullptr;
+    IOMemoryMap *map = desc->map(kIOMapAnywhere | kIOMapInhibitCache);
+    desc->release();
+    if (!map)
+        return nullptr;
+    *outMap = map;
+    return reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+}
+}  // namespace
+
 OSDefineMetaClassAndStructors(SwitchRTC, IORTC)
 
     bool SwitchRTC::initAt(int64_t secs, uint64_t stamp, bool write)
@@ -455,12 +484,27 @@ OSDefineMetaClassAndStructors(SwitchRTC, IORTC)
     return true;
 }
 
+void SwitchRTC::stop(IOService *provider)
+{
+    SwitchRTC *expected = this;
+    (void)__atomic_compare_exchange_n(&gRTC, &expected, nullptr, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    OSSafeReleaseNULL(pmSettingHandle);
+    IORTC::stop(provider);
+}
+
 void SwitchRTC::free()
 {
-    if (clockLock)
+    SwitchRTC *expected = this;
+    (void)__atomic_compare_exchange_n(&gRTC, &expected, nullptr, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    OSSafeReleaseNULL(pmSettingHandle);
+    if (clockLock) {
         IOSimpleLockFree(clockLock);
-    if (writeLock)
+        clockLock = nullptr;
+    }
+    if (writeLock) {
         IOLockFree(writeLock);
+        writeLock = nullptr;
+    }
     IORTC::free();
 }
 
@@ -537,6 +581,8 @@ void SwitchRTC::setAlarmEnable(IOOptionBits message)
 
 void SwitchRTC::registerWakeSettings()
 {
+    if (pmSettingHandle)
+        return;
     IOPMrootDomain *root = IOService::getPMRootDomain();
     static const char *const kKeys[] = {
         kIOPMSettingAutoWakeSecondsKey,         kIOPMSettingAutoWakeCalendarKey,
@@ -553,9 +599,9 @@ void SwitchRTC::registerWakeSettings()
         if (!settings[i])
             ok = false;
     }
-    OSObject *handle = nullptr;
     if (!ok ||
-        root->registerPMSettingController(settings, &SwitchRTC::wakeSetting, this, 0, &handle) != kIOReturnSuccess) {
+        root->registerPMSettingController(settings, &SwitchRTC::wakeSetting, this, 0, &pmSettingHandle) !=
+            kIOReturnSuccess) {
         IOLog("SwitchRTC: cannot register for scheduled wakes; the console only wakes on the power key\n");
     }
     for (size_t i = 0; i < kCount; ++i)
@@ -748,19 +794,22 @@ namespace {
 void reportClocks(const char *when)
 {
     using namespace switchclk;
-    volatile uint8_t *car = switch_mmio_map(kCarPA, 0x1000);
+    IOMemoryMap *carMap = nullptr;
+    volatile uint8_t *car = mapTempMmio(kCarPA, 0x1000, &carMap);
     if (!car) {
         IOLog("SwitchClocks %s: CAR not mapped\n", when);
         return;
     }
     const Cpu cpu = readCpu(car);
     const Emc emc = readEmc(car);
+    const unsigned ref = refKHz(car);
+    OSSafeReleaseNULL(carMap);
     char cpuRate[16];
     char pllRate[16];
     char emcRate[16];
     char rail[48];
     formatMHz(cpuRate, sizeof(cpuRate), cpu.kHz);
-    formatMHz(pllRate, sizeof(pllRate), pllKHz(cpu.pllx, refKHz(car), 8, false));
+    formatMHz(pllRate, sizeof(pllRate), pllKHz(cpu.pllx, ref, 8, false));
     formatMHz(emcRate, sizeof(emcRate), emc.kHz);
     uint8_t address = 0;
     uint8_t vout = 0;
@@ -772,12 +821,12 @@ void reportClocks(const char *when)
     }
     IOLog("SwitchClocks %s: CPU %s from %s (CCLK %#x; PLLX %s = %u.%u x %u / %u / %u), %s; EMC %s from %s"
           " (CLK_SOURCE_EMC %#x)\n",
-          when, cpuRate, cpuSourceName(cpu.source), cpu.policy, pllRate, refKHz(car) / 1000, refKHz(car) % 1000 / 100,
+          when, cpuRate, cpuSourceName(cpu.source), cpu.policy, pllRate, ref / 1000, ref % 1000 / 100,
           (cpu.pllx >> 8) & 0xff, cpu.pllx & 0xff, qlinDivider(cpu.pllx), rail, emcRate, emcSourceName(emc.source),
           emc.clockSource);
 }
 
-SwitchRTC *publishRTC(unsigned mode, int64_t *readSecs, uint64_t *readStamp)
+void publishRTC(unsigned mode, int64_t *readSecs, uint64_t *readStamp)
 {
     char why[96] = "";
     const int64_t secs = rtcRead(why, sizeof(why));
@@ -786,18 +835,20 @@ SwitchRTC *publishRTC(unsigned mode, int64_t *readSecs, uint64_t *readStamp)
     *readStamp = stamp;
     if (secs < 0) {
         IOLog("SwitchRTC: MAX77620 RTC not used (%s); the clock starts at 1970\n", why);
-        return nullptr;
+        return;
     }
     IOService *resources = IOService::getResourceService();
     SwitchRTC *rtc = OSTypeAlloc(SwitchRTC);
     if (!resources || !rtc || !rtc->initAt(secs, stamp, mode >= 2) || !rtc->attach(resources)) {
         IOLog("SwitchRTC: could not create the RTC service; the clock starts at 1970\n");
         OSSafeReleaseNULL(rtc);
-        return nullptr;
+        return;
     }
     rtc->setName("SwitchRTC");
     rtc->registerService();
     IOService::publishResource("IORTC", rtc);
+    __atomic_store_n(&gRTC, rtc, __ATOMIC_RELEASE);
+    rtc->release();
     int year = 0;
     int month = 0;
     int day = 0;
@@ -805,12 +856,7 @@ SwitchRTC *publishRTC(unsigned mode, int64_t *readSecs, uint64_t *readStamp)
     const int rest = static_cast<int>(secs % 86400);
     IOLog("SwitchRTC: %04d-%02d-%02d %02d:%02d:%02d UTC from the MAX77620 RTC%s\n", year, month, day, rest / 3600,
           rest / 60 % 60, rest % 60, mode >= 2 ? " (settimeofday writes it back)" : "");
-    return rtc;
 }
-
-SwitchRTC *gRTC;
-uint8_t gSavedOnOffCnfg1, gSavedOnOffCnfg2;
-bool gPmicSuspended;
 }  // namespace
 
 // L4T max77620_i2c_suspend: enable SLPEN so CORE_PWR_REQ powers FPS1 (VDD_CORE) off during SC7 while FPS0 keeps
@@ -819,6 +865,9 @@ extern "C" void switch_pmic_suspend(void)
 {
     if (!gPmc)
         return;
+#if DEVELOPMENT || DEBUG
+    switch_pmic_mark_suspend();
+#endif
     uint8_t cnfg1 = 0;
     uint8_t cnfg2 = 0;
     int err = readByte(kPmic, ONOFFCNFG1, &cnfg1);
@@ -853,41 +902,47 @@ extern "C" void switch_pmic_resume(void)
         err = writeByte(kPmic, ONOFFCNFG2, gSavedOnOffCnfg2);
     if (err)
         IOLog("SwitchPMIC: resume restore failed (I2C5 %d)\n", err);
+#if DEVELOPMENT || DEBUG
+    switch_pmic_mark_resume();
+#endif
 }
 
 // System sleep hooks (SwitchSuspend), and the PMIC interrupt's RTC part (SwitchButtons owns the nIRQ): reading RTCINT
 // releases the line; an ALARM1 seen there is remembered for the wake reason.
 extern "C" void switch_rtc_sleep_enable(void)
 {
-    if (gRTC)
-        gRTC->registerWakeSettings();
+    if (SwitchRTC *rtc = __atomic_load_n(&gRTC, __ATOMIC_ACQUIRE))
+        rtc->registerWakeSettings();
 }
 
 extern "C" void switch_rtc_suspend(void)
 {
-    if (gRTC)
-        gRTC->suspend();
+    if (SwitchRTC *rtc = __atomic_load_n(&gRTC, __ATOMIC_ACQUIRE))
+        rtc->suspend();
 }
 
 extern "C" uint32_t switch_rtc_soc_wake_ms(void)
 {
-    return gRTC ? gRTC->socWakeMs : 0;
+    SwitchRTC *rtc = __atomic_load_n(&gRTC, __ATOMIC_ACQUIRE);
+    return rtc ? rtc->socWakeMs : 0;
 }
 
 extern "C" IOReturn switch_rtc_utc_usec(uint64_t *usec)
 {
-    if (!gRTC)
+    SwitchRTC *rtc = __atomic_load_n(&gRTC, __ATOMIC_ACQUIRE);
+    if (!rtc)
         return kIOReturnNotReady;
     clock_sec_t secs = 0;
     clock_nsec_t nsecs = 0;
-    gRTC->getUTCTimeOfDay(&secs, &nsecs);
+    rtc->getUTCTimeOfDay(&secs, &nsecs);
     *usec = (uint64_t)secs * USEC_PER_SEC + nsecs / NSEC_PER_USEC;
     return kIOReturnSuccess;
 }
 
 extern "C" unsigned int switch_rtc_resume_kind(bool soc_alarm_fired)
 {
-    return gRTC ? gRTC->resume(soc_alarm_fired) : SWITCH_RTC_WAKE_NONE;
+    SwitchRTC *rtc = __atomic_load_n(&gRTC, __ATOMIC_ACQUIRE);
+    return rtc ? rtc->resume(soc_alarm_fired) : SWITCH_RTC_WAKE_NONE;
 }
 
 extern "C" int switch_rtc_resume(void)
@@ -918,8 +973,9 @@ extern "C" void switch_pmic_sleep_report(char *line, size_t size)
 extern "C" void switch_rtc_interrupt(void)
 {
     uint8_t pending = 0;
-    if (!readByte(kRtc, RTC_INT, &pending) && (pending & kRtcAlarm1) && gRTC)
-        gRTC->alarmFired = true;
+    SwitchRTC *rtc = __atomic_load_n(&gRTC, __ATOMIC_ACQUIRE);
+    if (!readByte(kRtc, RTC_INT, &pending) && (pending & kRtcAlarm1) && rtc)
+        rtc->alarmFired = true;
 }
 
 extern "C" int switch_pmic_start(void)
@@ -942,7 +998,7 @@ extern "C" int switch_pmic_start(void)
         if (const int clockErr = moduleClockOn()) {
             IOLog("SwitchPMIC: Wi-Fi/Bluetooth 32 kHz clock not set (%d): Bluetooth will not come up\n", clockErr);
         }
-        gRTC = publishRTC(rtcMode, &rtcSecs, &rtcStamp);
+        publishRTC(rtcMode, &rtcSecs, &rtcStamp);
         int recordMillic = 0;
         const enum switch_thermal_sensor recorded = switch_pmic_thermal_take(&recordMillic);
         switch_panic_save_thermal(recorded, recordMillic);
@@ -962,10 +1018,14 @@ extern "C" int switch_pmic_start(void)
             uint32_t table[SWITCH_EMC_MAX_RATES * 2] = {};
             const int rows = tegra_bpmp_emc_rates(table, sizeof(table) / sizeof(table[0]));
             if (rows > 0) {
-                const auto chipProfile = switch_mmio_map(0x70000800, 0x100);
-                const auto emcProfile = switch_mmio_map(0x7001b000, 0x1000);
+                IOMemoryMap *chipMap = nullptr;
+                IOMemoryMap *emcMap = nullptr;
+                volatile uint8_t *chipProfile = mapTempMmio(0x70000800, 0x100, &chipMap);
+                volatile uint8_t *emcProfile = mapTempMmio(0x7001b000, 0x1000, &emcMap);
                 const uint32_t hidrev = chipProfile ? switch_mmio_read32(chipProfile, 4) : 0;
                 const uint32_t fbio = emcProfile ? switch_mmio_read32(emcProfile, 0x104) : 0;
+                OSSafeReleaseNULL(chipMap);
+                OSSafeReleaseNULL(emcMap);
                 uint8_t sd0 = 0;
                 const uint32_t coreMv =
                     !err && !readByte(kPmic, 0x16, &sd0) ? 600u + static_cast<uint32_t>(sd0 & 0x7fu) * 25u / 2u : 0u;

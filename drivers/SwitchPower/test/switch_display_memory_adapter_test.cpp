@@ -21,6 +21,29 @@ uint64_t mach_absolute_time()
 struct OSObject {};
 
 using IOReturn = int;
+using IOInterruptState = unsigned int;
+
+struct IOSimpleLock {
+    bool held = false;
+    unsigned locks = 0;
+};
+
+IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *lock)
+{
+    if (!lock || lock->held)
+        throw std::runtime_error("simple lock recursion");
+    lock->held = true;
+    ++lock->locks;
+    return 1u;
+}
+
+void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *lock, IOInterruptState state)
+{
+    if (!lock || !lock->held || state != 1u)
+        throw std::runtime_error("simple lock unlock");
+    lock->held = false;
+}
+
 constexpr int kIOReturnSuccess = 0, kIOReturnError = -1;
 constexpr int OS_LOG_DEFAULT = 0;
 
@@ -88,7 +111,10 @@ public:
     Registers mcRegs;
     switch_display::MemoryState memoryState, memoryCommitted;
     switch_display_memory_head memoryPendingHeads[2] = {};
-    uint32_t memorySeq = 0, memoryPendingMask = 0, memoryPendingLock = 0;
+    IOSimpleLock memoryPendingLockStorage;
+    IOSimpleLock *memoryPendingLock = &memoryPendingLockStorage;
+    uint32_t memorySeq = 0, memoryPendingMask = 0;
+    bool memorySignalQueued = false;
     bool memoryQualified = true, memoryDirty = false, memoryDirtyPublished = false, fixed = false;
     uint32_t memoryAppliedKhz = 0;
     unsigned carRate = 0;
@@ -118,13 +144,14 @@ public:
 
     unsigned memoryFloor(unsigned) const;
     void publishMemorySnapshot();
-    void lockMemoryPending();
-    void unlockMemoryPending();
+    IOInterruptState lockMemoryPending();
+    void unlockMemoryPending(IOInterruptState);
     int applyMemoryLocked(const switch_display_memory_head &);
     void drainPendingMemory(unsigned skipHead = 2);
 
     void signalMemory()
     {
+        EXPECT_TRUE(memoryPendingLockStorage.held) << "memorySignal must be kicked while holding memoryPendingLock";
         ++memorySignals;
     }
 
@@ -591,4 +618,36 @@ TEST_F(MemoryAdapter, ReconcilesHigherLiveBootRateWithoutUnnecessaryMove)
     EXPECT_TRUE(requestedRates.empty());
     EXPECT_EQ(emc.cur, 2u);
     EXPECT_EQ(emc.memoryAppliedKhz, 1600000u);
+}
+
+TEST_F(MemoryAdapter, MultiProducerAsyncLowersSerializeSignalAndNeverLoseWakeup)
+{
+    auto head0High = request(1000000000);
+    auto head1High = request(1000000000);
+    head1High.head = 1;
+    ASSERT_EQ(emc.reserveMemory(head0High), 0);
+    ASSERT_EQ(emc.reserveMemory(head1High), 0);
+    emc.governing = true;
+    const unsigned signalsBefore = emc.memorySignals;
+    const unsigned locksBefore = emc.memoryPendingLockStorage.locks;
+
+    auto head0Low = request(312000000);
+    auto head1Low = request(312000000);
+    head1Low.head = 1;
+    ASSERT_EQ(emc.reserveMemory(head0Low), 0);
+    ASSERT_EQ(emc.reserveMemory(head1Low), 0);
+    EXPECT_EQ(emc.memorySignals, signalsBefore + 1u) << "coalesced producers kick memorySignal once under spinlock";
+    EXPECT_EQ(emc.memoryPendingMask, 0x3u);
+    EXPECT_GT(emc.memoryPendingLockStorage.locks, locksBefore);
+
+    emc.drainPendingMemory();
+    EXPECT_TRUE(emc.memoryState.same(head0Low));
+    EXPECT_TRUE(emc.memoryState.same(head1Low));
+    EXPECT_FALSE(emc.memorySignalQueued);
+
+    auto head0Lower = request(200000000);
+    ASSERT_EQ(emc.reserveMemory(head0Lower), 0);
+    EXPECT_EQ(emc.memorySignals, signalsBefore + 2u) << "post-drain update kicks memorySignal again";
+    emc.drainPendingMemory();
+    EXPECT_TRUE(emc.memoryState.same(head0Lower));
 }

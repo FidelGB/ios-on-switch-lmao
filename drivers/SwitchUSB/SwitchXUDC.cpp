@@ -17,7 +17,51 @@ OSDefineMetaClassAndStructors(SwitchXUDC, IOUSBDeviceController) SwitchXUDC *Swi
 
 namespace {
 bool gHostVbus, gLaneReady;  // switchxudc_set_vbus
+IOLock *gRunningLock;
+
+IOLock *runningLock()
+{
+    IOLock *lock = __atomic_load_n(&gRunningLock, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(lock != nullptr, 1))
+        return lock;
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh)
+        panic("SwitchUSB: no memory for SwitchXUDC running lock");
+    IOLock *none = nullptr;
+    if (__atomic_compare_exchange_n(&gRunningLock, &none, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return fresh;
+    IOLockFree(fresh);
+    return none;
+}
 }  // namespace
+
+SwitchXUDC *SwitchXUDC::retainRunning()
+{
+    IOLock *lock = runningLock();
+    IOLockLock(lock);
+    SwitchXUDC *controller = running;
+    if (controller)
+        controller->retain();
+    IOLockUnlock(lock);
+    return controller;
+}
+
+void SwitchXUDC::setRunning(SwitchXUDC *controller)
+{
+    IOLock *lock = runningLock();
+    IOLockLock(lock);
+    running = controller;
+    IOLockUnlock(lock);
+}
+
+void SwitchXUDC::clearRunning(SwitchXUDC *controller)
+{
+    IOLock *lock = runningLock();
+    IOLockLock(lock);
+    if (running == controller)
+        running = nullptr;
+    IOLockUnlock(lock);
+}
 
 // Everything that can fail without side effects on the family happens here, before start().
 bool SwitchXUDC::begin(IOService *provider, char *why, size_t whySize)
@@ -35,7 +79,8 @@ bool SwitchXUDC::begin(IOService *provider, char *why, size_t whySize)
     scratchRuns = IONew(Run, kMaxRuns);
     scratchPieces = IONew(Piece, kMaxPieces);
     scratchIova = IONew(Run, kMaxRuns);
-    if (!loop || !scratchRuns || !scratchPieces || !scratchIova || !ep0Buffer.allocate(kEp0Bytes)) {
+    if (!loop || !scratchRuns || !scratchPieces || !scratchIova || !ep0Buffer.allocate(kEp0Bytes) ||
+        !serialBuf[0].allocate(kSerialBytes) || !serialBuf[1].allocate(kSerialBytes)) {
         snprintf(why, whySize, "out of memory");
         return false;
     }
@@ -61,6 +106,7 @@ bool SwitchXUDC::start(IOService *provider)
     OSSafeReleaseNULL(capability);
     if (!described) {
         IOLog("SwitchUSB: no memory for the SuperSpeed device capability descriptor\n");
+        IOUSBDeviceController::stop(provider);
         return false;
     }
     attachInterrupt();  // sleeps until the GIC is up; panics if the interrupt cannot be had
@@ -69,17 +115,10 @@ bool SwitchXUDC::start(IOService *provider)
         IOLog("SwitchUSB: no timer for re-enumeration: forceReEnumeration stays off the bus\n");
         OSSafeReleaseNULL(busReturn);
     }
-    settleGate = IOCommandGate::commandGate(this);
     settleTimer = IOTimerEventSource::timerEventSource(this, &SwitchXUDC::settleTimerFired);
-    if (settleGate && settleTimer && loop->addEventSource(settleGate) == kIOReturnSuccess &&
-        loop->addEventSource(settleTimer) == kIOReturnSuccess) {
-        hw.setSettleWait(&SwitchXUDC::waitForSettle, this);
-    } else {
-        if (settleGate && settleGate->getWorkLoop() == loop)
-            loop->removeEventSource(settleGate);
+    if (!settleTimer || loop->addEventSource(settleTimer) != kIOReturnSuccess) {
         if (settleTimer && settleTimer->getWorkLoop() == loop)
             loop->removeEventSource(settleTimer);
-        OSSafeReleaseNULL(settleGate);
         OSSafeReleaseNULL(settleTimer);
     }
     readyForHost();  // control request, USB device description defaults, registerService()
@@ -88,35 +127,26 @@ bool SwitchXUDC::start(IOService *provider)
 
 void SwitchXUDC::stop(IOService *provider)
 {
+    clearRunning(this);
+    __atomic_store_n(&stopping, true, __ATOMIC_RELEASE);
     if (loop) {
         loop->runAction(
             [](OSObject *owner, void *, void *, void *, void *) {
                 auto *self = static_cast<SwitchXUDC *>(owner);
-                self->waitForSettling(UINT32_MAX);
                 if (self->interrupt)
                     self->interrupt->disable();
                 if (self->busReturn)
                     (void)self->endReturn();
                 self->setBus(false);
-                self->hw.setSettleWait(nullptr, nullptr);
-                if (self->settleTimer) {
-                    self->settleTimer->cancelTimeout();
-                    self->settleTimerArmed = false;
-                }
-                if (self->settleGate) {
-                    self->settleGate->commandWakeup(&self->settleEvent, false);
-                    self->settleGate->commandWakeup(&self->settleWaiters, false);
-                }
+                self->abortSettles();
                 return kIOReturnSuccess;
             },
             this);
-        if (busReturn)
+        if (busReturn && busReturn->getWorkLoop() == loop)
             loop->removeEventSource(busReturn);
-        if (settleTimer)
+        if (settleTimer && settleTimer->getWorkLoop() == loop)
             loop->removeEventSource(settleTimer);
-        if (settleGate)
-            loop->removeEventSource(settleGate);
-        if (interrupt)
+        if (interrupt && interrupt->getWorkLoop() == loop)
             loop->removeEventSource(interrupt);
     } else {
         if (interrupt)
@@ -124,34 +154,72 @@ void SwitchXUDC::stop(IOService *provider)
         if (busReturn)
             (void)endReturn();
         setBus(false);
-        hw.setSettleWait(nullptr, nullptr);
+        abortSettles();
+    }
+    if (idleHoldCall)
+        thread_call_cancel_wait(idleHoldCall);
+    if (idleHold) {
+        if (IOPMrootDomain *root = getPMRootDomain())
+            root->releasePMAssertion(idleHold);
+        idleHold = 0;
     }
     IOUSBDeviceController::stop(provider);
 }
 
 void SwitchXUDC::free()
 {
+    clearRunning(this);
+    __atomic_store_n(&stopping, true, __ATOMIC_RELEASE);
+    if (idleHoldCall) {
+        thread_call_cancel_wait(idleHoldCall);
+        thread_call_free(idleHoldCall);
+        idleHoldCall = nullptr;
+    }
+    if (idleHold) {
+        if (IOPMrootDomain *root = getPMRootDomain())
+            root->releasePMAssertion(idleHold);
+        idleHold = 0;
+    }
+    if (loop) {
+        if (busReturn && busReturn->getWorkLoop() == loop)
+            loop->removeEventSource(busReturn);
+        if (settleTimer && settleTimer->getWorkLoop() == loop)
+            loop->removeEventSource(settleTimer);
+        if (interrupt && interrupt->getWorkLoop() == loop)
+            loop->removeEventSource(interrupt);
+    }
     OSSafeReleaseNULL(interrupt);
     OSSafeReleaseNULL(busReturn);
     OSSafeReleaseNULL(settleTimer);
-    OSSafeReleaseNULL(settleGate);
     for (Endpoint &ep : endpoints) {
-        ep.serial.release();
         if (ep.queue)
             IODelete(ep.queue, Request, kQueueDepth);
         if (ep.tds)
             IODelete(ep.tds, Tds, 1);
+        if (ep.iso)
+            IODelete(ep.iso, IsocTds, 1);
         ep.queue = nullptr;
         ep.tds = nullptr;
+        ep.iso = nullptr;
     }
-    if (scratchRuns)
+    if (scratchRuns) {
         IODelete(scratchRuns, Run, kMaxRuns);
-    if (scratchPieces)
+        scratchRuns = nullptr;
+    }
+    if (scratchPieces) {
         IODelete(scratchPieces, Piece, kMaxPieces);
-    if (scratchIova)
+        scratchPieces = nullptr;
+    }
+    if (scratchIova) {
         IODelete(scratchIova, Run, kMaxRuns);
+        scratchIova = nullptr;
+    }
+    serialBuf[0].release();
+    serialBuf[1].release();
     ep0Buffer.release();
     pool.release();
+    hw.release();
+    smmu.destroy();
     OSSafeReleaseNULL(loop);
     IOUSBDeviceController::free();
 }
@@ -182,6 +250,8 @@ void SwitchXUDC::goOnBus(bool on)
 // again if the family wants it.
 IOReturn SwitchXUDC::portOwner(bool host)
 {
+    if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE))
+        return kIOReturnAborted;
     if (host == hostOwnsPort)
         return kIOReturnSuccess;
     if (host) {
@@ -202,7 +272,7 @@ extern "C" void switchxudc_set_vbus(bool present, bool laneReady)
 {
     __atomic_store_n(&gHostVbus, present, __ATOMIC_RELEASE);
     __atomic_store_n(&gLaneReady, laneReady, __ATOMIC_RELEASE);
-    SwitchXUDC *controller = __atomic_load_n(&SwitchXUDC::running, __ATOMIC_ACQUIRE);
+    SwitchXUDC *controller = SwitchXUDC::retainRunning();
     if (controller) {
         controller->getWorkLoop()->runAction(
             [](OSObject *owner, void *, void *, void *, void *) {
@@ -210,11 +280,14 @@ extern "C" void switchxudc_set_vbus(bool present, bool laneReady)
                 return kIOReturnSuccess;
             },
             controller);
+        controller->release();
     }
 }
 
 void SwitchXUDC::vbusChanged()
 {
+    if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE))
+        return;
     if (!hostOwnsPort && !asleep && !returning)
         setBus(wantBus && __atomic_load_n(&gHostVbus, __ATOMIC_ACQUIRE) &&
                __atomic_load_n(&gLaneReady, __ATOMIC_ACQUIRE));
@@ -224,13 +297,14 @@ void SwitchXUDC::vbusChanged()
 
 extern "C" void switchxudc_set_host_owns_port(bool host)
 {
-    SwitchXUDC *controller = __atomic_load_n(&SwitchXUDC::running, __ATOMIC_ACQUIRE);
+    SwitchXUDC *controller = SwitchXUDC::retainRunning();
     if (controller) {
         controller->getWorkLoop()->runAction(
             [](OSObject *owner, void *host, void *, void *, void *) {
                 return static_cast<SwitchXUDC *>(owner)->portOwner(host != nullptr);
             },
             controller, host ? controller : nullptr);
+        controller->release();
     }
 }
 
@@ -240,6 +314,8 @@ extern "C" void switchxudc_set_host_owns_port(bool host)
 // back and every fence lifts at once.
 IOReturn SwitchXUDC::systemSleep(bool entering)
 {
+    if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE))
+        return kIOReturnAborted;
     if (entering) {
         if (asleep)
             return kIOReturnSuccess;
@@ -249,8 +325,9 @@ IOReturn SwitchXUDC::systemSleep(bool entering)
         busAfterSleep = wantBus || onBus || returned;
         if (!hostOwnsPort)
             setBus(false);
-        waitForSettling(UINT32_MAX);
-        interrupt->disable();
+        abortSettles();
+        if (interrupt)
+            interrupt->disable();
         return kIOReturnSuccess;
     }
     if (!asleep)
@@ -268,7 +345,8 @@ IOReturn SwitchXUDC::systemSleep(bool entering)
         if (endpoints[dci].iso)
             endpoints[dci].iso->liftFence();
     }
-    interrupt->enable();
+    if (interrupt)
+        interrupt->enable();
     wantBus = busAfterSleep;
     if (hostOwnsPort) {
         wantBus = busAfterSleep;
@@ -280,30 +358,71 @@ IOReturn SwitchXUDC::systemSleep(bool entering)
 
 void switchxudc_sleep(bool entering)
 {
-    SwitchXUDC *controller = __atomic_load_n(&SwitchXUDC::running, __ATOMIC_ACQUIRE);
+    SwitchXUDC *controller = SwitchXUDC::retainRunning();
     if (controller) {
         controller->getWorkLoop()->runAction(
             [](OSObject *owner, void *entering, void *, void *, void *) {
                 return static_cast<SwitchXUDC *>(owner)->systemSleep(entering != nullptr);
             },
             controller, entering ? controller : nullptr);
+        controller->release();
     }
+}
+
+void SwitchXUDC::dropAllAfterDisconnect()
+{
+    ep0CancelNow(kIOReturnAborted);
+    for (uint32_t dci = 2; dci < kMaxDci; ++dci) {
+        Endpoint &ep = endpoints[dci];
+        if (!ep.queue)
+            continue;
+        if (ep.cancelling) {
+            if (ep.cancelIsoch)
+                completeIsocCancelSlice(dci);
+            else
+                completeCancelSlice(dci);
+        }
+        if (ep.count || (ep.tds && ep.tds->busy()) || (ep.iso && ep.iso->busy())) {
+            ep.cancelling = true;
+            ep.cancelIsoch = ep.isoch;
+            ep.cancelHead = ep.head;
+            ep.cancelCount = ep.count;
+            ep.cancelStatus = kIOReturnAborted;
+            ep.head = ep.count = 0;
+            if (ep.cancelIsoch)
+                completeIsocCancelSlice(dci);
+            else
+                completeCancelSlice(dci);
+        }
+    }
+}
+
+void SwitchXUDC::emergencyDisconnect(const char *reason)
+{
+    IOLog("SwitchUSB: XUDC %s: halting controller before releasing DMA memory\n", reason);
+    onBus = false;
+    abortSettles();
+    hw.disconnect();
+    speed = kSpeedNone;
+    suspended = false;
+    setHostPresent(false);
+    dropAllAfterDisconnect();
 }
 
 void SwitchXUDC::setBus(bool on)
 {
-    waitForSettling(UINT32_MAX);
     if (on == onBus)
         return;
-    if (on && (lostToSleep || asleep || !__atomic_load_n(&gHostVbus, __ATOMIC_ACQUIRE) ||
-               !__atomic_load_n(&gLaneReady, __ATOMIC_ACQUIRE)))
+    if (on && (lostToSleep || asleep || __atomic_load_n(&stopping, __ATOMIC_ACQUIRE) ||
+               !__atomic_load_n(&gHostVbus, __ATOMIC_ACQUIRE) || !__atomic_load_n(&gLaneReady, __ATOMIC_ACQUIRE)))
         return;
     if (on) {
-        ep0Cancel(kIOReturnAborted);
-        {
-            const DciOp op(this, 1u);
-            hw.initEndpoint(0, EP_CONTROL, 64, 0);
-            (void)hw.reloadEndpoint(0);
+        abortSettles();
+        ep0CancelNow(kIOReturnAborted);
+        hw.initEndpoint(0, EP_CONTROL, 64, 0);
+        if (hw.startReloadEndpoint(0, dciSettles[0]) == SettleStatus::Pending) {
+            recomputeSettlingMask();
+            armSettleTimer();
         }
         hw.connect();
         hw.setVbus(__atomic_load_n(&gHostVbus, __ATOMIC_ACQUIRE));
@@ -315,10 +434,9 @@ void SwitchXUDC::setBus(bool on)
         return;
     }
     onBus = false;
+    abortSettles();
     hw.disconnect();
-    ep0Cancel(kIOReturnAborted);
-    for (uint32_t dci = 2; dci < kMaxDci; ++dci)
-        cancel(dci, kIOReturnAborted);
+    dropAllAfterDisconnect();
     speed = kSpeedNone;
     suspended = false;
     setHostPresent(false);
@@ -333,10 +451,9 @@ void SwitchXUDC::setBus(bool on)
 void SwitchXUDC::setHostPresent(bool present)
 {
     hostPresent = present;
-    if (idleWanted == present)
+    if (__atomic_exchange_n(&idleWanted, present, __ATOMIC_ACQ_REL) == present)
         return;
-    idleWanted = present;
-    if (idleHoldCall)
+    if (idleHoldCall && !__atomic_load_n(&stopping, __ATOMIC_ACQUIRE))
         thread_call_enter(idleHoldCall);
 }
 
@@ -344,15 +461,22 @@ void SwitchXUDC::applyIdleHold(thread_call_param_t owner, thread_call_param_t)
 {
     auto *self = static_cast<SwitchXUDC *>(owner);
     IOPMrootDomain *root = getPMRootDomain();
-    const bool want = self->idleWanted;
-    if (!root || want == (self->idleHold != 0))
+    if (!root)
         return;
-    if (want) {
-        self->idleHold = root->createPMAssertion(kIOPMDriverAssertionPreventSystemIdleSleepBit,
-                                                 kIOPMDriverAssertionLevelOn, self, "SwitchUSB host attached");
-    } else {
-        root->releasePMAssertion(self->idleHold);
-        self->idleHold = 0;
+    for (;;) {
+        const bool want = __atomic_load_n(&self->idleWanted, __ATOMIC_ACQUIRE) &&
+                          !__atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE);
+        if (want == (self->idleHold != 0))
+            return;
+        if (want) {
+            self->idleHold = root->createPMAssertion(kIOPMDriverAssertionPreventSystemIdleSleepBit,
+                                                     kIOPMDriverAssertionLevelOn, self, "SwitchUSB host attached");
+            if (!self->idleHold)
+                return;
+        } else {
+            root->releasePMAssertion(self->idleHold);
+            self->idleHold = 0;
+        }
     }
 }
 
@@ -393,57 +517,138 @@ void SwitchXUDC::busReturned(OSObject *owner, IOTimerEventSource *)
         self->goOnBus(true);
 }
 
+void SwitchXUDC::armSettleTimer()
+{
+    if (settlingDcis && settleTimer && !settleTimerArmed && !__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) && !asleep) {
+        settleTimerArmed = true;
+        settleTimer->setTimeoutUS(kSettlePollUs);
+    }
+}
+
+void SwitchXUDC::recomputeSettlingMask()
+{
+    uint32_t mask = 0;
+    for (uint32_t d = 0; d < kMaxDci; ++d) {
+        if (dciSettles[d].active())
+            mask |= dciSettles[d].busyMask;
+    }
+    settlingDcis = mask;
+}
+
+void SwitchXUDC::abortSettles()
+{
+    if (settleTimer && settleTimerArmed) {
+        settleTimer->cancelTimeout();
+        settleTimerArmed = false;
+    }
+    for (uint32_t d = 0; d < kMaxDci; ++d) {
+        dciSettles[d].reset();
+        endpoints[d].pendingOp = PendingEpOp::None;
+    }
+    settlingDcis = 0;
+    hasPendingSetup = false;
+    ep0PendingHalt = Ep0PendingHalt::None;
+}
+
+void SwitchXUDC::finishEp0Settle(SettleOp op)
+{
+    if (op == SettleOp::DropQueued && (stage == Stage::DataOut || stage == Stage::StatusOut))
+        stage = Stage::Idle;
+    if (ep0PendingHalt != Ep0PendingHalt::None) {
+        const bool halt = ep0PendingHalt == Ep0PendingHalt::Halt;
+        ep0PendingHalt = Ep0PendingHalt::None;
+        if (hw.startSetHalt(0, halt, dciSettles[0]) == SettleStatus::Pending) {
+            recomputeSettlingMask();
+            armSettleTimer();
+            return;
+        }
+    }
+    if (hasPendingSetup) {
+        uint8_t packet[8];
+        memcpy(packet, pendingSetup, sizeof(packet));
+        const uint16_t seq = pendingSequence;
+        hasPendingSetup = false;
+        deliverSetup(packet, seq, op == SettleOp::DropQueued);
+        return;
+    }
+    ep0Kick();
+}
+
+void SwitchXUDC::finishDciSettle(uint32_t dci, SettleOp op, SettleStatus status)
+{
+    if (dci == 0) {
+        if (op == SettleOp::DropQueued && status == SettleStatus::TimedOut) {
+            emergencyDisconnect("EP0 dropQueued failed to quiesce");
+            return;
+        }
+        finishEp0Settle(op);
+        return;
+    }
+    switch (op) {
+    case SettleOp::DropQueued:
+        if (status == SettleStatus::TimedOut) {
+            emergencyDisconnect("data endpoint dropQueued failed to quiesce");
+            return;
+        }
+        if (endpoints[dci].cancelIsoch)
+            completeIsocCancelSlice(dci);
+        else
+            completeCancelSlice(dci);
+        break;
+    case SettleOp::SetHalt:
+    case SettleOp::HaltAfterBabble:
+        drainSoon();
+        runPendingOp(dci);
+        break;
+    case SettleOp::ResetSequence:
+        if (endpoints[dci].pendingOp != PendingEpOp::None)
+            runPendingOp(dci);
+        else
+            kick(dci);
+        break;
+    case SettleOp::Disable:
+        stopIfNoActiveEndpoints();
+        runPendingOp(dci);
+        break;
+    case SettleOp::Enable:
+        if (status == SettleStatus::TimedOut) {
+            endpoints[dci].active = false;
+            cancelUnqueued(dci, kIOReturnTimeout);
+        } else if (endpoints[dci].pendingOp != PendingEpOp::None) {
+            runPendingOp(dci);
+        } else if (endpoints[dci].active) {
+            kick(dci);
+        }
+        drainSoon();
+        break;
+    case SettleOp::Reload:
+    case SettleOp::ResetEp0:
+    case SettleOp::None:
+        break;
+    }
+}
+
 void SwitchXUDC::settleTimerFired(OSObject *owner, IOTimerEventSource *)
 {
     auto *self = static_cast<SwitchXUDC *>(owner);
     self->settleTimerArmed = false;
-    self->settleGate->commandWakeup(&self->settleEvent, false);
-}
-
-void SwitchXUDC::waitForSettle(void *context, uint32_t mask, uint64_t remainingNs)
-{
-    static_cast<SwitchXUDC *>(context)->sleepForSettle(mask, remainingNs);
-}
-
-void SwitchXUDC::sleepForSettle(uint32_t mask, uint64_t remainingNs)
-{
-    if (!settleGate || !settleTimer || !loop || !loop->inGate())
+    if (__atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE) || self->asleep)
         return;
-    const uint32_t us = static_cast<uint32_t>((remainingNs + 999ULL) / 1000ULL);
-    uint64_t deadline = 0;
-    clock_interval_to_deadline(us ? us : 1u, kMicrosecondScale, &deadline);
-    const uint32_t addedMask = mask & ~settlingDcis;
-    settlingDcis |= addedMask;
-    ++settleWaiters;
-    settleDeferredDrain = true;
-    if (!settleTimerArmed || deadline < settleDeadline) {
-        settleDeadline = deadline;
-        settleTimerArmed = true;
-        settleTimer->wakeAtTime(deadline);
+    for (uint32_t d = 0; d < kMaxDci; ++d) {
+        if (!self->dciSettles[d].active())
+            continue;
+        const SettleOp op = self->dciSettles[d].op;
+        const SettleStatus status = self->hw.advanceSettle(self->dciSettles[d], false);
+        if (status != SettleStatus::Pending) {
+            self->recomputeSettlingMask();
+            self->finishDciSettle(d, op, status);
+        }
     }
-    settleGate->commandSleep(&settleEvent, deadline, THREAD_UNINT);
-    settlingDcis &= ~addedMask;
-    if (addedMask && settleBlockedWaiters)
-        settleGate->commandWakeup(&settleWaiters, false);
-    if (--settleWaiters == 0 && settleTimerArmed) {
-        settleTimer->cancelTimeout();
-        settleTimerArmed = false;
-    }
-    if (addedMask && settleDeferredDrain && !settlingDcis) {
-        settleDeferredDrain = false;
-        drainSoon();
-    }
-}
-
-void SwitchXUDC::waitForSettling(uint32_t mask)
-{
-    if (!settleGate || !loop || !loop->inGate())
-        return;
-    while (settlingDcis & mask) {
-        ++settleBlockedWaiters;
-        settleGate->commandSleep(&settleWaiters, THREAD_UNINT);
-        --settleBlockedWaiters;
-    }
+    self->recomputeSettlingMask();
+    if (self->settlingDcis)
+        self->armSettleTimer();
+    else
+        self->drainSoon();
 }
 
 // Registration: SwitchXUDC's metaclass needs the loaded original family, so its static initializer is staged
@@ -499,7 +704,7 @@ bool switchxudc_start(IOService *provider, char *why, size_t whySize)
         snprintf(why, whySize, "IOUSBDeviceController::start failed");
         return false;
     }
-    __atomic_store_n(&SwitchXUDC::running, controller, __ATOMIC_RELEASE);
+    SwitchXUDC::setRunning(controller);
     controller->release();  // the registry holds it
     return true;
 }

@@ -856,6 +856,37 @@ TEST_F(SwitchUsbHostRole, ChargerDetectAndOc)
     EXPECT_EQ(oc_map_host(0xffff), 0xffffu);
 }
 
+TEST(SwitchUsbHostShadow, RejectsUnalignedAndCrossSet64BitAccess)
+{
+    constexpr uint64_t kCap = 0x100000ULL;
+    constexpr uint32_t kRuntime = 0x1000u;
+    constexpr uint64_t kSet0 = kCap + kRuntime + 0x20u;
+    constexpr uint64_t kSet1 = kSet0 + 32u;
+    constexpr uint64_t kSet2 = kSet0 + 64u;
+    uint32_t set = 0;
+    uint32_t word = 0;
+
+    // Hardware interrupter 0 and out-of-range interrupter 3 are never shadowed.
+    EXPECT_EQ(shadow_slot(kSet0, kCap, kRuntime, 1u, 3u, 4u, &set, &word), 0);
+    EXPECT_EQ(shadow_slot(kSet0 + 96u, kCap, kRuntime, 1u, 3u, 4u, &set, &word), 0);
+
+    // 32-bit at +28 (last dword of set 2) is in bounds; 64-bit at +28 would cross past shadow[2][7] and is rejected.
+    EXPECT_EQ(shadow_slot(kSet2 + 28u, kCap, kRuntime, 1u, 3u, 4u, &set, &word), 1);
+    EXPECT_EQ(set, 2u);
+    EXPECT_EQ(word, 7u);
+    EXPECT_EQ(shadow_slot(kSet2 + 28u, kCap, kRuntime, 1u, 3u, 8u, &set, &word), 0);
+    EXPECT_EQ(shadow_slot(kSet1 + 28u, kCap, kRuntime, 1u, 3u, 8u, &set, &word), 0);
+
+    // 64-bit at +24 (ERDP) fits within the 32-byte set.
+    EXPECT_EQ(shadow_slot(kSet2 + 24u, kCap, kRuntime, 1u, 3u, 8u, &set, &word), 1);
+    EXPECT_EQ(set, 2u);
+    EXPECT_EQ(word, 6u);
+
+    // Unaligned accesses are rejected.
+    EXPECT_EQ(shadow_slot(kSet1 + 2u, kCap, kRuntime, 1u, 3u, 4u, &set, &word), 0);
+    EXPECT_EQ(shadow_slot(kSet1 + 6u, kCap, kRuntime, 1u, 3u, 8u, &set, &word), 0);
+}
+
 }  // namespace
 
 // bm92t_system_reset_auto(false): only a plugged controller, and only one left as DFP, in DisplayPort mode or after a

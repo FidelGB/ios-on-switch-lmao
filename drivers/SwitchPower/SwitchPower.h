@@ -119,8 +119,9 @@ int switch_sensors_wait_ready(unsigned int wait_ms, char *why, unsigned long len
 // A source changed state (SwitchThermal's and SwitchBattery's readings, a HID service hooked, a sensor's first read by
 // thermalmonitord): wakes the wait above. Any thread context, cheap.
 void switch_sensors_note(void);
-// After SC7 (SwitchSuspend's wake, thread context): SOC_THERM programmed again (SC7 resets it); its six sources fail
-// their reads until then. A no-op when SOC_THERM never came up.
+// Before and after SC7 (SwitchSuspend's sleep/wake, thread context): suspend marks SOC_THERM unavailable and drains
+// in-flight MMIO readers; resume programs SOC_THERM again (SC7 resets it). No-ops when SOC_THERM never came up.
+void switch_sensors_suspend(void);
 void switch_sensors_resume(void);
 
 // PMIC services (SwitchPMIC.cpp): logs the CPU/EMC clock line, turns on the Wi-Fi/Bluetooth module's 32 kHz sleep

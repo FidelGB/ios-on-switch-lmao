@@ -20,7 +20,7 @@ IOReturn SwitchXUDC::isocIo(uint32_t dci, _IOUSBDeviceIORequestTag *request)
                        static_cast<unsigned>(get<int32_t>(request, kReqEndpoint)), kIsocFrames);
         return kIOReturnNoResources;
     }
-    if (ep.count == kQueueDepth)
+    if (ep.count + ep.cancelCount == kQueueDepth)
         return kIOReturnNoResources;
     uint32_t total = 0;
     for (uint32_t i = 0; i < count; ++i)
@@ -39,8 +39,8 @@ void SwitchXUDC::kickIsoc(uint32_t dci)
     bool queued = false;
     bool waiting = false;
     HeldTrb held = {};
-    while (ep.active && !ep.iso->fenced() && !(settlingDcis & (1u << dci)) && ep.iso->onRing() < ep.count &&
-           ep.iso->onRing() < kIsocRequests) {
+    while (ep.active && !ep.cancelling && !ep.iso->fenced() && !(settlingDcis & (1u << dci)) &&
+           ep.iso->onRing() < ep.count && ep.iso->onRing() < kIsocRequests) {
         HeldTrb last = {};
         const Admit a = admitIsoc(dci, ep.queue[(ep.head + ep.iso->onRing()) % kQueueDepth], &last);
         if (a == Admit::Queued) {
@@ -96,7 +96,7 @@ SwitchXUDC::Admit SwitchXUDC::admitIsoc(uint32_t dci, Request &r, HeldTrb *last)
     if (!planFrames())
         return Admit::Failed;
     if (bouncedBytes >= kRemapWorthBytes && !r.iovaPages && smmu.attached() && remapHelps(runs, viewCount) &&
-        remap(r, runCount)) {
+        remap(r, runCount, out)) {
         runs = viewOf(r, runCount, &viewCount);
         if (!planFrames())
             return Admit::Failed;
@@ -265,14 +265,11 @@ void SwitchXUDC::finishIsoc(_IOUSBDeviceIORequestTag *request, IOReturn status)
     completeEndpointIO(request);
 }
 
-// As cancel(): everything off the ring and out of the queue before any completion runs, the ring fenced until the
-// event ring holds nothing for it.
-void SwitchXUDC::cancelIsoc(uint32_t dci, IOReturn status)
+void SwitchXUDC::completeIsocCancelSlice(uint32_t dci)
 {
     Endpoint &ep = endpoints[dci];
-    DciOp op(this, 1u << dci);
-    if (ep.iso->busy())
-        hw.dropQueued(dci);
+    if (!ep.cancelling)
+        return;
     for (uint32_t k = 0; k < ep.iso->onRing(); ++k) {
         const IsocTds::Request &q = ep.iso->request(k);
         for (uint32_t i = 0; i < q.frames; ++i) {
@@ -283,18 +280,58 @@ void SwitchXUDC::cancelIsoc(uint32_t dci, IOReturn status)
     }
 
     _IOUSBDeviceIORequestTag *pending[kQueueDepth];
-    const uint32_t count = ep.count;
+    const uint32_t count = ep.cancelCount;
+    const IOReturn status = ep.cancelStatus;
     for (uint32_t i = 0; i < count; ++i) {
-        Request &r = ep.queue[(ep.head + i) % kQueueDepth];
+        Request &r = ep.queue[(ep.cancelHead + i) % kQueueDepth];
         releaseMemory(r);
         pending[i] = r.tag;
     }
-    ep.head = ep.count = 0;
+    ep.cancelling = false;
+    ep.cancelHead = ep.cancelCount = 0;
     if (ep.iso->cancel() && !draining && !hw.eventPending())
         ep.iso->liftFence();
-    op.end();
     drainSoon();
     for (uint32_t i = 0; i < count; ++i)
         finishIsoc(pending[i], status);
     kickWaiting();
+    if (onBus) {
+        if (ep.pendingOp != PendingEpOp::None)
+            runPendingOp(dci);
+        else if (ep.active && ep.count)
+            kickIsoc(dci);
+    }
+}
+
+// As cancel(): everything off the ring and out of the queue before any completion runs, the ring fenced until the
+// event ring holds nothing for it.
+void SwitchXUDC::cancelIsoc(uint32_t dci, IOReturn status)
+{
+    Endpoint &ep = endpoints[dci];
+    if (ep.cancelling) {
+        cancelUnqueued(dci, status);
+        return;
+    }
+    const bool busy = ep.iso->busy();
+    ep.cancelling = true;
+    ep.cancelIsoch = true;
+    ep.cancelHead = ep.head;
+    ep.cancelCount = ep.count;
+    ep.cancelStatus = status;
+    ep.head = (ep.head + ep.count) % kQueueDepth;
+    ep.count = 0;
+    if (busy) {
+        const SettleStatus st = hw.startDropQueued(dci, dciSettles[dci]);
+        if (st == SettleStatus::Pending) {
+            recomputeSettlingMask();
+            armSettleTimer();
+            return;
+        }
+        recomputeSettlingMask();
+        if (st == SettleStatus::TimedOut) {
+            emergencyDisconnect("isochronous endpoint dropQueued failed to quiesce");
+            return;
+        }
+    }
+    completeIsocCancelSlice(dci);
 }

@@ -30,6 +30,8 @@ struct FakePdHardware {
     bool boostOn = false;
     int boostEnables = 0;
     int boostDisables = 0;
+    int altStops = 0;
+    int altLeaves = 0;
     IOService nub;
 };
 
@@ -182,14 +184,26 @@ bool switch_pd_alt_partner_is_usb_host()
     return false;
 }
 
-void switch_pd_alt_leave()
+void switch_pd_alt_set_usb_host_callback(void (*)(IOService *))
 {}
+
+void switch_pd_alt_leave()
+{
+    if (gHw)
+        ++gHw->altLeaves;
+}
 
 void switch_pd_alt_sleep()
 {}
 
 void switch_pd_alt_resume()
 {}
+
+void switch_pd_alt_stop()
+{
+    if (gHw)
+        ++gHw->altStops;
+}
 
 namespace {
 
@@ -403,6 +417,95 @@ TEST_F(SwitchPdNonblockingTest, StartupSystemResetUsesTimerNotSleep)
     EXPECT_EQ(hw.vendor & switchpd::VENDOR_CONFIG_OCP_DISABLE, 0u) << "OCP re-enabled after startup reset timer";
     EXPECT_EQ(hw.config2 & (switchpd::CONFIG2_PR_SWAP_MASK | switchpd::CONFIG2_DR_SWAP_MASK),
               switchpd::CONFIG2_PR_SWAP_ACCEPT_SRC_REJECT_SNK | switchpd::CONFIG2_DR_SWAP_ALWAYS_ACCEPT);
+}
+
+TEST_F(SwitchPdNonblockingTest, RemoveListenerStopsNotificationsAndSnapshotsSafely)
+{
+    startController(true);
+    int firstCalls = 0;
+    int secondCalls = 0;
+
+    struct SelfRemoving {
+        SwitchPD *pd;
+        int *calls;
+        void (*fn)(void *, const SwitchPDState *);
+        bool removeOnCall;
+    };
+
+    const auto firstFn = [](void *ctx, const SwitchPDState *) {
+        auto *self = static_cast<SelfRemoving *>(ctx);
+        ++*self->calls;
+        if (self->removeOnCall)
+            self->pd->removeListener({self->fn, self});
+    };
+    SelfRemoving firstCtx{pd, &firstCalls, firstFn, false};
+    const auto secondFn = [](void *ctx, const SwitchPDState *) {
+        ++*static_cast<int *>(ctx);
+    };
+    ASSERT_EQ(pd->addListener({firstFn, &firstCtx}), kIOReturnSuccess);
+    ASSERT_EQ(pd->addListener({secondFn, &secondCalls}), kIOReturnSuccess);
+    ASSERT_EQ(firstCalls, 1);
+    ASSERT_EQ(secondCalls, 1);
+    firstCtx.removeOnCall = true;
+
+    hw.status1 = 0x1280;
+    hw.status2 = 0x2000;
+    hw.alert = SWITCH_PD_ALERT_PLUGPULL;
+    deliverAlerts();
+    EXPECT_EQ(firstCalls, 2);
+    EXPECT_EQ(secondCalls, 2) << "second listener must still run when first removes itself mid-dispatch";
+
+    hw.status1 = 0;
+    hw.status2 = 0;
+    hw.alert = SWITCH_PD_ALERT_PLUGPULL;
+    deliverAlerts();
+    EXPECT_EQ(firstCalls, 2) << "removed listener must not receive later notifications";
+    EXPECT_EQ(secondCalls, 3);
+}
+
+TEST_F(SwitchPdNonblockingTest, DoubleLeaveRestoresHardwareOnce)
+{
+    startController(true);
+    hw.status1 = 0x1280;
+    hw.status2 = 0x2000;
+    hw.alert = SWITCH_PD_ALERT_PLUGPULL;
+    deliverAlerts();
+    ASSERT_TRUE(hw.boostOn);
+    const int disablesBefore = hw.boostDisables;
+    const int altLeavesBefore = hw.altLeaves;
+
+    pd->shutdown();
+    pd->shutdown();
+    EXPECT_FALSE(hw.boostOn);
+    EXPECT_EQ(hw.boostDisables, disablesBefore + 1);
+    EXPECT_EQ(hw.altLeaves, altLeavesBefore + 1);
+}
+
+TEST_F(SwitchPdNonblockingTest, StopDisablesAlertCancelsTimersAndStopsAltMode)
+{
+    startController(true);
+    hw.status1 = 0x1280;
+    hw.status2 = 0x2000;
+    hw.alert = SWITCH_PD_ALERT_PLUGPULL;
+    deliverAlerts();
+    ASSERT_EQ(hw.gpioOutputs[switchpd::kSourceRailGpio], 1);
+    ASSERT_EQ(hw.gpioOutputs[switchpd::kVconnGpio], 0);
+
+    IOWorkLoop *wl = pd->getWorkLoop();
+    wl->retain();
+    pd->stop(nullptr);
+    EXPECT_EQ(hw.altStops, 1);
+    EXPECT_FALSE(alertEnabled());
+    EXPECT_GE(wl->removedSources, 4);
+    EXPECT_FALSE(hw.boostOn);
+    EXPECT_EQ(hw.gpioOutputs[switchpd::kSourceRailGpio], 0);
+    EXPECT_EQ(hw.gpioOutputs[switchpd::kVconnGpio], 0);
+
+    advanceMs(switchpd::kRailRampMS + 5);
+    EXPECT_EQ(hw.gpioOutputs[switchpd::kVconnGpio], 0) << "stopped controller timers must stay canceled";
+    pd->release();
+    pd = nullptr;
+    wl->release();
 }
 
 }  // namespace

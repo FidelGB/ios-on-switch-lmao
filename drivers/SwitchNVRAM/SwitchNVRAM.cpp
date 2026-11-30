@@ -15,18 +15,20 @@
 // since boot; then Lockdown Mode, which the kernel read before, is read again. Userland sees the saved NVRAM from its
 // first read. A missing or unusable file means an empty NVRAM and one log line.
 //
-// Writes. sync() runs under IODTNVRAM's locks: it copies the bank and, when it becomes dirty, arms a 2 s timer;
-// it never waits for I/O. The timer writes the bank to the slot that does not hold the current one and fsyncs it, so
-// a burst of syncs is one write, and a bank whose variables did not change (only IODTNVRAM's generation) is not
-// written at all. switch_nvram_flush() writes at once and waits: this driver calls it on system sleep
-// (kIOMessageSystemWillSleep) and on shutdown or restart (kIOMessageSystemPagingOff, the last message before the file
-// systems are unmounted; IOPMrootDomain's PESyncNVRAM comes after the unmount). Each flush first has IODTNVRAM commit
-// the variables set without a sync, as that PESyncNVRAM does on a board with flash.
+// Writes. sync() runs under IODTNVRAM's locks: it snapshots the bank into the double-buffered committed image and, when
+// idle, arms a delayed thread call; it never waits for I/O. The thread call writes the bank to the alternating slot and
+// fsyncs it, so a burst of syncs coalesces and a bank whose variables did not change (only IODTNVRAM's generation) is
+// not written. switch_nvram_flush() writes synchronously from thread context (used by SwitchSuspend before SC7 while
+// the SD card is still up). System sleep (kIOMessageSystemWillSleep) offloads the durable flush off IOPMrootDomain's PM
+// workloop onto powerCall and acknowledges asynchronously via acknowledgeSleepWakeNotification(); shutdown/restart
+// (kIOMessageSystemPagingOff) runs on the reboot_kernel thread before vfs_unmountall() and flushes synchronously
+// because platformHaltRestartApplier does not support async acknowledgements.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/IONVRAM.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/nvram/IONVRAMController.h>
+#include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -51,12 +53,22 @@ extern "C" void lockdown_mode_nvram_restored(void);
 namespace {
 const char kPath[] = "/private/var/Switch/nvram.bin";
 constexpr uint32_t kWriteDelayMs = 10000;
+constexpr unsigned long kSleepAckWaitUs = 10UL * 1000UL * 1000UL;
 // The apple_nvram_header (CHRP header, adler32, generation): what changes on every IODTNVRAM sync even when no
 // variable did. The variables follow it.
 constexpr uint32_t kBankHeader = 32;
 // Variables iBoot acts on for one boot and then deletes. No iBoot deletes them here, so restored they would apply to
 // every later boot (darkboot: the next boot with the display dark).
 const char *const kNotRestored[] = {"darkboot", nullptr};
+
+enum class WriteState : uint8_t {
+    Idle,
+    Armed,
+    Flushing,
+    FlushingDirty,
+    Suspended,
+    Stopped,
+};
 
 struct PayloadDigest {
     uint32_t crc = 0;
@@ -91,35 +103,44 @@ static SwitchNVRAM *gSwitchNVRAM;
 class SwitchNVRAM : public IONVRAMController {
     // NOLINTNEXTLINE(misc-explicit-constructor): IOKit's structors macro declares the metaclass constructor
     OSDeclareDefaultStructors(SwitchNVRAM) uint32_t bankSize = 0, bankCount = 0, current = 0, stride = 0;
-    // banks: live bank(s) IODTNVRAM reads/writes. slot: flush buffer (32-byte header + bank snapshot + padding).
-    uint8_t *banks = nullptr, *slot = nullptr;
-    IOLock *lock = nullptr;       // banks, current, and state flags below; never held across I/O
+    // banks: live bank(s) IODTNVRAM reads/writes. committed: last complete bank copied at sync().
+    // slot: flush buffer (32-byte header + bank snapshot + padding).
+    uint8_t *banks = nullptr, *committed = nullptr, *slot = nullptr;
+    IOLock *lock = nullptr;       // banks, committed, current, and state machine; never held across I/O
     IOLock *writeLock = nullptr;  // one writer at a time, across file I/O and slot; taken before lock
     thread_call_t writeCall = nullptr;
+    thread_call_t powerCall = nullptr;
     IODTNVRAM *nvram = nullptr;
     IONotifier *power = nullptr;
     PayloadDigest savedDigest;  // variables payload of the file's current slot (writeLock)
     uint64_t sequence = 0;      // the current slot's (writeLock)
     unsigned currentSlot = 1;   // so that the first write goes to slot 0 (writeLock)
     bool hasSaved = false;      // savedDigest matches a persisted slot (writeLock)
-    bool bankComplete = true;   // false between eraseBank() and sync()
-    bool dirty = false;         // live bank is newer than the file
-    bool armed = false;         // writeCall is pending
-    bool flushing = false;      // synchronous flush in progress: sync() must not re-arm writeCall
-    bool mounted = false;       // Data is mounted: writes can start
-    bool stopped = false;       // shutting down: syncs stay in RAM
-    bool writeFailed = false;   // a failed write is logged once until one succeeds (writeLock)
+    WriteState state = WriteState::Idle;
+    bool dirty = false;          // committed bank is newer than the file
+    bool mounted = false;        // Data is mounted: writes can start
+    bool stopRequested = false;  // stop() or paging-off requested: transition to Stopped once active flush finishes
+    bool sleepFlushPending = false;
+    bool hasPendingPowerAck = false;
+    void *pendingPowerAck = nullptr;
+    bool writeFailed = false;  // a failed write is logged once until one succeeds (writeLock)
 
     bool loadChosenImage();
+    void quiesce();
+    void releaseResources();
     void armLocked();
+    void scheduleSleepFlush(void *argument, vm_size_t size);
+    void resumeFromSleep();
     int writeOut(bool durable, bool allowStopped);
     int writeSlot(unsigned index, bool durable);
     static void writeTimer(thread_call_param_t self, thread_call_param_t);
+    static void powerWorker(thread_call_param_t self, thread_call_param_t);
     static void restoreThread(void *parameter, wait_result_t);
-    static IOReturn powerMessage(void *target, void *, UInt32 type, IOService *, void *, vm_size_t);
+    static IOReturn powerMessage(void *target, void *, UInt32 type, IOService *, void *argument, vm_size_t size);
 
 public:
     bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
     void free() override;
     void sync() override;
     IOReturn select(uint32_t bank) override;
@@ -154,31 +175,22 @@ OSDefineMetaClassAndStructors(SwitchNVRAM, IONVRAMController)
     return ok;
 }
 
-bool SwitchNVRAM::start(IOService *provider)
-{
-    if (!IONVRAMController::start(provider))
-        return false;
-    if (!loadChosenImage()) {
-        IOLog("SwitchNVRAM: /chosen has no usable nvram-bank-size/count\n");
-        return false;
-    }
-    stride = switch_nvram_store_stride(bankSize);
-    slot = IONewZeroData(uint8_t, stride);
-    lock = IOLockAlloc();
-    writeLock = IOLockAlloc();
-    writeCall = thread_call_allocate_with_options(writeTimer, this, THREAD_CALL_PRIORITY_LOW, 0);
-    if (!slot || !lock || !writeLock || !writeCall) {
-        IOLog("SwitchNVRAM: out of memory\n");
-        return false;
-    }
-    return true;
-}
-
-void SwitchNVRAM::free()
+void SwitchNVRAM::releaseResources()
 {
     if (power) {
         power->remove();
         power = nullptr;
+    }
+    if (powerCall) {
+        thread_call_cancel_wait(powerCall);
+        thread_call_free(powerCall);
+        powerCall = nullptr;
+    }
+    if (hasPendingPowerAck) {
+        void *const ackRef = pendingPowerAck;
+        hasPendingPowerAck = false;
+        pendingPowerAck = nullptr;
+        acknowledgeSleepWakeNotification(ackRef);
     }
     if (writeCall) {
         thread_call_cancel_wait(writeCall);
@@ -195,19 +207,86 @@ void SwitchNVRAM::free()
         writeLock = nullptr;
     }
     if (banks) {
-        IODeleteData(banks, uint8_t, bankSize *bankCount);
+        IODeleteData(banks, uint8_t, static_cast<size_t>(bankSize) * bankCount);
         banks = nullptr;
+    }
+    if (committed) {
+        IODeleteData(committed, uint8_t, bankSize);
+        committed = nullptr;
     }
     if (slot) {
         IODeleteData(slot, uint8_t, stride);
         slot = nullptr;
     }
+}
+
+bool SwitchNVRAM::start(IOService *provider)
+{
+    if (!IONVRAMController::start(provider))
+        return false;
+    if (!loadChosenImage()) {
+        IOLog("SwitchNVRAM: /chosen has no usable nvram-bank-size/count\n");
+        releaseResources();
+        IONVRAMController::stop(provider);
+        return false;
+    }
+    stride = switch_nvram_store_stride(bankSize);
+    committed = IONewZeroData(uint8_t, bankSize);
+    slot = IONewZeroData(uint8_t, stride);
+    lock = IOLockAlloc();
+    writeLock = IOLockAlloc();
+    writeCall = thread_call_allocate_with_options(writeTimer, this, THREAD_CALL_PRIORITY_LOW, THREAD_CALL_OPTIONS_ONCE);
+    powerCall =
+        thread_call_allocate_with_options(powerWorker, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+    if (!committed || !slot || !lock || !writeLock || !writeCall || !powerCall) {
+        IOLog("SwitchNVRAM: out of memory\n");
+        releaseResources();
+        IONVRAMController::stop(provider);
+        return false;
+    }
+    memcpy(committed, banks + static_cast<size_t>(current) * bankSize, bankSize);
+    return true;
+}
+
+void SwitchNVRAM::quiesce()
+{
+    // NOLINTNEXTLINE(misc-const-correctness): atomic CAS expects a non-const pointer matching gSwitchNVRAM
+    SwitchNVRAM *expected = this;
+    __atomic_compare_exchange_n(&gSwitchNVRAM, &expected, nullptr, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    if (power) {
+        power->remove();
+        power = nullptr;
+    }
+    if (lock) {
+        IOLockLock(lock);
+        stopRequested = true;
+        sleepFlushPending = false;
+        while (state == WriteState::Flushing || state == WriteState::FlushingDirty)
+            IOLockSleep(lock, &state, THREAD_UNINT);
+        state = WriteState::Stopped;
+        IOLockWakeup(lock, &state, false);
+        IOLockUnlock(lock);
+    }
+    releaseResources();
+}
+
+void SwitchNVRAM::stop(IOService *provider)
+{
+    quiesce();
+    IONVRAMController::stop(provider);
+}
+
+void SwitchNVRAM::free()
+{
+    quiesce();
     IONVRAMController::free();
 }
 
 // IODTNVRAM calls select/erase/read/write/sync with its controller lock held.
 IOReturn SwitchNVRAM::select(uint32_t bank)
 {
+    if (!lock || !banks)
+        return kIOReturnNotReady;
     if (bank >= bankCount)
         return kIOReturnBadArgument;
     IOLockLock(lock);
@@ -218,8 +297,9 @@ IOReturn SwitchNVRAM::select(uint32_t bank)
 
 IOReturn SwitchNVRAM::eraseBank()
 {
+    if (!lock || !banks)
+        return kIOReturnNotReady;
     IOLockLock(lock);
-    bankComplete = false;
     bzero(banks + static_cast<size_t>(current) * bankSize, bankSize);
     IOLockUnlock(lock);
     return kIOReturnSuccess;
@@ -227,6 +307,8 @@ IOReturn SwitchNVRAM::eraseBank()
 
 IOReturn SwitchNVRAM::read(IOByteCount offset, UInt8 *buffer, IOByteCount length)
 {
+    if (!lock || !banks)
+        return kIOReturnNotReady;
     if (!buffer || offset > bankSize || length > bankSize - offset)
         return kIOReturnBadArgument;
     IOLockLock(lock);
@@ -237,6 +319,8 @@ IOReturn SwitchNVRAM::read(IOByteCount offset, UInt8 *buffer, IOByteCount length
 
 IOReturn SwitchNVRAM::write(IOByteCount offset, UInt8 *buffer, IOByteCount length)
 {
+    if (!lock || !banks)
+        return kIOReturnNotReady;
     if (!buffer || offset > bankSize || length > bankSize - offset)
         return kIOReturnBadArgument;
     IOLockLock(lock);
@@ -249,19 +333,35 @@ IOReturn SwitchNVRAM::write(IOByteCount offset, UInt8 *buffer, IOByteCount lengt
 // commit again, with the saved variables added).
 void SwitchNVRAM::sync()
 {
+    if (!lock || !banks || !committed)
+        return;
     IOLockLock(lock);
-    bankComplete = true;
+    memcpy(committed, banks + static_cast<size_t>(current) * bankSize, bankSize);
     dirty = true;
-    IOLockWakeup(lock, &bankComplete, false);
-    armLocked();
+    switch (state) {
+    case WriteState::Stopped:
+        break;
+    case WriteState::Flushing:
+        state = WriteState::FlushingDirty;
+        break;
+    case WriteState::FlushingDirty:
+    case WriteState::Armed:
+        break;
+    case WriteState::Idle:
+    case WriteState::Suspended:
+        if (mounted && !stopRequested)
+            armLocked();
+        break;
+    }
     IOLockUnlock(lock);
 }
 
 void SwitchNVRAM::armLocked()
 {
-    if (!mounted || stopped || flushing || armed)
+    if (!mounted || stopRequested || !writeCall || state == WriteState::Stopped || state == WriteState::Flushing ||
+        state == WriteState::FlushingDirty || state == WriteState::Armed)
         return;
-    armed = true;
+    state = WriteState::Armed;
     uint64_t deadline = 0;
     clock_interval_to_deadline(kWriteDelayMs, kMillisecondScale, &deadline);
     thread_call_enter_delayed(writeCall, deadline);
@@ -269,24 +369,74 @@ void SwitchNVRAM::armLocked()
 
 void SwitchNVRAM::writeTimer(thread_call_param_t self, thread_call_param_t)
 {
-    SwitchNVRAM *controller = static_cast<SwitchNVRAM *>(self);
+    auto *controller = static_cast<SwitchNVRAM *>(self);
     IOLockLock(controller->lock);
-    controller->armed = false;
+    if (controller->state != WriteState::Armed || !controller->mounted || controller->stopRequested) {
+        IOLockUnlock(controller->lock);
+        return;
+    }
+    controller->state = WriteState::Flushing;
     IOLockUnlock(controller->lock);
-    (void)controller->writeOut(false, false);
+
+    for (;;) {
+        const int err = controller->writeOut(false, false);
+        IOLockLock(controller->lock);
+        if (!controller->stopRequested && controller->state == WriteState::FlushingDirty && err == 0) {
+            controller->state = WriteState::Flushing;
+            IOLockUnlock(controller->lock);
+            continue;
+        }
+        if (controller->stopRequested) {
+            controller->state = WriteState::Stopped;
+        } else if (controller->state == WriteState::Flushing || controller->state == WriteState::FlushingDirty) {
+            controller->state = WriteState::Idle;
+        }
+        IOLockWakeup(controller->lock, &controller->state, false);
+        IOLockUnlock(controller->lock);
+        return;
+    }
 }
 
-// Writes the live bank to the alternating slot, then fsyncs. A failure leaves dirty set for the next sync or flush.
+void SwitchNVRAM::powerWorker(thread_call_param_t self, thread_call_param_t)
+{
+    auto *controller = static_cast<SwitchNVRAM *>(self);
+    for (;;) {
+        IOLockLock(controller->lock);
+        const bool run = controller->sleepFlushPending;
+        controller->sleepFlushPending = false;
+        const bool hasAck = controller->hasPendingPowerAck;
+        void *const ackRef = controller->pendingPowerAck;
+        controller->hasPendingPowerAck = false;
+        controller->pendingPowerAck = nullptr;
+        IOLockUnlock(controller->lock);
+        if (!run && !hasAck)
+            return;
+        if (run) {
+            const int err = controller->flush(false);
+            if (err == 0) {
+                IOLockLock(controller->lock);
+                if (controller->state == WriteState::Idle && !controller->dirty && !controller->stopRequested)
+                    controller->state = WriteState::Suspended;
+                IOLockUnlock(controller->lock);
+            }
+        }
+        if (hasAck)
+            acknowledgeSleepWakeNotification(ackRef);
+    }
+}
+
+// Writes the last complete committed bank to the alternating slot, then fsyncs. A failure leaves dirty set for the
+// next sync or flush.
 int SwitchNVRAM::writeOut(bool durable, bool allowStopped)
 {
     IOLockLock(writeLock);
     IOLockLock(lock);
-    while (dirty && mounted && (allowStopped || !stopped) && !bankComplete)
-        IOLockSleep(lock, &bankComplete, THREAD_UNINT);
-    const bool write = dirty && mounted && (allowStopped || !stopped);
+    const bool write = dirty && mounted && (allowStopped || (state != WriteState::Stopped && !stopRequested));
     if (write) {
-        memcpy(slot + SWITCH_NVRAM_STORE_HEADER, banks + static_cast<size_t>(current) * bankSize, bankSize);
+        memcpy(slot + SWITCH_NVRAM_STORE_HEADER, committed, bankSize);
         dirty = false;
+        if (state == WriteState::FlushingDirty)
+            state = WriteState::Flushing;
     }
     IOLockUnlock(lock);
     int error = 0;
@@ -401,7 +551,7 @@ uint32_t SwitchNVRAM::dataMounted()
         armLocked();
     }
     IOLockUnlock(lock);
-    power = registerPrioritySleepWakeInterest(powerMessage, this);
+    power = getPMRootDomain() ? registerPrioritySleepWakeInterest(powerMessage, this) : nullptr;
     if (!power)
         IOLog("SwitchNVRAM: no sleep/shutdown notifications; NVRAM is saved on syncs only\n");
     if (recommit)
@@ -436,19 +586,20 @@ void SwitchNVRAM::restoreThread(void *parameter, wait_result_t)
 
 uint32_t SwitchNVRAM::restoreFromData()
 {
-    if (!gSwitchNVRAM)
+    SwitchNVRAM *controller = __atomic_load_n(&gSwitchNVRAM, __ATOMIC_ACQUIRE);
+    if (!controller)
         return 0;
-    Restore restore = {gSwitchNVRAM, 0, false};
+    Restore restore = {controller, 0, false};
     thread_t thread = THREAD_NULL;
     if (kernel_thread_start(restoreThread, &restore, &thread) != KERN_SUCCESS) {
         IOLog("SwitchNVRAM: no restore thread; NVRAM not restored or saved\n");
         return 0;
     }
     thread_deallocate(thread);
-    IOLockLock(gSwitchNVRAM->lock);
+    IOLockLock(controller->lock);
     while (!restore.done)
-        IOLockSleep(gSwitchNVRAM->lock, &restore, THREAD_UNINT);
-    IOLockUnlock(gSwitchNVRAM->lock);
+        IOLockSleep(controller->lock, &restore, THREAD_UNINT);
+    IOLockUnlock(controller->lock);
     return restore.added;
 }
 
@@ -456,32 +607,97 @@ uint32_t SwitchNVRAM::restoreFromData()
 // keeps every later sync in RAM, since the file systems are about to be unmounted.
 int SwitchNVRAM::flush(bool final)
 {
-    IOLockLock(lock);
-    const bool ready = mounted && !stopped;
-    if (ready) {
-        flushing = true;
-        stopped = stopped || final;
-    }
-    IOLockUnlock(lock);
-    if (!ready)
+    if (!lock)
         return 0;
-    if (thread_call_cancel(writeCall)) {
-        IOLockLock(lock);
-        armed = false;
-        IOLockUnlock(lock);
-    }
-    nvram->sync();
-    const int err = writeOut(true, final);
+    bool flushing = false;
     IOLockLock(lock);
-    flushing = false;
+    while (state == WriteState::Flushing || state == WriteState::FlushingDirty)
+        IOLockSleep(lock, &state, THREAD_UNINT);
+    const bool ready = mounted && state != WriteState::Stopped && !stopRequested;
+    if (ready) {
+        state = WriteState::Flushing;
+        flushing = true;
+        if (final)
+            stopRequested = true;
+    }
     IOLockUnlock(lock);
+    if (!flushing)
+        return 0;
+    if (writeCall)
+        (void)thread_call_cancel_wait(writeCall);
+    if (nvram)
+        nvram->sync();
+    int err = 0;
+    for (;;) {
+        err = writeOut(true, final);
+        IOLockLock(lock);
+        if (!final && !stopRequested && state == WriteState::FlushingDirty && err == 0) {
+            state = WriteState::Flushing;
+            IOLockUnlock(lock);
+            continue;
+        }
+        state = (final || stopRequested) ? WriteState::Stopped : WriteState::Idle;
+        IOLockWakeup(lock, &state, false);
+        IOLockUnlock(lock);
+        break;
+    }
     return err;
 }
 
-IOReturn SwitchNVRAM::powerMessage(void *target, void *, UInt32 type, IOService *, void *, vm_size_t)
+void SwitchNVRAM::scheduleSleepFlush(void *argument, vm_size_t size)
 {
-    if (type == kIOMessageSystemWillSleep || type == kIOMessageSystemPagingOff)
-        (void)static_cast<SwitchNVRAM *>(target)->flush(type == kIOMessageSystemPagingOff);
+    if (!lock || !powerCall)
+        return;
+    IOPowerStateChangeNotification *notify = (argument && size >= sizeof(IOPowerStateChangeNotification))
+                                                 ? static_cast<IOPowerStateChangeNotification *>(argument)
+                                                 : nullptr;
+    void *staleAck = nullptr;
+    bool hasStaleAck = false;
+    IOLockLock(lock);
+    if (mounted && state != WriteState::Stopped && !stopRequested) {
+        sleepFlushPending = true;
+        if (notify) {
+            if (hasPendingPowerAck) {
+                staleAck = pendingPowerAck;
+                hasStaleAck = true;
+            }
+            pendingPowerAck = notify->powerRef;
+            hasPendingPowerAck = true;
+            notify->returnValue = kSleepAckWaitUs;
+        }
+        thread_call_enter(powerCall);
+    }
+    IOLockUnlock(lock);
+    if (hasStaleAck)
+        acknowledgeSleepWakeNotification(staleAck);
+}
+
+void SwitchNVRAM::resumeFromSleep()
+{
+    if (!lock)
+        return;
+    IOLockLock(lock);
+    if (state == WriteState::Suspended) {
+        state = WriteState::Idle;
+        if (dirty && mounted && !stopRequested)
+            armLocked();
+    }
+    IOLockUnlock(lock);
+}
+
+IOReturn SwitchNVRAM::powerMessage(void *target, void *, UInt32 type, IOService *, void *argument, vm_size_t size)
+{
+    auto *controller = static_cast<SwitchNVRAM *>(target);
+    if (type == kIOMessageSystemWillSleep) {
+        // Offload VFS/F_FULLFSYNC off IOPMrootDomain's PM workloop onto powerCall and ack asynchronously.
+        controller->scheduleSleepFlush(argument, size);
+    } else if (type == kIOMessageSystemWillNotSleep || type == kIOMessageSystemWillPowerOn ||
+               type == kIOMessageSystemHasPoweredOn) {
+        controller->resumeFromSleep();
+    } else if (type == kIOMessageSystemPagingOff) {
+        // Runs on reboot_kernel's thread before vfs_unmountall(); platformHaltRestartApplier ignores returnValue.
+        (void)controller->flush(true);
+    }
     return kIOReturnSuccess;
 }
 
@@ -505,8 +721,8 @@ extern "C" int switch_nvram_publish(void)
     }
     // IONVRAMController::registerService hands us to IODTNVRAM (which reads the current bank header) and publishes the
     // "IONVRAM" resource. The registry keeps the controller; gSwitchNVRAM is that reference.
+    __atomic_store_n(&gSwitchNVRAM, nvram, __ATOMIC_RELEASE);
     nvram->registerService();
-    gSwitchNVRAM = nvram;
     nvram->release();
     status = 0;
     return status;
@@ -538,5 +754,6 @@ extern "C" uint32_t switch_nvram_data_mounted(void)
 
 extern "C" int switch_nvram_flush(void)
 {
-    return gSwitchNVRAM ? gSwitchNVRAM->flush(false) : 0;
+    SwitchNVRAM *controller = __atomic_load_n(&gSwitchNVRAM, __ATOMIC_ACQUIRE);
+    return controller ? controller->flush(false) : 0;
 }

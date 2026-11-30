@@ -445,3 +445,20 @@ host_test(
     ],
     data = ["//drivers/SwitchPower:SwitchThermal.cpp"],
 )
+
+host_test(
+    name = "switch_power_audit_source_test",
+    srcs = ["switch_power_audit_source_test.cpp"],
+    data = [
+        "//drivers/SwitchPower:SwitchCltmBridge.cpp",
+        "//drivers/SwitchPower:SwitchEMC.cpp",
+        "//drivers/SwitchPower:SwitchEMCHints.h",
+        "//drivers/SwitchPower:SwitchPMIC.cpp",
+        "//drivers/SwitchPower:SwitchPowerMark.cpp",
+        "//drivers/SwitchPower:SwitchSensors.cpp",
+        "//drivers/SwitchPower:SwitchSocTherm.cpp",
+        "//drivers/SwitchPower:SwitchThermal.cpp",
+        "//drivers/SwitchPower:SwitchThermalDfllLanding.h",
+        "//drivers/SwitchPower:SwitchVirtualTemps.cpp",
+    ],
+)

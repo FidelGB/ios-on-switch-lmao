@@ -67,13 +67,14 @@ IOWorkLoop *gLoop = nullptr;
 IOTimerEventSource *gTimer = nullptr;
 IOTimerEventSource *gIoKick = nullptr;
 IOLock *gCallbackLock = nullptr;
-const void *gPD = nullptr;
+IOService *gPD = nullptr;
 bool (*gAtRest)(const void *) = nullptr;
+void (*gUsbHostCallback)(IOService *) = nullptr;
 
 struct switch_pd_alt gAlt = {};
 uint16_t gStatus1 = 0;
 enum switch_pd_alt_lanes gToldLanes = SWITCH_PD_ALT_LANES_FREE;
-bool gToldHub = false, gToldFlipped = false, gResumePending = false;
+bool gToldHub = false, gToldFlipped = false, gResumePending = false, gToldUsbHost = false;
 unsigned gToldDisplayPort = 0;
 
 struct tegra_i2c_request gReq = {};
@@ -232,6 +233,13 @@ void finishStep(const struct switch_pd_alt_out &out, enum switch_pd_alt_step fro
             gTimer->cancelTimeout();
     }
     handOff();
+    if (!gAlt.partner_is_usb_host) {
+        gToldUsbHost = false;
+    } else if (!gToldUsbHost) {
+        gToldUsbHost = true;
+        if (gUsbHostCallback != nullptr && gPD != nullptr)
+            gUsbHostCallback(gPD);
+    }
 }
 
 void perform(struct switch_pd_alt_out out, enum switch_pd_alt_step from, bool checkedSwap)
@@ -267,7 +275,7 @@ void processAlert(const AlertArgs &args, uint16_t dpStatus)
 {
     const bool atRest = gAtRest != nullptr && gAtRest(gPD);
     gStatus1 = args.status1;
-    const struct switch_pd_alt_in in = {args.alert, args.status1,  dpStatus,     args.portSession,
+    const struct switch_pd_alt_in in = {args.alert, args.status1,   dpStatus,     args.portSession,
                                         atRest,     args.dockPower, args.isSource};
     const enum switch_pd_alt_step before = gAlt.step;
     const struct switch_pd_alt_out out = switch_pd_alt_event(&gAlt, &in);
@@ -499,6 +507,11 @@ bool switch_pd_alt_partner_is_usb_host()
     return gAlt.partner_is_usb_host;
 }
 
+void switch_pd_alt_set_usb_host_callback(void (*callback)(IOService *pd))
+{
+    gUsbHostCallback = callback;
+}
+
 void switch_pd_alt_resume()
 {
     gResumePending = false;
@@ -524,6 +537,7 @@ void switch_pd_alt_leave()
     if (gTimer != nullptr)
         gTimer->cancelTimeout();
     gResumePending = false;
+    gToldUsbHost = false;
     gQueuedAlertValid = false;
     gQueuedTimer = false;
     ++gIoGen;
@@ -543,6 +557,7 @@ void switch_pd_alt_stop()
     }
     ++gIoGen;
     gResumePending = false;
+    gToldUsbHost = false;
     gQueuedAlertValid = false;
     gQueuedTimer = false;
     if (gTimer != nullptr) {
@@ -560,6 +575,7 @@ void switch_pd_alt_stop()
     OSSafeReleaseNULL(gLoop);
     gPD = nullptr;
     gAtRest = nullptr;
+    gUsbHostCallback = nullptr;
     switch_pd_alt_init(&gAlt, kWantDisplayPort);
     handOff();
 }

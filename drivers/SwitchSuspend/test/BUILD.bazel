@@ -35,6 +35,14 @@ host_test(
 )
 
 host_test(
+    name = "switch_wake_hold_test",
+    srcs = [
+        "switch_wake_hold_test.cpp",
+        "//drivers/SwitchSuspend:SwitchWakeHold.h",
+    ],
+)
+
+host_test(
     name = "switch_sleep_steps_test",
     srcs = [
         "switch_sleep_steps_test.cpp",

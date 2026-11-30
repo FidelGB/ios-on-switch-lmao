@@ -593,6 +593,37 @@ TEST_F(SwitchPerfCallouts, GameModeThreadGroupCallbacksAreLockFree)
     EXPECT_FALSE(switch_perf_game_mode());
 }
 
+TEST_F(SwitchPerfCallouts, ConcurrentGameModeInsertAndRemoveNeverLosesActiveGroup)
+{
+    thread_group_data steady = {100, nullptr, 0, 0x800u};
+    gCallbacks.load()->thread_group_init(&steady);
+    ASSERT_TRUE(switch_perf_game_mode());
+
+    std::atomic<bool> dropped{false};
+    std::vector<std::thread> workers;
+    for (uint64_t tid = 0; tid < 4; ++tid) {
+        workers.emplace_back([tid, &dropped] {
+            for (unsigned i = 0; i < 500; ++i) {
+                thread_group_data tg = {200 + tid * 2 + (i & 1u), nullptr, 0, 0x800u};
+                gCallbacks.load()->thread_group_flags_update(&tg);
+                if (!switch_perf_game_mode())
+                    dropped.store(true, std::memory_order_relaxed);
+                tg.thread_group_flags = 0;
+                gCallbacks.load()->thread_group_flags_update(&tg);
+                if (!switch_perf_game_mode())
+                    dropped.store(true, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (std::thread &w : workers)
+        w.join();
+    EXPECT_FALSE(dropped.load());
+    EXPECT_TRUE(switch_perf_game_mode());
+
+    gCallbacks.load()->thread_group_deinit(&steady);
+    EXPECT_FALSE(switch_perf_game_mode());
+}
+
 TEST_F(SwitchPerfCallouts, LowPowerModeAndThermalBudgetClampCpuCeiling)
 {
     load(100, 2);

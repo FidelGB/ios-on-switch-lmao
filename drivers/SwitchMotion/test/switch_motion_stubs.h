@@ -34,6 +34,50 @@ inline void absolutetime_to_nanoseconds(uint64_t abs, uint64_t *ns)
     *ns = abs;
 }
 
+enum {
+    kMillisecondScale = 1000000,
+    THREAD_UNINT = 0,
+    THREAD_AWAKENED = 0,
+    THREAD_TIMED_OUT = 1,
+};
+
+inline void clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64_t *deadline)
+{
+    *deadline = gNow + static_cast<uint64_t>(interval) * scale;
+}
+
+struct IOLock {
+    bool held = false;
+};
+
+inline IOLock *IOLockAlloc()
+{
+    return new IOLock;
+}
+
+inline void IOLockFree(IOLock *lock)
+{
+    delete lock;
+}
+
+inline void IOLockLock(IOLock *lock)
+{
+    lock->held = true;
+}
+
+inline void IOLockUnlock(IOLock *lock)
+{
+    lock->held = false;
+}
+
+inline void IOLockWakeup(IOLock *, void *, bool)
+{}
+
+inline int IOLockSleepDeadline(IOLock *, void *, uint64_t, uint32_t)
+{
+    return THREAD_TIMED_OUT;
+}
+
 inline void IODelay(unsigned us)
 {
     gNow += us * 1000ull;
@@ -172,6 +216,9 @@ public:
     {
         return true;
     }
+
+    virtual void stop(IOService *)
+    {}
 
     void free() override
     {}
@@ -329,6 +376,9 @@ public:
     Action action = nullptr;
     bool armed = false;
     uint32_t ms = 0;
+    uint32_t us = 0;
+    unsigned usArms = 0;
+    static inline bool deferUsTimers = false;
     static inline IOTimerEventSource *last = nullptr;
     static inline std::vector<IOTimerEventSource *> all;
 
@@ -346,6 +396,21 @@ public:
     {
         armed = true;
         ms = timeout;
+        us = timeout * 1000;
+        return kIOReturnSuccess;
+    }
+
+    IOReturn setTimeoutUS(uint32_t timeout)
+    {
+        armed = true;
+        ms = 0;
+        us = timeout;
+        ++usArms;
+        if (!deferUsTimers) {
+            gNow += static_cast<uint64_t>(timeout) * 1000ULL;
+            armed = false;
+            action(owner, this);
+        }
         return kIOReturnSuccess;
     }
 
@@ -358,6 +423,8 @@ public:
     {
         if (!armed)
             throw Panic("timer fired while not armed");
+        if (us && !ms)
+            gNow += static_cast<uint64_t>(us) * 1000ULL;
         armed = false;
         action(owner, this);
     }

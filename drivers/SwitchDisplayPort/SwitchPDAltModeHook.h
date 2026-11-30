@@ -18,6 +18,7 @@ class IOWorkLoop;
 void switch_pd_alt_alert(IOService *pd, IOWorkLoop *loop, bool (*at_rest)(const void *pd), uint16_t alert,
                          uint16_t status1, bool port_session, bool dock_power, bool is_source);
 bool switch_pd_alt_partner_is_usb_host();
+void switch_pd_alt_set_usb_host_callback(void (*callback)(IOService *pd));
 // Shut Down or Restart, on the same loop: the step timer off, so nothing reaches COMMAND after SwitchPD has put the
 // controller back.
 void switch_pd_alt_leave();

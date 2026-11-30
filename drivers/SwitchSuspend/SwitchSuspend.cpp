@@ -120,6 +120,22 @@ IOPMDriverAssertionID switch_suspend_hold(IOService *owner, const char *why)
     switch_power_journal("SwitchSuspend: system sleep held off: %s", why);
     return id;
 }
+
+volatile uint8_t *mapMmio(vm_offset_t pa, vm_size_t size, IOMemoryMap **outMap)
+{
+    *outMap = nullptr;
+    IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(pa, size, kIODirectionInOut);
+    if (!desc)
+        return nullptr;
+    IOMemoryMap *map = desc->map(kIOMapAnywhere | kIOMapInhibitCache);
+    desc->release();
+    if (!map)
+        return nullptr;
+    *outMap = map;
+    return reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+}
+
+SwitchSuspend *volatile gSuspend;
 }  // namespace
 
 OSDefineMetaClassAndStructors(SwitchSuspend, IOService)
@@ -154,10 +170,10 @@ bool SwitchSuspend::start(IOService *provider)
 {
     if (!IOService::start(provider))
         return false;
-    pmc = switch_mmio_map(kPmcPagePA, 0x1000);
-    apb = switch_mmio_map(kApbMiscPA, 0x4000);
-    car = switch_mmio_map(kCarPA, 0x1000);
-    tmr = switch_mmio_map(kTmrPA, 0x1000);
+    pmc = mapMmio(kPmcPagePA, 0x1000, &pmcMap);
+    apb = mapMmio(kApbMiscPA, 0x4000, &apbMap);
+    car = mapMmio(kCarPA, 0x1000, &carMap);
+    tmr = mapMmio(kTmrPA, 0x1000, &tmrMap);
     setName("SwitchSuspend");
     rtcUsable = (pmc != nullptr) && (car != nullptr) && rtcClockOn(true);
     char why[224] = "";
@@ -191,6 +207,8 @@ bool SwitchSuspend::start(IOService *provider)
 #if DEVELOPMENT || DEBUG
     strlcpy(blockerTag, tag, sizeof(blockerTag));
 #endif
+    pagingOffCall = thread_call_allocate_with_options(&SwitchSuspend::runPagingOff, this, THREAD_CALL_PRIORITY_KERNEL,
+                                                      THREAD_CALL_OPTIONS_ONCE);
     if (getPMRootDomain())
         powerNotifier = registerPrioritySleepWakeInterest(&SwitchSuspend::powerMessage, this);
     setProperty("IOPlatformHaltRestartAction", kActionPriority, 32);
@@ -199,8 +217,11 @@ bool SwitchSuspend::start(IOService *provider)
         registerService();
         return true;
     }
-    wakeHoldBegin = thread_call_allocate(&SwitchSuspend::beginWakeHold, this);
-    wakeHoldEnd = thread_call_allocate(&SwitchSuspend::endWakeHold, this);
+    wakeHoldLock = IOLockAlloc();
+    wakeHoldBegin = thread_call_allocate_with_options(&SwitchSuspend::beginWakeHold, this, THREAD_CALL_PRIORITY_KERNEL,
+                                                      THREAD_CALL_OPTIONS_ONCE);
+    wakeHoldEnd = thread_call_allocate_with_options(&SwitchSuspend::endWakeHold, this, THREAD_CALL_PRIORITY_KERNEL,
+                                                    THREAD_CALL_OPTIONS_ONCE);
     switch_rtc_sleep_enable();
     // IOService::registerService() installs these as platform actions (iokit/Kernel/IOPlatformActions.cpp).
     setProperty("IOPlatformSleepAction", kActionPriority, 32);
@@ -214,10 +235,90 @@ bool SwitchSuspend::start(IOService *provider)
     return true;
 }
 
-IOReturn SwitchSuspend::powerMessage(void *, void *, UInt32 type, IOService *, void *, vm_size_t)
+void SwitchSuspend::stop(IOService *provider)
 {
-    if (type == kIOMessageSystemPagingOff)
-        switch_shutdown_paging_off();
+    SwitchSuspend *expected = this;
+    (void)__atomic_compare_exchange_n(&gSuspend, &expected, nullptr, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+#if DEVELOPMENT || DEBUG
+    unregisterStatus();
+#endif
+    if (powerNotifier) {
+        powerNotifier->remove();
+        powerNotifier = nullptr;
+    }
+    if (pagingOffCall)
+        (void)thread_call_cancel_wait(pagingOffCall);
+    if (wakeHoldLock) {
+        IOLockLock(wakeHoldLock);
+        (void)wakeHoldState.requestRelease();
+        IOLockUnlock(wakeHoldLock);
+    }
+    if (wakeHoldBegin)
+        (void)thread_call_cancel_wait(wakeHoldBegin);
+    if (wakeHoldEnd)
+        (void)thread_call_cancel_wait(wakeHoldEnd);
+    if (wakeHoldLock) {
+        IOLockLock(wakeHoldLock);
+        const IOPMDriverAssertionID id = wakeHoldState.drainForStop();
+        IOLockUnlock(wakeHoldLock);
+        if (id) {
+            if (IOPMrootDomain *root = getPMRootDomain())
+                root->releasePMAssertion(id);
+        }
+    }
+    if (hold) {
+        if (IOPMrootDomain *root = getPMRootDomain())
+            root->releasePMAssertion(hold);
+        hold = 0;
+    }
+    IOService::stop(provider);
+}
+
+void SwitchSuspend::free()
+{
+    SwitchSuspend *expected = this;
+    (void)__atomic_compare_exchange_n(&gSuspend, &expected, nullptr, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    if (powerNotifier) {
+        powerNotifier->remove();
+        powerNotifier = nullptr;
+    }
+    if (pagingOffCall) {
+        (void)thread_call_cancel_wait(pagingOffCall);
+        thread_call_free(pagingOffCall);
+        pagingOffCall = nullptr;
+    }
+    if (wakeHoldBegin) {
+        (void)thread_call_cancel_wait(wakeHoldBegin);
+        thread_call_free(wakeHoldBegin);
+        wakeHoldBegin = nullptr;
+    }
+    if (wakeHoldEnd) {
+        (void)thread_call_cancel_wait(wakeHoldEnd);
+        thread_call_free(wakeHoldEnd);
+        wakeHoldEnd = nullptr;
+    }
+    if (wakeHoldLock) {
+        IOLockFree(wakeHoldLock);
+        wakeHoldLock = nullptr;
+    }
+    pmc = apb = car = tmr = nullptr;
+    OSSafeReleaseNULL(pmcMap);
+    OSSafeReleaseNULL(apbMap);
+    OSSafeReleaseNULL(carMap);
+    OSSafeReleaseNULL(tmrMap);
+    IOService::free();
+}
+
+void SwitchSuspend::runPagingOff(thread_call_param_t, thread_call_param_t)
+{
+    switch_shutdown_paging_off();
+}
+
+IOReturn SwitchSuspend::powerMessage(void *target, void *, UInt32 type, IOService *, void *, vm_size_t)
+{
+    auto *self = static_cast<SwitchSuspend *>(target);
+    if (type == kIOMessageSystemPagingOff && self && self->pagingOffCall)
+        thread_call_enter(self->pagingOffCall);
     return kIOReturnSuccess;
 }
 
@@ -477,14 +578,15 @@ void SwitchSuspend::wakeDevices()
 #endif
     const bool darkWake = switch_wake_is_dark(reason, rtcWake) || (lowPowerWake && !switch_wake_full_in_lpw(reason));
     switch_wake_devices(darkWake);
-    ++sleeps;
     const char *wakeType = switch_wake_type(reason, rtcWake, lowBattery);
 #if DEVELOPMENT || DEBUG
     const bool gaugeOk = gaugeBeforeErr == 0 && gaugeAfterErr == 0;
     const int32_t avgMa =
         gaugeOk ? switch_sleep_average_ma(gaugeBefore.qh, gaugeAfter.qh, SWITCH_BATTERY_QH_UAH, sc7MS) : 0;
-    __atomic_store_n(&statusGen, statusGen + 1u, __ATOMIC_RELAXED);
+    const uint32_t nextGen = __atomic_load_n(&statusGen, __ATOMIC_RELAXED) + 1u;
+    __atomic_store_n(&statusGen, nextGen, __ATOMIC_RELEASE);
     __atomic_thread_fence(__ATOMIC_RELEASE);
+    ++sleeps;
     lastReason = reason;
     lastWakeType = wakeType;
     lastDark = darkWake;
@@ -492,7 +594,9 @@ void SwitchSuspend::wakeDevices()
     lastAvgMa = avgMa;
     lastGaugeOk = gaugeOk;
     lastPmcArmed = wakeArmed;
-    __atomic_store_n(&statusGen, statusGen + 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&statusGen, nextGen + 1u, __ATOMIC_RELEASE);
+#else
+    ++sleeps;
 #endif
     if (root) {
         root->setProperty(kIOPMRootDomainWakeTypeKey, wakeType);
@@ -501,15 +605,8 @@ void SwitchSuspend::wakeDevices()
     if (switch_wake_clicks_home(reason))
         switch_buttons_bt_click(SWITCH_BT_HOME);
     if (strcmp(reason, "bt") == 0) {
-        // Keep the CPU awake in DarkWake while a reconnecting Bluetooth pad sends its first report.
         switch_wake_bt_slept();
-        __atomic_store_n(&wakeHoldWanted, true, __ATOMIC_RELEASE);
-        if (wakeHoldBegin)
-            thread_call_enter(wakeHoldBegin);  // after IOCPUSleepKernel has let the root domain go
-        uint64_t deadline = 0;
-        clock_interval_to_deadline(SWITCH_BT_RECONNECT_MS, kMillisecondScale, &deadline);
-        if (wakeHoldEnd)
-            thread_call_enter_delayed(wakeHoldEnd, deadline);
+        armWakeHold();
     }
     const uint64_t us = switch_ns_since(start) / 1000;
     switch_power_event(
@@ -525,8 +622,6 @@ void SwitchSuspend::wakeDevices()
               sleeps, wakeStatus, wake2Status, static_cast<unsigned long long>(wakeArmed));
     }
 }
-
-static SwitchSuspend *volatile gSuspend;
 
 SwitchSuspend *switchsuspend::service()
 {

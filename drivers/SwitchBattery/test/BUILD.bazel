@@ -44,6 +44,7 @@ host_shims(
         "IOKit/pwr_mgt/IOPMPowerSource.h",
         "IOKit/pwr_mgt/RootDomain.h",
         "kern/clock.h",
+        "kern/thread_call.h",
         "libkern/c++/OSBoolean.h",
         "libkern/c++/OSDictionary.h",
         "libkern/c++/OSNumber.h",

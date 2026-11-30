@@ -118,10 +118,14 @@ void SwitchPD::setVconnSwap(bool accept)
 // (bm92t_shutdown's VCONN and vbus-source regulator), then each setting back as found.
 void SwitchPD::leave()
 {
-    leaving = true;
-    alert->disable();
-    window->cancelTimeout();
-    negoTimer->cancelTimeout();
+    if (__atomic_exchange_n(&leaving, true, __ATOMIC_ACQ_REL))
+        return;
+    if (alert)
+        alert->disable();
+    if (window)
+        window->cancelTimeout();
+    if (negoTimer)
+        negoTimer->cancelTimeout();
     cancelRailRamp();
     switch_pd_alt_leave();
     setSwitches(false);
@@ -156,20 +160,21 @@ void SwitchPD::leave()
 
 void SwitchPD::shutdown()
 {
-    if (!leaving)
-        leave();
+    leave();
 }
 
 IOReturn SwitchPD::powerMessage(void *target, void *, UInt32 type, IOService *, void *, vm_size_t)
 {
     if (type == kIOMessageSystemWillPowerOff || type == kIOMessageSystemWillRestart) {
         auto *self = static_cast<SwitchPD *>(target);
-        self->loop->runAction(
-            [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
-                static_cast<SwitchPD *>(owner)->leave();
-                return kIOReturnSuccess;
-            },
-            self);
+        if (IOWorkLoop *wl = self->loop) {
+            wl->runAction(
+                [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+                    static_cast<SwitchPD *>(owner)->shutdown();
+                    return kIOReturnSuccess;
+                },
+                self);
+        }
     }
     return kIOReturnSuccess;
 }
@@ -217,73 +222,87 @@ const char *SwitchPD::wakeReason() const
 
 extern "C" void switch_pd_sleep(bool entering)
 {
-    SwitchPD *pd = running();
+    SwitchPD *pd = retainRunning();
     if (!pd)
         return;
-    pd->getWorkLoop()->runAction(
-        [](OSObject *owner, void *down, void *, void *, void *) -> IOReturn {
-            static_cast<SwitchPD *>(owner)->systemSleep(down != nullptr);
-            return kIOReturnSuccess;
-        },
-        pd, entering ? pd : nullptr);
+    if (IOWorkLoop *wl = pd->getWorkLoop()) {
+        wl->runAction(
+            [](OSObject *owner, void *down, void *, void *, void *) -> IOReturn {
+                static_cast<SwitchPD *>(owner)->systemSleep(down != nullptr);
+                return kIOReturnSuccess;
+            },
+            pd, entering ? pd : nullptr);
+    }
+    pd->release();
 }
 
 extern "C" bool switch_pd_alert_wake_armable(void)
 {
-    const SwitchPD *pd = running();
-    return pd != nullptr && pd->alertWakeArmable();
+    return runningAlertWakeArmable();
 }
 
 extern "C" void switch_pd_wake_baseline(void)
 {
-    SwitchPD *pd = running();
+    SwitchPD *pd = retainRunning();
     if (!pd)
         return;
-    pd->getWorkLoop()->runAction(
-        [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
-            static_cast<SwitchPD *>(owner)->wakeBaseline();
-            return kIOReturnSuccess;
-        },
-        pd);
+    if (IOWorkLoop *wl = pd->getWorkLoop()) {
+        wl->runAction(
+            [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+                static_cast<SwitchPD *>(owner)->wakeBaseline();
+                return kIOReturnSuccess;
+            },
+            pd);
+    }
+    pd->release();
 }
 
 extern "C" const char *switch_pd_wake_reason(void)
 {
-    SwitchPD *pd = running();
+    SwitchPD *pd = retainRunning();
     if (!pd)
         return "usb-c";
     const char *reason = "usb-c";
-    pd->getWorkLoop()->runAction(
-        [](OSObject *owner, void *out, void *, void *, void *) -> IOReturn {
-            *static_cast<const char **>(out) = static_cast<const SwitchPD *>(owner)->wakeReason();
-            return kIOReturnSuccess;
-        },
-        pd, static_cast<void *>(&reason));
+    if (IOWorkLoop *wl = pd->getWorkLoop()) {
+        wl->runAction(
+            [](OSObject *owner, void *out, void *, void *, void *) -> IOReturn {
+                *static_cast<const char **>(out) = static_cast<const SwitchPD *>(owner)->wakeReason();
+                return kIOReturnSuccess;
+            },
+            pd, static_cast<void *>(&reason));
+    }
+    pd->release();
     return reason;
 }
 
 extern "C" void switch_pd_dock_wake(void)
 {
-    SwitchPD *pd = running();
+    SwitchPD *pd = retainRunning();
     if (!pd)
         return;
-    pd->getWorkLoop()->runAction(
-        [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
-            static_cast<SwitchPD *>(owner)->dockWake();
-            return kIOReturnSuccess;
-        },
-        pd);
+    if (IOWorkLoop *wl = pd->getWorkLoop()) {
+        wl->runAction(
+            [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+                static_cast<SwitchPD *>(owner)->dockWake();
+                return kIOReturnSuccess;
+            },
+            pd);
+    }
+    pd->release();
 }
 
 extern "C" void switch_pd_shutdown(void)
 {
-    SwitchPD *pd = running();
+    SwitchPD *pd = retainRunning();
     if (!pd)
         return;
-    pd->getWorkLoop()->runAction(
-        [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
-            static_cast<SwitchPD *>(owner)->shutdown();
-            return kIOReturnSuccess;
-        },
-        pd);
+    if (IOWorkLoop *wl = pd->getWorkLoop()) {
+        wl->runAction(
+            [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+                static_cast<SwitchPD *>(owner)->shutdown();
+                return kIOReturnSuccess;
+            },
+            pd);
+    }
+    pd->release();
 }

@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <typeinfo>
 #include <gtest/gtest.h>
@@ -656,6 +657,97 @@ extern "C" int tegra_i2c_write(unsigned bus, uint8_t addr, uint8_t reg, const vo
     return TEGRA_I2C_ENACK;
 }
 
+struct AsyncI2cItem {
+    unsigned bus;
+    tegra_i2c_request *req;
+};
+
+static std::deque<AsyncI2cItem> gAsyncI2cQueue;
+
+extern "C" int tegra_i2c_submit_async(unsigned bus, struct tegra_i2c_request *req)
+{
+    if (!req || !req->complete)
+        return TEGRA_I2C_EINVAL;
+    gAsyncI2cQueue.push_back({bus, req});
+    return TEGRA_I2C_OK;
+}
+
+extern "C" int tegra_i2c_read_async(unsigned bus, struct tegra_i2c_request *req, uint8_t addr, uint8_t reg, void *buf,
+                                    size_t len, tegra_i2c_callback complete, void *ctx)
+{
+    if (!req || !buf || !len || !complete)
+        return TEGRA_I2C_EINVAL;
+    req->reg_buf[0] = reg;
+    req->addr = addr;
+    req->tx = req->reg_buf;
+    req->txlen = 1;
+    req->rx = buf;
+    req->rxlen = len;
+    req->complete = complete;
+    req->ctx = ctx;
+    return tegra_i2c_submit_async(bus, req);
+}
+
+extern "C" int tegra_i2c_write_async(unsigned bus, struct tegra_i2c_request *req, uint8_t addr, uint8_t reg,
+                                     const void *buf, size_t len, tegra_i2c_callback complete, void *ctx)
+{
+    if (!req || len > TEGRA_I2C_MAX_REG_WRITE || (len && !buf) || !complete)
+        return TEGRA_I2C_EINVAL;
+    req->reg_buf[0] = reg;
+    if (len)
+        std::memcpy(req->reg_buf + 1, buf, len);
+    req->addr = addr;
+    req->tx = req->reg_buf;
+    req->txlen = len + 1;
+    req->rx = nullptr;
+    req->rxlen = 0;
+    req->complete = complete;
+    req->ctx = ctx;
+    return tegra_i2c_submit_async(bus, req);
+}
+
+static bool drainAsync()
+{
+    bool progress = false;
+    for (int round = 0; round < 1000; ++round) {
+        bool any = false;
+        if (!gAsyncI2cQueue.empty()) {
+            const AsyncI2cItem item = gAsyncI2cQueue.front();
+            gAsyncI2cQueue.pop_front();
+            tegra_i2c_request *req = item.req;
+            const auto *tx = static_cast<const uint8_t *>(req->tx);
+            int status = TEGRA_I2C_EINVAL;
+            if (req->rx && req->rxlen && tx && req->txlen == 1)
+                status = tegra_i2c_read(item.bus, req->addr, tx[0], req->rx, req->rxlen);
+            else if (tx && req->txlen >= 1)
+                status = tegra_i2c_write(item.bus, req->addr, tx[0], tx + 1, req->txlen - 1);
+            if (req->complete)
+                req->complete(req->ctx, status);
+            any = true;
+            progress = true;
+            continue;
+        }
+        for (auto *s : IOInterruptEventSource::all) {
+            if (!s->provider && s->enabled && s->pending) {
+                s->pending = false;
+                s->action(s->owner, s, 1);
+                any = true;
+                progress = true;
+                break;
+            }
+        }
+        if (!any)
+            return progress;
+    }
+    check(false, "async I2C never settles");
+    return progress;
+}
+
+static void drainAsyncHook()
+{
+    (void)drainAsync();
+}
+
 extern "C" IOService *tegra_gpio_interrupt_nub(unsigned gpio, unsigned)
 {
     if (!gNubs[gpio])
@@ -710,7 +802,17 @@ static void deliver()
 {
     for (int round = 0; round < 200; ++round) {
         gGauge.update();
-        bool any = false;
+        bool any = drainAsync();
+        for (auto *c : gThreadCalls) {
+            if (c->pending) {
+                c->pending = false;
+                c->fn(c->p0, nullptr);
+                any = true;
+                break;
+            }
+        }
+        if (any)
+            continue;
         if (gPd.alert) {
             if (auto *s = sourceFor(TEGRA_GPIO_PK4); s && s->enabled) {
                 any = true;
@@ -808,7 +910,7 @@ static void nintendoBoot()
     advance(2300);
     check(logHas("IOLog: SwitchPD: contract 15 V 1.2 A (5 V 1.5 A, *15 V 2.6 A)", mark), "contract line");
     check(iinlim() == 1200, "input limit 1200 mA: " + std::to_string(iinlim()));
-    check(gSleptMS - slept >= 1 && gDelayedUS == delayed, "raised in steps 1 ms apart, asleep between them");
+    check(gSleptMS == slept && gDelayedUS == delayed, "raised in steps 1 ms apart by timer, no IOSleep or IODelay");
     check(
         logHas("IOLog: SwitchBattery: input limit 1200 mA (was 500 mA): USB-PD contract 15000 mV; read back REG00 0x34 "
                "(IINLIM 1200 mA, VINDPM 4360 mV) REG02 0x60 (ICHG 2048 mA)",
@@ -2199,9 +2301,13 @@ static void batteryPack()
 
 // SwitchBatteryStore.h's NVRAM: what IODTNVRAM holds, by variable.
 static std::map<std::string, std::vector<uint8_t>> gNvram;
+static bool gNvramReadInGate = false;
+static bool gNvramWriteInGate = false;
 
 bool switch_battery_nvram_read(const char *key, uint8_t *bytes, size_t *length)
 {
+    if (auto *ps = battery(); ps && ps->getWorkLoop() && ps->getWorkLoop()->inGateDepth > 0)
+        gNvramReadInGate = true;
     auto it = gNvram.find(key);
     if (it == gNvram.end() || it->second.size() > *length)
         return false;
@@ -2214,6 +2320,8 @@ static bool gNvramFull;  // every write refused, as a full NVRAM bank refuses it
 
 bool switch_battery_nvram_write(const char *key, const uint8_t *bytes, size_t length)
 {
+    if (auto *ps = battery(); ps && ps->getWorkLoop() && ps->getWorkLoop()->inGateDepth > 0)
+        gNvramWriteInGate = true;
     if (gNvramFull)
         return false;
     gNvram[key] = std::vector<uint8_t>(bytes, bytes + length);
@@ -2365,6 +2473,7 @@ static void run(void (*scenario)())
 {
     switch_ios::test::ExpectPassesInFreshProcess([scenario] {
         gCharger.gauge = &gGauge;
+        gAsyncDrainHook = &drainAsyncHook;
         try {
             scenario();
         } catch (const Panic &p) {
@@ -2811,3 +2920,88 @@ TEST(SwitchCharging, SourceSwapsUs)
 {
     run(sourceSwapsUs);
 }
+
+static void auditAsyncRampAndLeeway()
+{
+    bootWithNintendoCharger();
+    IOTimerEventSource *refresh = nullptr;
+    for (auto *timer : IOTimerEventSource::all) {
+        if (!refresh && dynamic_cast<IOPMPowerSource *>(timer->owner))
+            refresh = timer;
+    }
+    check(refresh != nullptr, "refresh timer");
+    if (!refresh)
+        return;
+    const unsigned runActionsBefore = battery()->getWorkLoop()->runActionCount;
+    const uint64_t sleptBefore = gSleptMS;
+    advance(2300);
+    check(iinlim() == 1200, "ramped to 1200 mA");
+    check(gSleptMS == sleptBefore, "ramp uses timer, zero IOSleep");
+    check(battery()->getWorkLoop()->runActionCount == runActionsBefore, "pdChanged does not runAction Battery loop");
+    check(refresh->lastOptions == kIOTimeOptionsWithLeeway && refresh->lastLeeway == 20000ull * NSEC_PER_MSEC,
+          "120 s refresh timer arms with 20 s leeway");
+    gPd.sink({PdChip::fixed(5000, 0)}, 0, 0x1000 | 0x4000);
+    gPd.status1 &= ~0x4000;
+    advance(10);
+    check((gCharger.reg[0] & charge::bq::kHiZ) != 0, "prepare_pd_input isolated charger");
+    check(battery()->getWorkLoop()->runActionCount == runActionsBefore,
+          "switch_battery_prepare_pd_input does not runAction Battery loop");
+}
+
+static void auditStopAndFreeTeardown()
+{
+    bootWithNintendoCharger();
+    advance(2300);
+    IOPMPowerSource *ps = battery();
+    check(ps != nullptr && ps->provider != nullptr, "battery started and attached");
+    if (!ps)
+        return;
+    IOService *prov = ps->provider;
+    ps->stop(prov);
+    ps->detach(prov);
+    check(battery() == nullptr, "battery stopped and freed");
+    SwitchPDState st = {};
+    check(switch_battery_prepare_pd_input(&st) == -1, "prepare_pd_input sees cleared gBatteryService");
+    gCharger.unplug();
+    gPd.unplug();
+    advance(300);
+    check(switch_battery_start() == 0, "battery restarts cleanly after stop/free");
+    advance(10);
+    check(battery() != nullptr, "restarted battery active");
+}
+
+#if SWITCH_IPSW_KIND_24B119
+static void auditNvramOffWorkLoop()
+{
+    gNvram[SWITCH_BATTERY_NVRAM_DATE_OF_FIRST_USE] = {0x00, 0xe1, 0x06, 0x6b, 0, 0, 0, 0};
+    bootWithNintendoCharger();
+    advance(2300);
+    switch_battery_data_mounted();
+    OSNumber *date = OSNumber::withNumber(1795569999, 64);
+    OSDictionary dict;
+    dict.setObject("DateOfFirstUse", date);
+    check(battery()->setProperties(&dict) == kIOReturnSuccess, "setProperties accepted");
+    advance(10);
+    date->release();
+    check(gNvram.count(SWITCH_BATTERY_NVRAM_DATE_OF_FIRST_USE) == 1, "saved to NVRAM");
+    check(!gNvramReadInGate, "NVRAM read ran off SwitchBattery work loop");
+    check(!gNvramWriteInGate, "NVRAM write ran off SwitchBattery work loop");
+}
+#endif
+
+TEST(SwitchCharging, AuditAsyncRampAndLeeway)
+{
+    run(auditAsyncRampAndLeeway);
+}
+
+TEST(SwitchCharging, AuditStopAndFreeTeardown)
+{
+    run(auditStopAndFreeTeardown);
+}
+
+#if SWITCH_IPSW_KIND_24B119
+TEST(SwitchCharging, AuditNvramOffWorkLoop)
+{
+    run(auditNvramOffWorkLoop);
+}
+#endif

@@ -3,11 +3,14 @@
 // the Tegra RTC's alarms across SC7, the watchdog's journal line and the radio wake hold, SwitchSuspendStatus.cpp
 // kern.switch_suspend_status (debug kernels).
 #pragma once
+#include <IOKit/IOLocks.h>
+#include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOService.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/thread_call.h>
 #include "../SwitchBattery/SwitchBattery.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
+#include "SwitchWakeHold.h"
 
 namespace switchsuspend {
 // TMR (Linux tegra_wdt.c): TMR5's preset (PTV) and present count (PCR bits 28:0), WDT0's config and status.
@@ -20,7 +23,7 @@ enum : uint32_t {
     TMR_COUNT_MASK = 0x1fffffff,
 };
 
-constexpr uint32_t kRtcBusyUS = 600, kSocRtcEvent = 16;
+constexpr uint32_t kRtcBusyUS = 1000, kSocRtcEvent = 16;
 // Pinmux banks, OLED DTB pinmux@700008d4 reg: pad control 0x8d4 + 0x2a5, mux 0x3000 + 0x294 (APB_MISC offsets).
 constexpr uint32_t kPadFirst = 0x8d4, kPadWords = 0x2a8 / 4, kMuxFirst = 0x3000, kMuxWords = 0x294 / 4;
 
@@ -29,8 +32,9 @@ constexpr uint32_t kPadFirst = 0x8d4, kPadWords = 0x2a8 / 4, kMuxFirst = 0x3000,
 // NOLINTNEXTLINE(misc-use-internal-linkage): OSDefineMetaClassAndStructors needs the class's external linkage
 class SwitchSuspend : public IOService {
     // NOLINTNEXTLINE(misc-explicit-constructor): IOKit's structors macro declares the metaclass constructor
-    OSDeclareDefaultStructors(SwitchSuspend) volatile uint8_t *pmc = nullptr, *apb = nullptr, *car = nullptr,
-                                                              *tmr = nullptr;
+    OSDeclareDefaultStructors(SwitchSuspend) IOMemoryMap *pmcMap = nullptr, *apbMap = nullptr, *carMap = nullptr,
+                                                         *tmrMap = nullptr;
+    volatile uint8_t *pmc = nullptr, *apb = nullptr, *car = nullptr, *tmr = nullptr;
     uint32_t usecConfig = 0, usecAfter = 0;  // TIMERUS_USEC_CFG at quiesce and as SC7 exit left it
     uint32_t pad[switchsuspend::kPadWords] = {}, mux[switchsuspend::kMuxWords] = {};
     uint32_t wakeStatus = 0, wake2Status = 0;
@@ -41,11 +45,13 @@ class SwitchSuspend : public IOService {
 #if DEVELOPMENT || DEBUG
     bool backstopArmed = false;  // debug 180 s Tegra AO RTC backstop alarm armed
 #endif
-    IOPMDriverAssertionID wakeHold = 0;  // after a radio wake, until its controller reconnects or the window ends
-    volatile bool wakeHoldWanted = false;
-    thread_call_t wakeHoldBegin = nullptr, wakeHoldEnd = nullptr;
+    IOLock *wakeHoldLock = nullptr;
+    switchsuspend::WakeHoldState wakeHoldState = {};
+    thread_call_t wakeHoldBegin = nullptr, wakeHoldEnd = nullptr, pagingOffCall = nullptr;
     static void beginWakeHold(thread_call_param_t owner, thread_call_param_t);
     static void endWakeHold(thread_call_param_t owner, thread_call_param_t);
+    static void runPagingOff(thread_call_param_t owner, thread_call_param_t);
+    void armWakeHold();
     uint64_t quiesceNS = 0, activateNS = 0, suspendedAt = 0;
     uint64_t rtcBeforeMS = 0, rtcAfterMS = 0;  // the Tegra RTC at quiesce and at activate
     bool rtcUsable = false;
@@ -98,6 +104,8 @@ class SwitchSuspend : public IOService {
 public:
     using IOService::callPlatformFunction;
     bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    void free() override;
     IOReturn callPlatformFunction(const OSSymbol *function, bool wait, void *p1, void *p2, void *p3, void *p4) override;
     void releaseWakeHold();
 #if DEVELOPMENT || DEBUG
@@ -109,5 +117,6 @@ namespace switchsuspend {
 LIBKERN_RETURNS_NOT_RETAINED SwitchSuspend *service();  // the started service (its attachment keeps it), or nullptr
 #if DEVELOPMENT || DEBUG
 void registerStatus();
+void unregisterStatus();
 #endif
 }  // namespace switchsuspend

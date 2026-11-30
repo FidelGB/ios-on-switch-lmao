@@ -11,6 +11,8 @@
 // the BPMP has restored the rate (ACTMON lost its state with the SoC).
 #include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOWorkLoop.h>
 #include <kern/clock.h>
 #include <kern/cpu_number.h>
@@ -49,6 +51,20 @@ constexpr uint32_t kIntrUp = 1u << 31, kIntrDown = 1u << 30;
 constexpr uint32_t kMcAllCountWeight = 0x400, kAvgWindowLog2 = 7;
 // ACTMON's clock is left on the parent the boot chain gave it, as L4T leaves it: its sample period does not run on it.
 constexpr uint32_t kActmonIntid = 32 + 45, kActmonClock = 119;
+
+volatile uint8_t *mapEmcMmio(vm_offset_t pa, vm_size_t size, IOMemoryMap **outMap)
+{
+    *outMap = nullptr;
+    IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(pa, size, kIODirectionInOut);
+    if (!desc)
+        return nullptr;
+    IOMemoryMap *map = desc->map(kIOMapAnywhere | kIOMapInhibitCache);
+    desc->release();
+    if (!map)
+        return nullptr;
+    *outMap = map;
+    return reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+}
 }  // namespace
 
 // NOLINTNEXTLINE(misc-use-internal-linkage): OSDefineMetaClassAndStructors needs the class's external linkage
@@ -60,11 +76,29 @@ class SwitchEMC : public OSObject {
     // producer count has one producer each.
     IOInterruptEventSource *signal[switchperf::kSignalCpus] = {};
     IOInterruptEventSource *memorySignal = nullptr;
+    IOInterruptEventSource *policySignal = nullptr;
+    IOSimpleLock *memoryPendingLock = nullptr;
+    IOSimpleLock *policyLock = nullptr;
+    IOMemoryMap *mcMap = nullptr, *carMap = nullptr, *regsMap = nullptr;
     volatile uint8_t *regs = nullptr;
     SwitchMMIOWords mcRegs;
     switch_display::MemoryState memoryState, memoryCommitted;
     switch_display_memory_head memoryPendingHeads[2] = {};
-    uint32_t memorySeq = 0, memoryPendingMask = 0, memoryPendingLock = 0;
+    uint32_t memorySeq = 0, memoryPendingMask = 0;
+    bool memorySignalQueued = false;
+    enum : uint32_t {
+        kPolicyBoostCap = 1u << 0,
+        kPolicyThermal = 1u << 1,
+        kPolicyBatteryBoost = 1u << 2,
+        kPolicyRetick = 1u << 3,
+        kPolicyGovern = 1u << 4,
+        kPolicyDisplayLower = 1u << 5,
+    };
+    uint32_t policyPendingMask = 0;
+    bool policySignalQueued = false;
+    int pendingSocMillic = 0;
+    bool pendingBatteryBoost = true;
+    uint64_t pendingDisplayBytes = 0;
     bool memoryQualified = false, memoryDirty = false, memoryDirtyPublished = false, fixed = false;
     uint32_t memoryAppliedKhz = 0;
     volatile uint8_t *car = nullptr;
@@ -111,6 +145,8 @@ class SwitchEMC : public OSObject {
     static void actmonFired(OSObject *owner, IOInterruptEventSource *, int);
     static void signalFired(OSObject *owner, IOInterruptEventSource *, int);
     static void memorySignalFired(OSObject *owner, IOInterruptEventSource *, int);
+    static void policySignalFired(OSObject *owner, IOInterruptEventSource *, int);
+    void kickPolicy(uint32_t bits);
     bool held(uint64_t now);
     uint64_t hintUntil() const;
 #if SWITCH_STATS_POWER
@@ -152,8 +188,8 @@ class SwitchEMC : public OSObject {
     uint64_t floorBytes() const;
     unsigned memoryFloor(unsigned first) const;
     void publishMemorySnapshot();
-    void lockMemoryPending();
-    void unlockMemoryPending();
+    IOInterruptState lockMemoryPending();
+    void unlockMemoryPending(IOInterruptState state);
     int applyMemoryLocked(const switch_display_memory_head &request);
     void drainPendingMemory(unsigned skipHead = 2);
 
@@ -168,21 +204,18 @@ class SwitchEMC : public OSObject {
     void programGpuMc(uint32_t dramKhz, bool logDump = false);
     static IOReturn memoryAction(OSObject *owner, void *request, void *result, void *, void *);
     static IOReturn displayAction(OSObject *owner, void *bytes, void *result, void *, void *);
-    static IOReturn thermalAction(OSObject *owner, void *millic, void *, void *, void *);
-    static IOReturn batteryBoostAction(OSObject *owner, void *allowed, void *, void *, void *);
-    static IOReturn boostCapAction(OSObject *owner, void *, void *, void *, void *);
     bool setup(char *why, size_t size);
     void startActmon();
     void stopActmon();
     void free() override;
     static IOReturn governAction(OSObject *owner, void *, void *, void *, void *);
     static IOReturn pauseAction(OSObject *owner, void *, void *, void *, void *);
-    static IOReturn retickAction(OSObject *owner, void *, void *, void *, void *);
 
 public:
     // Thread context, once: the governor ready but not yet governing; nullptr with `why` filled when it cannot run.
     static SwitchEMC *create(char *why, size_t size);
     void govern(bool resume = false);
+    void governAsync();
     void pause();
     void hint();
     void setDisplayPower(bool on);
@@ -218,17 +251,10 @@ public:
         return static_cast<uint32_t>(ns / 1000u);
     }
 
-    uint32_t currentKhz()
+    uint32_t currentKhz() const
     {
-        uint32_t rate = 0;
-        loop->runAction(
-            [](OSObject *owner, void *out, void *, void *, void *) -> IOReturn {
-                const auto *self = static_cast<SwitchEMC *>(owner);
-                *static_cast<uint32_t *>(out) = self->cur < self->count ? self->khz[self->cur] : 0u;
-                return kIOReturnSuccess;
-            },
-            this, &rate);
-        return rate;
+        const unsigned idx = __atomic_load_n(&curPublished, __ATOMIC_ACQUIRE);
+        return idx < count ? khz[idx] : 0u;
     }
 #endif
 };
@@ -281,27 +307,46 @@ void SwitchEMC::free()
 {
     dropSource(loop, actmon);
     dropSource(loop, memorySignal);
+    dropSource(loop, policySignal);
     for (IOInterruptEventSource *source : signal)
         dropSource(loop, source);
     OSSafeReleaseNULL(loop);
+    if (memoryPendingLock) {
+        IOSimpleLockFree(memoryPendingLock);
+        memoryPendingLock = nullptr;
+    }
+    if (policyLock) {
+        IOSimpleLockFree(policyLock);
+        policyLock = nullptr;
+    }
+    regs = nullptr;
+    car = nullptr;
+    mcRegs = SwitchMMIOWords();
+    OSSafeReleaseNULL(regsMap);
+    OSSafeReleaseNULL(carMap);
+    OSSafeReleaseNULL(mcMap);
     OSObject::free();
 }
 
 bool SwitchEMC::setup(char *why, size_t size)
 {
-    mcRegs = SwitchMMIOWords(switch_mmio_map(0x70019000, 0x1000));
-    const auto emcProfile = switch_mmio_map(0x7001b000, 0x1000);
-    const auto chipProfile = switch_mmio_map(0x70000800, 0x100);
+    mcRegs = SwitchMMIOWords(mapEmcMmio(0x70019000, 0x1000, &mcMap));
+    IOMemoryMap *emcProfileMap = nullptr;
+    IOMemoryMap *chipProfileMap = nullptr;
+    const auto emcProfile = mapEmcMmio(0x7001b000, 0x1000, &emcProfileMap);
+    const auto chipProfile = mapEmcMmio(0x70000800, 0x100, &chipProfileMap);
     const uint32_t hidrev = chipProfile ? switch_mmio_read32(chipProfile, 4) : 0;
     const uint32_t fbio = emcProfile ? switch_mmio_read32(emcProfile, 0x104) : 0;
     memoryQualified = mcRegs && emcProfile && chipProfile && switch_display::memoryProfile(hidrev, fbio);
+    OSSafeReleaseNULL(emcProfileMap);
+    OSSafeReleaseNULL(chipProfileMap);
 
     uint32_t table[SWITCH_EMC_MAX_RATES * 2];
     unsigned now = 0;
     const int rows = tegra_bpmp_emc_rates(table, sizeof(table) / sizeof(table[0]));
     const int err = rows < 0 ? rows : tegra_bpmp_emc_get(&now);
     if (rows < 0 || err) {
-        car = switch_mmio_map(switchclk::kCarPA, 0x1000);
+        car = mapEmcMmio(switchclk::kCarPA, 0x1000, &carMap);
         now = carEmcKhz();
         if (!useFixedRate(now)) {
             snprintf(why, size, "the BPMP gave no EMC table or rate (%d) and CLK_SOURCE_EMC reads no rate",
@@ -337,17 +382,22 @@ bool SwitchEMC::setup(char *why, size_t size)
     if (fixed)
         IOLog("SwitchEMC: no BPMP firmware: the EMC stays at %u kHz (%s), where display memory admission plans\n", now,
               switchclk::emcSourceName(switchclk::readEmc(car).source));
-    regs = switch_mmio_map(kActmonPA, 0x400);
+    regs = mapEmcMmio(kActmonPA, 0x400, &regsMap);
+    memoryPendingLock = IOSimpleLockAlloc();
+    policyLock = IOSimpleLockAlloc();
     loop = IOWorkLoop::workLoop();
     IOService *nub = switch_interrupt_nub(kActmonIntid, false);
     actmon = IOInterruptEventSource::interruptEventSource(this, &SwitchEMC::actmonFired, nub, 0);
     memorySignal = IOInterruptEventSource::interruptEventSource(this, &SwitchEMC::memorySignalFired);
-    if (!regs || !loop || !actmon || !memorySignal || loop->addEventSource(actmon) != kIOReturnSuccess ||
-        loop->addEventSource(memorySignal) != kIOReturnSuccess) {
+    policySignal = IOInterruptEventSource::interruptEventSource(this, &SwitchEMC::policySignalFired);
+    if (!regs || !memoryPendingLock || !policyLock || !loop || !actmon || !memorySignal || !policySignal ||
+        loop->addEventSource(actmon) != kIOReturnSuccess || loop->addEventSource(memorySignal) != kIOReturnSuccess ||
+        loop->addEventSource(policySignal) != kIOReturnSuccess) {
         snprintf(why, size, "no ACTMON mapping or work loop");
         return false;
     }
     memorySignal->enable();
+    policySignal->enable();
     for (IOInterruptEventSource *&source : signal) {
         source = IOInterruptEventSource::interruptEventSource(this, &SwitchEMC::signalFired);
         if (!source || loop->addEventSource(source) != kIOReturnSuccess) {
@@ -441,6 +491,17 @@ IOReturn SwitchEMC::displayAction(OSObject *owner, void *bytes, void *result, vo
 
 int SwitchEMC::reserveDisplay(uint64_t bytes)
 {
+    if (bytes <= __atomic_load_n(&gDisplayBytes, __ATOMIC_ACQUIRE)) {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(policyLock);
+        pendingDisplayBytes = bytes;
+        policyPendingMask |= kPolicyDisplayLower;
+        const bool kick = !policySignalQueued;
+        policySignalQueued = true;
+        if (kick)
+            policySignal->interruptOccurred(nullptr, nullptr, 0);
+        IOSimpleLockUnlockEnableInterrupt(policyLock, s);
+        return 0;
+    }
     int error = 0;
     loop->runAction(&SwitchEMC::displayAction, this, &bytes, &error);
     return error;
@@ -515,47 +576,96 @@ void SwitchEMC::applyBoostCapLocked()
     program();
 }
 
-IOReturn SwitchEMC::boostCapAction(OSObject *owner, void *, void *, void *, void *)
+void SwitchEMC::kickPolicy(uint32_t bits)
 {
-    auto *self = static_cast<SwitchEMC *>(owner);
-    if (!self->fixed)
-        self->applyBoostCapLocked();
-    return kIOReturnSuccess;
+    if (!policyLock || !policySignal)
+        return;
+    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(policyLock);
+    policyPendingMask |= bits;
+    const bool kick = !policySignalQueued;
+    policySignalQueued = true;
+    if (kick)
+        policySignal->interruptOccurred(nullptr, nullptr, 0);
+    IOSimpleLockUnlockEnableInterrupt(policyLock, s);
 }
 
-IOReturn SwitchEMC::thermalAction(OSObject *owner, void *millicArg, void *, void *, void *)
+void SwitchEMC::policySignalFired(OSObject *owner, IOInterruptEventSource *, int)
 {
     auto *self = static_cast<SwitchEMC *>(owner);
-    const int socMillic = *static_cast<const int *>(millicArg);
-    const bool allow = switch_emc_thermal_safe(self->thermalBoostAllowed, socMillic);
-    if (allow == self->thermalBoostAllowed || self->fixed)
-        return kIOReturnSuccess;
-    self->thermalBoostAllowed = allow;
-    self->applyBoostCapLocked();
-    return kIOReturnSuccess;
+    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(self->policyLock);
+    const uint32_t mask = self->policyPendingMask;
+    const int socMillic = self->pendingSocMillic;
+    const bool batBoost = self->pendingBatteryBoost;
+    const uint64_t displayBytes = self->pendingDisplayBytes;
+    self->policyPendingMask = 0;
+    self->policySignalQueued = false;
+    IOSimpleLockUnlockEnableInterrupt(self->policyLock, s);
+
+    self->drainPendingMemory();
+    if ((mask & kPolicyGovern) && !self->governing && !self->asleep)
+        (void)governAction(self, nullptr, nullptr, nullptr, nullptr);
+    if (mask & kPolicyDisplayLower) {
+        const unsigned floor = switch_display::row(self->khz, self->count, displayBytes);
+        if (floor < self->count && floor <= self->cur) {
+            __atomic_store_n(&gDisplayBytes, displayBytes, __ATOMIC_RELEASE);
+            if (self->governing)
+                self->program();
+        }
+    }
+    bool needCap = (mask & kPolicyBoostCap) != 0;
+    if ((mask & kPolicyThermal) && !self->fixed) {
+        const bool allow = switch_emc_thermal_safe(self->thermalBoostAllowed, socMillic);
+        if (allow != self->thermalBoostAllowed) {
+            self->thermalBoostAllowed = allow;
+            needCap = true;
+        }
+    }
+    if ((mask & kPolicyBatteryBoost) && !self->fixed) {
+        if (batBoost != self->batteryBoostAllowed) {
+            self->batteryBoostAllowed = batBoost;
+            needCap = true;
+        }
+    }
+    if (needCap && !self->fixed)
+        self->applyBoostCapLocked();
+    if ((mask & kPolicyRetick) && self->governing) {
+        if (!switchperf::running())
+            self->moveTo(self->topRow(), SWITCH_EMC_REASON_UNTICKED);
+        self->program();
+    }
 }
 
 void SwitchEMC::thermalUpdate(int socMillic)
 {
-    if (hasBoostRates())
-        loop->runAction(&SwitchEMC::thermalAction, this, &socMillic);
-}
-
-IOReturn SwitchEMC::batteryBoostAction(OSObject *owner, void *allowedArg, void *, void *, void *)
-{
-    auto *self = static_cast<SwitchEMC *>(owner);
-    const bool allow = *static_cast<const bool *>(allowedArg);
-    if (allow == self->batteryBoostAllowed || self->fixed)
-        return kIOReturnSuccess;
-    self->batteryBoostAllowed = allow;
-    self->applyBoostCapLocked();
-    return kIOReturnSuccess;
+    if (!hasBoostRates() || !policyLock || !policySignal)
+        return;
+    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(policyLock);
+    pendingSocMillic = socMillic;
+    policyPendingMask |= kPolicyThermal;
+    const bool kick = !policySignalQueued;
+    policySignalQueued = true;
+    if (kick)
+        policySignal->interruptOccurred(nullptr, nullptr, 0);
+    IOSimpleLockUnlockEnableInterrupt(policyLock, s);
 }
 
 void SwitchEMC::setBatteryBoostAllowed(bool allowed)
 {
-    if (hasBoostRates())
-        loop->runAction(&SwitchEMC::batteryBoostAction, this, &allowed);
+    if (!hasBoostRates() || !policyLock || !policySignal)
+        return;
+    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(policyLock);
+    pendingBatteryBoost = allowed;
+    policyPendingMask |= kPolicyBatteryBoost;
+    const bool kick = !policySignalQueued;
+    policySignalQueued = true;
+    if (kick)
+        policySignal->interruptOccurred(nullptr, nullptr, 0);
+    IOSimpleLockUnlockEnableInterrupt(policyLock, s);
+}
+
+void SwitchEMC::governAsync()
+{
+    kickPolicy(kPolicyGovern);
 }
 
 #include "SwitchEMCHints.h"
@@ -633,7 +743,7 @@ extern "C" void switch_emc_hint(unsigned int hint)
     if (!emc)
         return;
     if (hint == SWITCH_PERF_HINT_BOOT_DONE) {
-        emc->govern();
+        emc->governAsync();
     } else {
         emc->hint();
     }

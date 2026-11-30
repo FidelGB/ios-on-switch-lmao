@@ -25,6 +25,7 @@ public:
     bool init(uint32_t asid, const UsbStaticMap &layout, char *why, size_t whySize);
     // The swgroup to this directory (TegraSMMU.h tegra_smmu_attach; tegra_smmu_resume programs it again after SC7).
     bool attach(uint32_t asidReg, uint32_t translationReg, uint32_t translationBits, char *why, size_t whySize);
+    void destroy();
 
     bool attached() const
     {
@@ -47,7 +48,8 @@ public:
 
     // `pages` window pages, the first `alignPages`-aligned, page i at the physical page fill's mapPage(i, pa) gives it,
     // then one clean (no SMMU flush on fresh granules). The window index, or -1.
-    template <class Fill> int64_t mapUnlocked(uint32_t pages, uint32_t alignPages, Fill fill)
+    template <class Fill>
+    int64_t mapUnlocked(uint32_t pages, uint32_t alignPages, Fill fill, bool writable = true)
     {
 #if SWITCH_STATS_IO
         const uint64_t entered = mach_absolute_time();
@@ -57,8 +59,8 @@ public:
         int64_t index = window_.take(reserved, align);
         if (index >= 0) {
             const uint64_t base = window_.iova(static_cast<uint32_t>(index));
-            const bool ok = fill([this, base](uint32_t i, uint64_t pa) {
-                return domain_.map(base + static_cast<uint64_t>(i) * UsbIovaWindow::kPage, &pa, 1, true);
+            const bool ok = fill([this, base, writable](uint32_t i, uint64_t pa) {
+                return domain_.map(base + static_cast<uint64_t>(i) * UsbIovaWindow::kPage, &pa, 1, writable);
             });
             if (ok) {
                 publishFresh();
@@ -78,10 +80,11 @@ public:
         return index;
     }
 
-    template <class Fill> int64_t map(uint32_t pages, uint32_t alignPages, Fill fill)
+    template <class Fill>
+    int64_t map(uint32_t pages, uint32_t alignPages, Fill fill, bool writable = true)
     {
         lock();
-        const int64_t index = mapUnlocked(pages, alignPages, fill);
+        const int64_t index = mapUnlocked(pages, alignPages, fill, writable);
         unlock();
         return index;
     }
@@ -148,6 +151,8 @@ private:
     UsbIovaWindow window_;
     UsbStaticMap map_ = {};
     uint32_t asid_ = 0;
+    uint32_t asidReg_ = 0;
+    uint32_t usedCount_ = 0;
     bool attached_ = false;
 #if SWITCH_STATS_IO
     Cost cost_ = {};

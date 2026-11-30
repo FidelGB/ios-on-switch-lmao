@@ -2,10 +2,12 @@
 // //drivers/SwitchUSB/test without pulling in SwitchBattery's full harness.
 #ifndef SWITCH_TEST_SWITCH_PD_NONBLOCKING_STUBS_H
 #define SWITCH_TEST_SWITCH_PD_NONBLOCKING_STUBS_H
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -19,6 +21,7 @@ constexpr IOReturn kIOReturnSuccess = 0;
 constexpr IOReturn kIOReturnNoResources = 0x2be;
 constexpr UInt32 kIOMessageSystemWillPowerOff = 0xe0000250;
 constexpr UInt32 kIOMessageSystemWillRestart = 0xe0000310;
+constexpr uint32_t THREAD_UNINT = 0;
 
 inline uint64_t gPdNow = 0;
 inline uint64_t gPdSleptMs = 0;
@@ -83,6 +86,8 @@ struct PdStubPanic : std::runtime_error {
 }
 
 struct IOLock {
+    std::mutex mutex;
+    std::condition_variable cv;
     bool held = false;
 };
 
@@ -96,14 +101,34 @@ inline void IOLockFree(IOLock *lock)
     delete lock;
 }
 
-inline void IOLockLock(IOLock *lock)
+__attribute__((no_thread_safety_analysis)) inline void IOLockLock(IOLock *lock)
 {
+    lock->mutex.lock();
     lock->held = true;
 }
 
-inline void IOLockUnlock(IOLock *lock)
+__attribute__((no_thread_safety_analysis)) inline void IOLockUnlock(IOLock *lock)
 {
     lock->held = false;
+    lock->mutex.unlock();
+}
+
+__attribute__((no_thread_safety_analysis)) inline int IOLockSleep(IOLock *lock, void *, uint32_t)
+{
+    std::unique_lock<std::mutex> held(lock->mutex, std::adopt_lock);
+    lock->held = false;
+    lock->cv.wait(held);
+    lock->held = true;
+    held.release();
+    return 0;
+}
+
+inline void IOLockWakeup(IOLock *lock, void *, bool oneThread)
+{
+    if (oneThread)
+        lock->cv.notify_one();
+    else
+        lock->cv.notify_all();
 }
 
 #define OSDeclareDefaultStructors(cls) \
@@ -146,7 +171,15 @@ public:
 class IOWorkLoop;
 class IOService;
 
-class IONotifier : public OSObject {};
+class IONotifier : public OSObject {
+public:
+    bool removed = false;
+
+    void remove()
+    {
+        removed = true;
+    }
+};
 
 using IOServiceInterestHandler = IOReturn (*)(void *target, void *refCon, UInt32 messageType, IOService *provider,
                                               void *messageArgument, vm_size_t argSize);
@@ -182,6 +215,14 @@ public:
         retain();
         return true;
     }
+
+    void detach(IOService *)
+    {
+        release();
+    }
+
+    virtual void stop(IOService *)
+    {}
 
     void registerService()
     {}
@@ -221,8 +262,16 @@ public:
         return new IOWorkLoop;
     }
 
+    int removedSources = 0;
+
     IOReturn addEventSource(IOEventSource *)
     {
+        return kIOReturnSuccess;
+    }
+
+    IOReturn removeEventSource(IOEventSource *)
+    {
+        ++removedSources;
         return kIOReturnSuccess;
     }
 

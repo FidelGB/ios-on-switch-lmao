@@ -6,6 +6,7 @@
 // not held, a detach from another provider, a timer fired that is not armed) panics: the scenario fails.
 #ifndef SWITCH_TEST_SWITCH_CHARGING_STUBS_H
 #define SWITCH_TEST_SWITCH_CHARGING_STUBS_H
+#include <algorithm>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -41,9 +42,17 @@ inline uint64_t mach_absolute_time()
     return gNow;
 }
 
+constexpr uint64_t NSEC_PER_MSEC = 1000000ull;
+constexpr uint32_t kIOTimeOptionsWithLeeway = 1u;
+
 inline void absolutetime_to_nanoseconds(uint64_t abs, uint64_t *ns)
 {
     *ns = abs;
+}
+
+inline void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *abs)
+{
+    *abs = ns;
 }
 
 // Wall-clock seconds, as clock_get_calendar_microtime gives them: the fake clock from 2026-11-25 00:00 UTC.
@@ -116,6 +125,11 @@ struct Panic : std::runtime_error {
     throw Panic(line);
 }
 
+inline void (*gAsyncDrainHook)() = nullptr;
+inline bool gAsyncDraining = false;
+
+constexpr int THREAD_UNINT = 0;
+
 // IOLock: a plain flag that catches recursion.
 struct IOLock {
     bool held = false;
@@ -143,6 +157,108 @@ inline void IOLockUnlock(IOLock *lock)
     if (!lock->held)
         throw Panic("IOLock released while not held");
     lock->held = false;
+}
+
+inline int IOLockSleep(IOLock *lock, void *, int)
+{
+    if (!lock->held)
+        throw Panic("IOLockSleep without lock held");
+    lock->held = false;
+    if (gAsyncDrainHook && !gAsyncDraining) {
+        gAsyncDraining = true;
+        gAsyncDrainHook();
+        gAsyncDraining = false;
+    }
+    lock->held = true;
+    return 0;
+}
+
+inline void IOLockWakeup(IOLock *, void *, bool)
+{}
+
+struct IOSimpleLock {
+    bool held = false;
+};
+
+using IOInterruptState = unsigned;
+
+inline IOSimpleLock *IOSimpleLockAlloc()
+{
+    return new IOSimpleLock;
+}
+
+inline void IOSimpleLockFree(IOSimpleLock *lock)
+{
+    delete lock;
+}
+
+inline IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *lock)
+{
+    if (lock->held)
+        throw Panic("IOSimpleLock taken twice");
+    lock->held = true;
+    return 1;
+}
+
+inline void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *lock, IOInterruptState)
+{
+    if (!lock->held)
+        throw Panic("IOSimpleLock released while not held");
+    lock->held = false;
+}
+
+using thread_call_param_t = void *;
+using thread_call_func_t = void (*)(thread_call_param_t, thread_call_param_t);
+constexpr unsigned THREAD_CALL_PRIORITY_KERNEL = 0;
+constexpr unsigned THREAD_CALL_OPTIONS_ONCE = 1u;
+
+struct thread_call {
+    thread_call_func_t fn = nullptr;
+    thread_call_param_t p0 = nullptr;
+    bool pending = false;
+};
+
+using thread_call_t = thread_call *;
+inline std::vector<thread_call *> gThreadCalls;
+
+inline thread_call_t thread_call_allocate_with_options(thread_call_func_t fn, thread_call_param_t p0, unsigned,
+                                                       unsigned)
+{
+    auto *c = new thread_call{fn, p0, false};
+    gThreadCalls.push_back(c);
+    return c;
+}
+
+inline bool thread_call_enter(thread_call_t call)
+{
+    if (!call)
+        return false;
+    const bool was = call->pending;
+    call->pending = true;
+    return was;
+}
+
+inline bool thread_call_cancel(thread_call_t call)
+{
+    if (!call)
+        return false;
+    const bool was = call->pending;
+    call->pending = false;
+    return was;
+}
+
+inline bool thread_call_cancel_wait(thread_call_t call)
+{
+    return thread_call_cancel(call);
+}
+
+inline bool thread_call_free(thread_call_t call)
+{
+    if (!call)
+        return true;
+    gThreadCalls.erase(std::remove(gThreadCalls.begin(), gThreadCalls.end(), call), gThreadCalls.end());
+    delete call;
+    return true;
 }
 
 #define OSDeclareDefaultStructors(cls) \
@@ -311,7 +427,11 @@ constexpr UInt32 kIOMessageSystemWillSleep = 0xe0000280;
 typedef IOReturn (*IOServiceInterestHandler)(void *target, void *refCon, UInt32 messageType, IOService *provider,
                                              void *messageArgument, vm_size_t argSize);
 
-class IONotifier : public OSObject {};
+class IONotifier : public OSObject {
+public:
+    void remove()
+    {}
+};
 
 struct StubPowerInterest {
     IOServiceInterestHandler handler;
@@ -364,8 +484,14 @@ public:
         return true;
     }
 
-    void free() override
+    virtual void stop(IOService *)
     {}
+
+    void free() override
+    {
+        auto &all = published();
+        all.erase(std::remove(all.begin(), all.end(), this), all.end());
+    }
 
     bool attach(IOService *to)
     {
@@ -543,6 +669,8 @@ public:
 class IOWorkLoop : public OSObject {
 public:
     typedef IOReturn (*Action)(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3);
+    unsigned runActionCount = 0;
+    unsigned inGateDepth = 0;
 
     static IOWorkLoop *workLoop()
     {
@@ -562,7 +690,11 @@ public:
     IOReturn runAction(Action action, OSObject *target, void *a0 = nullptr, void *a1 = nullptr, void *a2 = nullptr,
                        void *a3 = nullptr)
     {
-        return action(target, a0, a1, a2, a3);
+        ++runActionCount;
+        ++inGateDepth;
+        const IOReturn r = action(target, a0, a1, a2, a3);
+        --inGateDepth;
+        return r;
     }
 };
 
@@ -571,7 +703,13 @@ public:
     typedef void (*Action)(OSObject *owner, IOInterruptEventSource *sender, int count);
     Action action = nullptr;
     IOService *provider = nullptr;
+    bool pending = false;
     static inline std::vector<IOInterruptEventSource *> all;
+
+    ~IOInterruptEventSource() override
+    {
+        all.erase(std::remove(all.begin(), all.end(), this), all.end());
+    }
 
     static IOInterruptEventSource *interruptEventSource(OSObject *owner, Action action, IOService *provider = nullptr,
                                                         int = 0)
@@ -589,6 +727,12 @@ public:
         if (enabled)
             action(owner, this, 1);
     }
+
+    void interruptOccurred(void *, IOService *, int)
+    {
+        if (enabled)
+            pending = true;
+    }
 };
 
 class IOTimerEventSource : public IOEventSource {
@@ -597,8 +741,15 @@ public:
     Action action = nullptr;
     bool armed = false;
     uint64_t deadline = 0;
+    uint32_t lastOptions = 0;
+    uint64_t lastLeeway = 0;
     unsigned index = 0;  // creation order
     static inline std::vector<IOTimerEventSource *> all;
+
+    ~IOTimerEventSource() override
+    {
+        all.erase(std::remove(all.begin(), all.end(), this), all.end());
+    }
 
     static IOTimerEventSource *timerEventSource(OSObject *owner, Action action)
     {
@@ -614,6 +765,17 @@ public:
     {
         armed = true;
         deadline = gNow + timeout * 1000000ull;
+        lastOptions = 0;
+        lastLeeway = 0;
+        return kIOReturnSuccess;
+    }
+
+    IOReturn setTimeout(uint32_t options, uint64_t interval, uint64_t leeway)
+    {
+        armed = true;
+        deadline = gNow + interval;
+        lastOptions = options;
+        lastLeeway = leeway;
         return kIOReturnSuccess;
     }
 
@@ -628,6 +790,11 @@ public:
             throw Panic("timer fired while not armed");
         armed = false;
         action(owner, this);
+        if (gAsyncDrainHook && !gAsyncDraining) {
+            gAsyncDraining = true;
+            gAsyncDrainHook();
+            gAsyncDraining = false;
+        }
     }
 };
 #endif

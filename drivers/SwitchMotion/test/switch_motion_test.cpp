@@ -420,6 +420,9 @@ static unsigned gSpiSuspends = 0, gSpiResumes = 0;
 // Set by a scenario: every transfer from then on fails with it (the bus or the part broken), counted in gSpiFailed.
 static int gSpiFailure = 0;
 static unsigned gSpiFailed = 0;
+static unsigned gSpiFailAfter = 0;  // if nonzero, fail once that many more transfers succeed
+static bool gDeferAsyncSpi = false;
+static std::vector<struct tegra_spi_request *> gDeferredSpi;
 
 extern "C" int tegra_spi_init(unsigned bus)
 {
@@ -443,8 +446,12 @@ extern "C" int tegra_spi_transfer(unsigned bus, unsigned cs, const void *txv, vo
     auto *rx = static_cast<uint8_t *>(rxv);
     const uint8_t reg = tx[0] & 0x7f;
     if (gSpiFailure) {
-        ++gSpiFailed;
-        return gSpiFailure;
+        if (gSpiFailAfter > 0) {
+            --gSpiFailAfter;
+        } else {
+            ++gSpiFailed;
+            return gSpiFailure;
+        }
     }
     gChip->access();
     if (tx[0] & 0x80) {
@@ -461,6 +468,28 @@ extern "C" int tegra_spi_transfer(unsigned bus, unsigned cs, const void *txv, vo
     }
     gChip->endTransfer();
     return 0;
+}
+
+extern "C" int tegra_spi_submit_async(unsigned bus, struct tegra_spi_request *req)
+{
+    REQUIRE(bus == 4 && req && req->complete);
+    if (gDeferAsyncSpi) {
+        gDeferredSpi.push_back(req);
+        return TEGRA_SPI_OK;
+    }
+    const int status = tegra_spi_transfer(bus, req->cs, req->tx, req->rx, req->len);
+    req->complete(req->ctx, status);
+    return TEGRA_SPI_OK;
+}
+
+static void pumpDeferredSpi()
+{
+    while (!gDeferredSpi.empty()) {
+        struct tegra_spi_request *req = gDeferredSpi.front();
+        gDeferredSpi.erase(gDeferredSpi.begin());
+        const int status = tegra_spi_transfer(4, req->cs, req->tx, req->rx, req->len);
+        req->complete(req->ctx, status);
+    }
 }
 
 static IOService gNub;  // PX2's interrupt nub
@@ -502,6 +531,7 @@ struct HidDevice : IOService {
     IOWorkLoop *sharedLoop = nullptr;
     SwitchHIDFeatureHandler handler = nullptr;
     void *context = nullptr;
+    bool handlerInstalledAtCreate = false;
     std::vector<SwitchMotionReport> reports;
     std::vector<uint64_t> times;     // switch_hid_post_at's sample times (0: switch_hid_post)
     mutable unsigned forgotten = 0;  // switch_hid_forget_latest calls
@@ -524,7 +554,8 @@ struct HidDevice : IOService {
 static bool gTimedPosts = true;  // switch_hid_supports_timestamps
 static std::vector<HidDevice *> gHid;
 
-IOService *switch_hid_create(SwitchHIDKind kind, IOWorkLoop *sharedLoop)
+IOService *switch_hid_create(SwitchHIDKind kind, IOWorkLoop *sharedLoop, SwitchHIDFeatureHandler featureHandler,
+                             void *featureContext, SwitchHIDCopyEventHandler, void *)
 {
     auto *device = new HidDevice;
     device->kind = kind;
@@ -532,13 +563,23 @@ IOService *switch_hid_create(SwitchHIDKind kind, IOWorkLoop *sharedLoop)
         sharedLoop->retain();
         device->sharedLoop = sharedLoop;
     }
+    if (featureHandler) {
+        device->handler = featureHandler;
+        device->context = featureContext;
+        device->handlerInstalledAtCreate = true;
+    }
     gHid.push_back(device);
     return device;
 }
 
+IOService *switch_hid_create(SwitchHIDKind kind, IOWorkLoop *sharedLoop)
+{
+    return switch_hid_create(kind, sharedLoop, nullptr, nullptr, nullptr, nullptr);
+}
+
 IOService *switch_hid_create(SwitchHIDKind kind)
 {
-    return switch_hid_create(kind, nullptr);
+    return switch_hid_create(kind, nullptr, nullptr, nullptr, nullptr, nullptr);
 }
 
 constexpr IOReturn kNotReady = (IOReturn)0xe00002d7;  // IOHIDDevice::handleReport before it is ready
@@ -696,6 +737,14 @@ static bool logged(const std::string &line)
     return false;
 }
 
+static bool loggedSubstr(const std::string &needle)
+{
+    for (const std::string &l : gLog)
+        if (l.find(needle) != std::string::npos)
+            return true;
+    return false;
+}
+
 static void expectLog(const std::string &line, const std::string &what)
 {
     check(logged(line), what + ": log line \"" + line + "\"");
@@ -755,6 +804,10 @@ static void teardown()
     gDisplayLit = false;
     gSpiFailure = 0;
     gSpiFailed = 0;
+    gSpiFailAfter = 0;
+    gDeferAsyncSpi = false;
+    gDeferredSpi.clear();
+    IOTimerEventSource::deferUsTimers = false;
 }
 
 // What start() sends an ICM-42607 after identifying it: reset (TDK inv_imu_device_reset), interface and INT2 set-up,
@@ -1657,4 +1710,131 @@ TEST(SwitchMotion, Icm42607StepDownHoldoff)
 TEST(SwitchMotion, SharedWorkLoop)
 {
     sharedWorkLoop();
+}
+
+TEST(SwitchMotion, HandlerBeforeStartAndProgramTimerOnlyOnWake)
+{
+    Icm42607 chip;
+    check(start(chip), "program timer: started");
+    for (SwitchHIDKind k : {kSwitchHIDAccelerometer, kSwitchHIDGyro, kSwitchHIDDeviceMotion}) {
+        HidDevice *dev = hid(k);
+        ASSERT_NE(dev, nullptr);
+        EXPECT_TRUE(dev->handlerInstalledAtCreate);
+    }
+
+    ASSERT_GE(IOTimerEventSource::all.size(), 3u);
+    IOTimerEventSource *programTimer = IOTimerEventSource::all[1];
+    IOTimerEventSource::deferUsTimers = true;
+    const unsigned armsBefore = programTimer->usArms;
+
+    // Accel Off -> On with deferred async SPI + deferred 200 us programTimer: never blocks work loop.
+    gDeferAsyncSpi = true;
+    setInterval(kSwitchHIDAccelerometer, 40000);
+    EXPECT_FALSE(gDeferredSpi.empty());
+    EXPECT_FALSE(dataReady()->enabled);
+    pumpDeferredSpi();
+    gDeferAsyncSpi = false;
+    EXPECT_TRUE(programTimer->armed);
+    EXPECT_EQ(programTimer->us, 200u);
+    EXPECT_EQ(programTimer->usArms, armsBefore + 1);
+    EXPECT_FALSE(dataReady()->enabled);
+    programTimer->fire();
+    EXPECT_TRUE(dataReady()->enabled);
+
+    // Accel ODR change while already On: must NOT arm 200 us wait.
+    const unsigned armsAfterOn = programTimer->usArms;
+    setInterval(kSwitchHIDAccelerometer, 10000);
+    EXPECT_FALSE(programTimer->armed);
+    EXPECT_EQ(programTimer->usArms, armsAfterOn);
+
+    // Gyro joins (Off -> On): must arm 200 us programTimer.
+    setInterval(kSwitchHIDGyro, 5000);
+    EXPECT_TRUE(programTimer->armed);
+    EXPECT_EQ(programTimer->us, 200u);
+    EXPECT_EQ(programTimer->usArms, armsAfterOn + 1);
+    programTimer->fire();
+
+    // Both clients off: power-off must NOT arm 200 us wait.
+    const unsigned armsBeforeOff = programTimer->usArms;
+    setInterval(kSwitchHIDGyro, 0);
+    setInterval(kSwitchHIDAccelerometer, 0);
+    EXPECT_FALSE(programTimer->armed);
+    EXPECT_EQ(programTimer->usArms, armsBeforeOff);
+    EXPECT_FALSE(dataReady()->enabled);
+
+    expectClean("program timer wake-only");
+    teardown();
+}
+
+TEST(SwitchMotion, FifoDrainMidLoopErrorAndEmptyMarker)
+{
+    {  // Mid-loop SPI error on chunk 2 of a 20-record FIFO drain aborts cleanly without decoding zeroed data.
+        Icm42607 chip;
+        check(start(chip), "fifo mid-loop error: started");
+        setFeature(kSwitchHIDGyro, 5000, 15000);
+        gNow += 70000000;
+        const int16_t accel[3] = {0, 0, 4096}, gyro[3] = {10, 20, 30};
+        for (unsigned i = 0; i < 20; ++i)
+            chip.produce(accel, gyro);
+        // Allow INT_STATUS/FIFO_COUNT read + chunk 1 (15 records), fail chunk 2 (5 records).
+        gSpiFailure = TEGRA_SPI_EIO;
+        gSpiFailAfter = 2;
+        deliver();
+        EXPECT_EQ(gSpiFailed, 1u);
+        EXPECT_FALSE(dataReady()->enabled);
+        EXPECT_FALSE(loggedSubstr("FIFO record header"));
+        EXPECT_TRUE(loggedSubstr("SPI4 read of ICM-42607-P register 0x3f failed (-5)"));
+        teardown();
+    }
+    {  // Empty FIFO_DATA (0x80 FifoHeaderMsg) does not mark fifoLogged and counts toward stuck limit.
+        Icm42607 chip;
+        check(start(chip), "fifo empty marker: started");
+        setFeature(kSwitchHIDGyro, 5000, 15000);
+        gNow += 70000000;
+        const int16_t accel[3] = {0, 0, 4096}, gyro[3] = {10, 20, 30};
+        // Put 3 records so FIFO_THS raises, then replace first byte with 0x80 (FifoHeaderMsg).
+        for (unsigned i = 0; i < 65; ++i) {
+            chip.fifo.clear();
+            for (unsigned r = 0; r < 3; ++r)
+                chip.produce(accel, gyro);
+            chip.fifo[0][0] = 0x80;
+            deliver();
+        }
+        EXPECT_FALSE(loggedSubstr("FIFO batching on:"));
+        EXPECT_TRUE(loggedSubstr("fired 65 times in a row with the FIFO empty"));
+        EXPECT_FALSE(dataReady()->enabled);
+        teardown();
+    }
+}
+
+TEST(SwitchMotion, ResumeOnBrokenSkipsHardwareAndStopCleansUp)
+{
+    {  // Broken part stays untouched across suspend/resume.
+        Icm42607 chip;
+        check(start(chip), "broken resume: started");
+        setInterval(kSwitchHIDAccelerometer, 10000);
+        IOTimerEventSource::last->fire();  // watchdog -> giveUp() -> broken = true
+        chip.ops.clear();
+        switch_motion_suspend();
+        switch_motion_resume();
+        EXPECT_TRUE(chip.ops.empty());
+        EXPECT_FALSE(dataReady()->enabled);
+        teardown();
+    }
+    {  // stop() clears gMotion, clears child HID feature handlers, and cancels timers.
+        Icm42607 chip;
+        check(start(chip), "stop cleanup: started");
+        setInterval(kSwitchHIDAccelerometer, 10000);
+        SwitchMotion *driver = gMotion;
+        ASSERT_NE(driver, nullptr);
+        driver->stop(IOService::getResourceService());
+        EXPECT_EQ(gMotion, nullptr);
+        for (SwitchHIDKind k : {kSwitchHIDAccelerometer, kSwitchHIDGyro, kSwitchHIDDeviceMotion})
+            EXPECT_EQ(hid(k)->handler, nullptr);
+        EXPECT_FALSE(dataReady()->enabled);
+        for (IOTimerEventSource *t : IOTimerEventSource::all)
+            EXPECT_FALSE(t->armed);
+        driver->detach(IOService::getResourceService());
+        teardown();
+    }
 }

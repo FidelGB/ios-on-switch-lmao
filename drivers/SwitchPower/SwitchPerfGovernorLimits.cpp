@@ -204,7 +204,7 @@ extern "C" void switch_perf_set_low_power_mode(bool on)
     if (__atomic_exchange_n(&switchperf::gLowPowerMode, on, __ATOMIC_SEQ_CST) == on)
         return;
     republishLimits();
-    const bool game = __atomic_load_n(&switchperf::gGameModeActive, __ATOMIC_ACQUIRE);
+    const bool game = __atomic_load_n(&switchperf::gGameGroupCount, __ATOMIC_ACQUIRE) != 0;
     switch_gpu_mode_notify(game ? 1 : 0, on ? 1 : 0);
     switch_emc_power_mode(on, game);
     switch_thermal_dock_changed();

@@ -62,10 +62,11 @@ struct SwitchPDState {
     uint16_t inputLimitMilliamps;  // its operating current: the BQ24193 input current limit for it, 0 = none
 };
 
-// Adds a listener (at most 4; for the life of the boot) and starts the PD service on first use (may sleep: I2C,
+// Adds a listener (at most 4) and starts the PD service on first use (may sleep: I2C,
 // GPIO, GIC). The listener runs on the PD work loop after every ALERT and role change, and once right away with the
 // current state; keep it short. Returns 0, or -1 when the controller is not there (the listener is then never called).
 int switch_pd_add_listener(void (*listener)(void *context, const struct SwitchPDState *state), void *context);
+void switch_pd_remove_listener(void (*listener)(void *context, const struct SwitchPDState *state), void *context);
 
 // Host mode packaged and working (true) or gone for this boot (false: its bring-up failed). Without it the port is
 // sink-only. Thread context; 0, or -1 without the controller.

@@ -250,3 +250,46 @@ TEST(SwitchHIDFastPath, ConcurrentDispatchForgetAndCopyHasNoUseAfterFree)
     iface->release();
     motionDev->release();
 }
+
+TEST(SwitchHIDFastPath, ConcurrentPublishedSerializesVtableInstall)
+{
+    initOrigVtable();
+    auto *motionDev = new IOService;
+    auto *iface = new IOService;
+    iface->setProvider(motionDev);
+    constexpr unsigned kThreads = 4;
+    std::vector<TestEventDriver *> drivers;
+    for (unsigned i = 0; i < kThreads; ++i) {
+        auto *drv = new TestEventDriver;
+        drv->setProvider(iface);
+        drv->installFakeVtable(gOrigVtable);
+        drivers.push_back(drv);
+    }
+
+    switch_hid_fastpath_watch(motionDev);
+    ASSERT_NE(IOService::gHandler, nullptr);
+
+    std::atomic<bool> go{false};
+    std::vector<std::thread> threads;
+    for (unsigned i = 0; i < kThreads; ++i) {
+        threads.emplace_back([&, i] {
+            while (!go.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            for (unsigned n = 0; n < 32; ++n)
+                EXPECT_TRUE(IOService::gHandler(IOService::gTarget, IOService::gRefCon, drivers[i], nullptr));
+        });
+    }
+    go.store(true, std::memory_order_release);
+    for (std::thread &th : threads)
+        th.join();
+
+    uintptr_t *installedTable = __atomic_load_n(&table, __ATOMIC_ACQUIRE);
+    ASSERT_NE(installedTable, nullptr);
+    for (TestEventDriver *drv : drivers) {
+        EXPECT_EQ(__atomic_load_n(reinterpret_cast<uintptr_t **>(drv), __ATOMIC_ACQUIRE), installedTable);
+        drv->restoreVtable();
+        drv->release();
+    }
+    iface->release();
+    motionDev->release();
+}

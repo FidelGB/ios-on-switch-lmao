@@ -22,6 +22,7 @@ host_shims(
         "IOKit/IOWorkLoop.h",
         "kern/clock.h",
         "kern/sched_prim.h",
+        "kern/thread_call.h",
         "libkern/OSAtomic.h",
         "os/log.h",
         "pexpert/pexpert.h",
@@ -133,6 +134,7 @@ host_test(
 host_test(
     name = "switch_touch_trace_test",
     srcs = ["switch_touch_trace_test.cpp"],
+    copts = ["-DDEVELOPMENT=1"],
     deps = [
         ":headers",
         ":kernel",

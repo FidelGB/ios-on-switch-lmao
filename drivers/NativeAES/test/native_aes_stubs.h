@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <new>
+#include <thread>
 #include <vector>
 
 using IOReturn = int32_t;
@@ -20,10 +24,141 @@ using boolean_t = int;
 using task_t = void *;
 
 constexpr IOReturn kIOReturnSuccess = 0;
+constexpr IOReturn kIOReturnNotReady = -536870184;
+constexpr IOReturn kIOReturnAborted = -536870165;
 constexpr IOReturn kIOReturnBadArgument = -536870206;
 constexpr IOReturn kIOReturnNoMemory = -536870211;
 constexpr IOReturn kIOReturnUnsupported = -536870201;
 constexpr IOReturn kIOReturnIOError = -536870187;
+
+#define IONewZero(type, count) static_cast<type *>(std::calloc((count), sizeof(type)))
+#define IODelete(ptr, type, count) \
+    do {                           \
+        (void)sizeof(type);        \
+        (void)(count);             \
+        std::free(ptr);            \
+    } while (0)
+
+using thread_call_param_t = void *;
+using thread_call_func_t = void (*)(thread_call_param_t, thread_call_param_t);
+using thread_call_priority_t = int;
+using thread_call_options_t = uint32_t;
+
+constexpr thread_call_priority_t THREAD_CALL_PRIORITY_KERNEL = 1;
+constexpr thread_call_options_t THREAD_CALL_OPTIONS_ONCE = 1u;
+
+namespace native_aes_stub {
+inline std::mutex gThreadCallPauseMu;
+inline std::condition_variable gThreadCallPauseCv;
+inline bool gThreadCallPaused = false;
+inline std::atomic<unsigned> gDescriptorsAlive{0};
+
+inline void setThreadCallPaused(bool paused)
+{
+    {
+        const std::lock_guard<std::mutex> guard(gThreadCallPauseMu);
+        gThreadCallPaused = paused;
+    }
+    if (!paused)
+        gThreadCallPauseCv.notify_all();
+}
+}  // namespace native_aes_stub
+
+struct thread_call {
+    thread_call_func_t func = nullptr;
+    thread_call_param_t param0 = nullptr;
+    thread_call_options_t options = 0;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool pending = false;
+    bool running = false;
+    bool shutdown = false;
+    std::thread worker;
+};
+
+using thread_call_t = thread_call *;
+
+inline thread_call_t thread_call_allocate_with_options(thread_call_func_t func, thread_call_param_t param0,
+                                                       thread_call_priority_t, thread_call_options_t options)
+{
+    auto *call = new thread_call;
+    call->func = func;
+    call->param0 = param0;
+    call->options = options;
+    call->worker = std::thread([call] {
+        std::unique_lock<std::mutex> lock(call->mu);
+        for (;;) {
+            call->cv.wait(lock, [call] {
+                return call->pending || call->shutdown;
+            });
+            if (call->shutdown && !call->pending)
+                return;
+            {
+                std::unique_lock<std::mutex> pauseLock(native_aes_stub::gThreadCallPauseMu);
+                if (native_aes_stub::gThreadCallPaused && !call->shutdown) {
+                    lock.unlock();
+                    native_aes_stub::gThreadCallPauseCv.wait(pauseLock, [call] {
+                        return !native_aes_stub::gThreadCallPaused ||
+                               __atomic_load_n(&call->shutdown, __ATOMIC_ACQUIRE);
+                    });
+                    pauseLock.unlock();
+                    lock.lock();
+                    continue;
+                }
+            }
+            if (!call->pending)
+                continue;
+            call->pending = false;
+            call->running = true;
+            lock.unlock();
+            call->func(call->param0, nullptr);
+            lock.lock();
+            call->running = false;
+            call->cv.notify_all();
+        }
+    });
+    return call;
+}
+
+inline boolean_t thread_call_enter(thread_call_t call)
+{
+    bool wasPending = false;
+    {
+        const std::lock_guard<std::mutex> guard(call->mu);
+        wasPending = call->pending;
+        call->pending = true;
+    }
+    call->cv.notify_all();
+    return wasPending ? 1 : 0;
+}
+
+inline boolean_t thread_call_cancel_wait(thread_call_t call)
+{
+    std::unique_lock<std::mutex> lock(call->mu);
+    const bool cancelled = call->pending;
+    call->pending = false;
+    call->cv.wait(lock, [call] {
+        return !call->running;
+    });
+    return cancelled ? 1 : 0;
+}
+
+inline boolean_t thread_call_free(thread_call_t call)
+{
+    {
+        const std::lock_guard<std::mutex> guard(call->mu);
+        __atomic_store_n(&call->shutdown, true, __ATOMIC_RELEASE);
+    }
+    call->cv.notify_all();
+    {
+        const std::lock_guard<std::mutex> pauseGuard(native_aes_stub::gThreadCallPauseMu);
+    }
+    native_aes_stub::gThreadCallPauseCv.notify_all();
+    if (call->worker.joinable())
+        call->worker.join();
+    delete call;
+    return 1;
+}
 
 constexpr IODirection kIODirectionNone = 0;
 constexpr IODirection kIODirectionIn = 1;
@@ -42,6 +177,7 @@ inline uint64_t atop_64(uint64_t pa)
 
 struct IOLock {
     std::mutex mutex;
+    bool freed = false;
 };
 
 inline IOLock *IOLockAlloc()
@@ -51,6 +187,7 @@ inline IOLock *IOLockAlloc()
 
 inline void IOLockFree(IOLock *lock)
 {
+    lock->freed = true;
     delete lock;
 }
 
@@ -184,16 +321,24 @@ public:
         return done;
     }
 
+    void retain()
+    {
+        retainCount.fetch_add(1, std::memory_order_relaxed);
+    }
+
     void release()
     {
-        if (heapOwned)
+        if (retainCount.fetch_sub(1, std::memory_order_acq_rel) == 1 && heapOwned) {
+            native_aes_stub::gDescriptorsAlive.fetch_sub(1, std::memory_order_acq_rel);
             delete this;
+        }
     }
 
     std::vector<Segment> segments;
     uint64_t total = 0;
     unsigned prepareCalls = 0;
     unsigned completeCalls = 0;
+    std::atomic<int> retainCount{1};
     bool heapOwned = false;
 };
 
@@ -204,6 +349,26 @@ public:
     virtual bool start(IOService *)
     {
         return true;
+    }
+
+    virtual void stop(IOService *)
+    {
+        ++stopCalls;
+    }
+
+    virtual void free()
+    {
+        ++freeCalls;
+    }
+
+    void retain()
+    {
+        retainCount.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void release()
+    {
+        retainCount.fetch_sub(1, std::memory_order_acq_rel);
     }
 
     virtual IOWorkLoop *getWorkLoop() const
@@ -221,6 +386,10 @@ public:
 
     void registerService()
     {}
+
+    std::atomic<int> retainCount{1};
+    unsigned stopCalls = 0;
+    unsigned freeCalls = 0;
 };
 
 enum IOAESOperation : uint32_t {

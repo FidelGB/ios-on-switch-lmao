@@ -115,7 +115,12 @@ TEST(SwitchShutdownSource, SuspendHooksPagingOffAndHaltRestart)
 
     const CodeText msg = Block(suspend, "IOReturn SwitchSuspend::powerMessage(");
     EXPECT_TRUE(msg.has("kIOMessageSystemPagingOff"));
-    EXPECT_TRUE(msg.has("switch_shutdown_paging_off()"));
+    EXPECT_TRUE(msg.has("pagingOffCall"));
+    EXPECT_TRUE(msg.has("thread_call_enter("));
+    EXPECT_FALSE(msg.has("switch_shutdown_paging_off()"));
+
+    const CodeText runOff = Block(suspend, "void SwitchSuspend::runPagingOff(");
+    EXPECT_TRUE(runOff.has("switch_shutdown_paging_off()"));
 
     const CodeText pf = Block(suspend, "IOReturn SwitchSuspend::callPlatformFunction(");
     EXPECT_TRUE(pf.has("IOPlatformHaltRestartAction"));
@@ -136,12 +141,23 @@ TEST(SwitchShutdownSource, JournalAndNvramStopWritingAtPagingOff)
     EXPECT_FALSE(sleep.has("PESyncNVRAM()"));
 
     const std::string wake = SourceText("../SwitchWake.cpp");
+    const CodeText onceCall = Block(wake, "thread_call_t onceCall(");
+    EXPECT_TRUE(onceCall.has("THREAD_CALL_OPTIONS_ONCE"));
+    const CodeText jsuspend = Block(wake, "extern \"C\" void switch_power_journal_suspend(");
+    EXPECT_TRUE(jsuspend.has("gJournalPaused"));
+    EXPECT_TRUE(jsuspend.has("gFlushCall"));
+    EXPECT_TRUE(jsuspend.has("gShotCall"));
+    EXPECT_TRUE(jsuspend.has("thread_call_cancel_wait(call)"));
+    EXPECT_TRUE(jsuspend.has("thread_call_cancel_wait(shot)"));
     const CodeText jstop = Block(wake, "extern \"C\" void switch_power_journal_shutdown(");
     EXPECT_TRUE(jstop.has("gFlushCall"));
-    EXPECT_TRUE(jstop.has("thread_call_cancel(call)"));
+    EXPECT_TRUE(jstop.has("gShotCall"));
+    EXPECT_TRUE(jstop.has("thread_call_cancel_wait(call)"));
+    EXPECT_TRUE(jstop.has("thread_call_cancel_wait(shot)"));
     EXPECT_TRUE(jstop.has("writeJournal(true, true)"));
     const CodeText wj = Block(wake, "void writeJournal(");
     EXPECT_TRUE(wj.has("gJournalStopped"));
+    EXPECT_TRUE(wj.has("gJournalPaused"));
 
     const std::string nvram = SourceText("../../SwitchNVRAM/SwitchNVRAM.cpp");
     const CodeText writeSlot = Block(nvram, "int SwitchNVRAM::writeSlot(");

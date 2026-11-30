@@ -27,18 +27,34 @@ bool UsbSmmuSpace::init(uint32_t asid, const UsbStaticMap &layout, char *why, si
     }
     const uint32_t tablePages = 1 + layout.tables();
     const auto windowPages = static_cast<uint32_t>(layout.windowBytes / UsbIovaWindow::kPage);
+    const uint32_t usedCount = windowPages ? windowPages : 1;
     lock_ = IOLockAlloc();
-    uint8_t *used = IONewZero(uint8_t, windowPages ? windowPages : 1);
+    uint8_t *used = IONewZero(uint8_t, usedCount);
     if (!lock_ || !used || !tables_.allocate(tablePages * static_cast<uint32_t>(TegraSMMUDomain::kPage)) ||
         !domain_.init(tables_.va, tables_.pa, tablePages)) {
+        if (used)
+            IODeleteData(used, uint8_t, usedCount);
+        tables_.release();
+        if (lock_) {
+            IOLockFree(lock_);
+            lock_ = nullptr;
+        }
+        domain_ = {};
         snprintf(why, whySize, "no memory for the SMMU tables");
         return false;
     }
     asid_ = asid;
     if (!layout.install(domain_)) {
+        IODeleteData(used, uint8_t, usedCount);
+        tables_.release();
+        IOLockFree(lock_);
+        lock_ = nullptr;
+        domain_ = {};
+        asid_ = 0;
         snprintf(why, whySize, "the SMMU tables cannot hold RAM's map");
         return false;
     }
+    usedCount_ = usedCount;
     window_.init(used, windowPages, layout.windowBase);
     map_ = layout;
     return true;
@@ -53,8 +69,32 @@ bool UsbSmmuSpace::attach(uint32_t asidReg, uint32_t translationReg, uint32_t tr
     (void)domain_.takeDirty(&low, &high);
     if (tegra_smmu_attach_wide(asid_, domain_.ptb(), asidReg, translationReg, translationBits, why, whySize))
         return false;
+    asidReg_ = asidReg;
     attached_ = true;
     return true;
+}
+
+void UsbSmmuSpace::destroy()
+{
+    if (attached_) {
+        tegra_smmu_detach(asid_, asidReg_);
+        attached_ = false;
+    }
+    if (window_.used) {
+        IODeleteData(window_.used, uint8_t, usedCount_);
+        window_.used = nullptr;
+    }
+    window_ = {};
+    usedCount_ = 0;
+    domain_ = {};
+    tables_.release();
+    if (lock_) {
+        IOLockFree(lock_);
+        lock_ = nullptr;
+    }
+    map_ = {};
+    asid_ = 0;
+    asidReg_ = 0;
 }
 
 void UsbSmmuSpace::unmapUnlocked(uint32_t index, uint32_t pages)

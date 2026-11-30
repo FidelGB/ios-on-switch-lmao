@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Every driver's sleep and wake hook, in order (SwitchSleepDevices.h, SwitchSuspend.h).
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOPlatformExpert.h>
 #include "../SwitchBattery/SwitchBattery.h"
 #include "../SwitchBluetooth/SwitchBluetooth.h"
@@ -40,6 +41,8 @@ bool tegra_display_resume_mode(bool darkWake);
 bool native_legacy_display_set_scanout(bool on);
 void switch_audio_suspend(void);  // SwitchAudio
 void switch_audio_resume(void);
+void switch_buttons_suspend(void);
+void switch_buttons_resume(void);
 }
 
 #if DEVELOPMENT || DEBUG
@@ -108,10 +111,12 @@ SwitchSleepWakeFlags switch_sleep_devices()
                        tegra_nvdec_suspend);  // NVDEC, NVENC, VIC, NVJPG quiesced, then host1x
     switch_sleep_timed(SWITCH_STEP_SLEEP_AUDIO, switch_audio_suspend);
     switch_sleep_timed(SWITCH_STEP_SLEEP_THERMAL, switch_thermal_suspend);
+    switch_sensors_suspend();
     switch_sleep_timed(SWITCH_STEP_SLEEP_SE, tegra_se_suspend);  // idle for BL31's context save at SYSTEM_SUSPEND
     switch_sleep_timed(SWITCH_STEP_SLEEP_NVRAM, [] {
         (void)switch_nvram_flush();
     });  // synchronous flush to Data while SD is still up
+    switch_buttons_suspend();
     switch_sleep_timed(SWITCH_STEP_SLEEP_RTC, switch_rtc_suspend);
     switch_sleep_timed(SWITCH_STEP_SLEEP_BATTERY, switch_battery_suspend);  // the gauge's alert: charge-zone edges only
     return {btWake, wifiWake};
@@ -122,7 +127,7 @@ void switch_sleep_storage()
     // The journal to Data while the SD is up: what follows is in RAM only until the wake (and lost to a forced
     // power-off).
     switch_sleep_timed(SWITCH_STEP_SLEEP_JOURNAL, [] {
-        switch_power_journal_flush(true);
+        switch_power_journal_suspend();
     });
     switch_sleep_timed(SWITCH_STEP_SLEEP_SD, switch_block_suspend);
 }
@@ -131,9 +136,11 @@ void switch_wake_devices(bool darkWake)
 {
     switch_sleep_timed(SWITCH_STEP_WAKE_SE, tegra_se_resume);
     switch_sleep_timed(SWITCH_STEP_WAKE_SD, switch_block_resume);
+    switch_power_journal_resume();
     switch_sleep_timed(SWITCH_STEP_WAKE_BATTERY, switch_battery_resume);  // the normal gauge windows, a re-read
-    switch_sleep_timed(SWITCH_STEP_WAKE_THERMAL, switch_thermal_resume);
+    switch_buttons_resume();
     switch_sleep_timed(SWITCH_STEP_WAKE_SENSORS, switch_sensors_resume);
+    switch_sleep_timed(SWITCH_STEP_WAKE_THERMAL, switch_thermal_resume);
     switch_sleep_timed(SWITCH_STEP_WAKE_HOST1X, tegra_nvdec_resume);  // before the display, which sits behind host1x
     switch_sleep_timed(SWITCH_STEP_WAKE_GPU,
                        tegra_gm20b_resume);  // before the display: its frames go through the GPU present
@@ -164,13 +171,41 @@ void switch_wake_devices(bool darkWake)
 }
 
 namespace {
+IOLock *volatile gPagingOffLock;
 volatile bool gPagingOffDone;
 volatile bool gShutdownDevicesDone;
 volatile bool gShutdownPanelDark;
+
+IOLock *pagingOffLock()
+{
+    IOLock *lock = __atomic_load_n(&gPagingOffLock, __ATOMIC_ACQUIRE);
+    if (lock)
+        return lock;
+    IOLock *fresh = IOLockAlloc();
+    IOLock *none = nullptr;
+    if (!fresh)
+        return nullptr;
+    if (__atomic_compare_exchange_n(&gPagingOffLock, &none, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return fresh;
+    IOLockFree(fresh);
+    return none;
+}
 }  // namespace
 
 extern "C" void switch_shutdown_paging_off(void)
 {
+    if (__atomic_load_n(&gPagingOffDone, __ATOMIC_ACQUIRE))
+        return;
+    if (IOLock *lock = pagingOffLock()) {
+        IOLockLock(lock);
+        if (!__atomic_load_n(&gPagingOffDone, __ATOMIC_ACQUIRE)) {
+            switch_block_paging_off();
+            switch_power_journal_shutdown();
+            __atomic_store_n(&gPagingOffDone, true, __ATOMIC_RELEASE);
+        }
+        IOLockUnlock(lock);
+        return;
+    }
     if (__atomic_exchange_n(&gPagingOffDone, true, __ATOMIC_ACQ_REL))
         return;
     switch_block_paging_off();

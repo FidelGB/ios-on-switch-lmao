@@ -13,7 +13,9 @@
 
 namespace {
 
+using switch_ios::test::Block;
 using switch_ios::test::Body;
+using switch_ios::test::CodeText;
 using switch_ios::test::Count;
 using switch_ios::test::SourceText;
 using testing::HasSubstr;
@@ -65,6 +67,53 @@ TEST(SwitchJoyConRailPairing, JoyconpairdHandsEveryRailKeyToBluetoothd)
     const std::string helper = SourceText("../helper/joyconpaird.c");
     EXPECT_THAT(helper, Not(HasSubstr("HostCapability")));
     EXPECT_THAT(Body(helper, "static void import("), HasSubstr("pair(address, name, classOfDevice,"));
+    EXPECT_THAT(helper, HasSubstr("if (data)"));
+}
+
+TEST(SwitchJoyConRailLifecycle, OffloadsHidAndPairingServicesOffRailWorkLoop)
+{
+    const std::string rail = SourceText("../SwitchJoyConRail.cpp");
+    EXPECT_THAT(rail, HasSubstr("THREAD_CALL_OPTIONS_ONCE"));
+    EXPECT_THAT(Body(rail, "void SwitchJoyConRail::hidWorker("), HasSubstr("switch_joycon_hid_create("));
+    EXPECT_THAT(Body(rail, "void SwitchJoyConRail::hidWorker("), HasSubstr("switch_joycon_hid_destroy("));
+    EXPECT_THAT(Body(rail, "void SwitchJoyConRail::dropGamepad("), Not(HasSubstr("switch_joycon_hid_destroy(")));
+    EXPECT_THAT(Body(rail, "void SwitchJoyConRail::dropGamepad("), HasSubstr("switch_joycon_hid_detach("));
+    EXPECT_THAT(Body(rail, "void SwitchJoyConRail::publishPairing("), Not(HasSubstr("registerService(")));
+    EXPECT_THAT(Body(rail, "void SwitchJoyConRail::publishPairing("), HasSubstr("thread_call_enter(s.hidCall)"));
+    EXPECT_THAT(Body(rail, "void SwitchJoyConRail::stop("), HasSubstr("IOService::stop(provider);"));
+    EXPECT_THAT(Body(rail, "void SwitchJoyConRail::free()"), HasSubstr("IOService::free();"));
+}
+
+TEST(SwitchJoyConRailLifecycle, SerializesUartMmioBoundsDrainsAndUsesAsyncSettle)
+{
+    const std::string rail = SourceText("../SwitchJoyConRail.cpp");
+    EXPECT_THAT(Body(rail, "bool SwitchJoyConRail::filter("),
+                HasSubstr("IOSimpleLockLockDisableInterrupt(s.hwLock)"));
+    EXPECT_THAT(Body(rail, "void SwitchJoyConRail::send("), HasSubstr("IOSimpleLockLockDisableInterrupt(s.hwLock)"));
+    EXPECT_THAT(Body(rail, "bool SwitchJoyConRail::deliveryPending("),
+                HasSubstr("IOSimpleLockLockDisableInterrupt(s.hwLock)"));
+    EXPECT_THAT(Body(rail, "bool SwitchJoyConRail::drainRx("), HasSubstr("count < kMaxRxDrain"));
+    EXPECT_THAT(Body(rail, "bool SwitchJoyConRail::takeDma("), HasSubstr("switch_joycon_rx_ring_snapshot("));
+    EXPECT_THAT(Body(rail, "void SwitchJoyConRail::startDma("), HasSubstr("tegra_apbdma_generation(s.dma)"));
+    EXPECT_THAT(Body(rail, "void SwitchJoyConRail::beginConfigureUart("), Not(HasSubstr("delay_for_interval")));
+    EXPECT_THAT(Body(rail, "void SwitchJoyConRail::stopDma("), Not(HasSubstr("delay_for_interval")));
+    EXPECT_THAT(Body(rail, "bool SwitchJoyConRail::quiesce("), Not(HasSubstr("delay_for_interval")));
+    EXPECT_THAT(Body(rail, "uint32_t SwitchJoyConRail::pollCadence("), HasSubstr("kScreenOffPollMS"));
+    EXPECT_THAT(rail, HasSubstr("#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO"));
+    EXPECT_THAT(Body(rail, "void SwitchJoyConRail::bluetoothAddress("), HasSubstr("__atomic_exchange_n(&hostPacked"));
+}
+
+TEST(SwitchJoyConRailLifecycle, HidReportCopyButtonsKickAndHelperCleanup)
+{
+    const std::string hid = SourceText("../SwitchJoyConHID.cpp");
+    EXPECT_EQ(Block(hid, "IOReturn sendReport(").count("readBytes("), 1u);
+    const CodeText buttonsUpdate = Block(hid, "void update(bool isLeft, bool down, uint64_t timestamp)");
+    EXPECT_FALSE(buttonsUpdate.has("runAction"));
+    EXPECT_TRUE(buttonsUpdate.has("interruptOccurred(nullptr, nullptr, 0)"));
+    const std::string nfc = SourceText("../helper/joyconnfc.c");
+    EXPECT_THAT(nfc, HasSubstr("dispatch_release(pad->arrived)"));
+    EXPECT_THAT(nfc, HasSubstr("dispatch_release(cancelled)"));
+    EXPECT_THAT(nfc, HasSubstr("dispatch_release(group)"));
 }
 
 }  // namespace

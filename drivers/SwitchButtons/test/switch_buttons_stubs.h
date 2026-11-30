@@ -89,6 +89,9 @@ public:
         return true;
     }
 
+    virtual void stop(IOService *)
+    {}
+
     bool attach(IOService *)
     {
         retain();
@@ -211,6 +214,13 @@ public:
     {
         armed = true;
         deadline = abs;
+        return kIOReturnSuccess;
+    }
+
+    IOReturn setTimeoutMS(uint32_t ms)
+    {
+        armed = true;
+        deadline = gNowNS + static_cast<uint64_t>(ms) * kMillisecondScale;
         return kIOReturnSuccess;
     }
 

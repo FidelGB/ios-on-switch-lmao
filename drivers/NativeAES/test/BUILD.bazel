@@ -11,6 +11,7 @@ host_shims(
         "OriginalIOAESAccelerator.h",
         "corecrypto/cc.h",
         "kern/task.h",
+        "kern/thread_call.h",
         "libkern/crypto/aes.h",
         "libkern/crypto/crypto_internal.h",
         "mach/vm_param.h",

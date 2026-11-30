@@ -67,6 +67,14 @@ void switchsuspend::registerStatus()
     sysctl_register_oid(&gSuspendStatusOid);
 }
 
+void switchsuspend::unregisterStatus()
+{
+    if (!gSuspendStatusOid.oid_name)
+        return;
+    sysctl_unregister_oid(&gSuspendStatusOid);
+    gSuspendStatusOid.oid_name = nullptr;
+}
+
 void SwitchSuspend::formatStatus(char *line, size_t size) const
 {
     unsigned sleepCount = 0;
@@ -79,16 +87,18 @@ void SwitchSuspend::formatStatus(char *line, size_t size) const
     uint64_t pmcArmed = 0;
     for (unsigned tries = 0; tries < 4; ++tries) {
         const uint32_t g1 = __atomic_load_n(&statusGen, __ATOMIC_ACQUIRE);
-        sleepCount = sleeps;
-        reason = lastReason;
-        wakeType = lastWakeType;
-        dark = lastDark;
-        asleepMs = lastAsleepMs;
-        avgMa = lastAvgMa;
-        gaugeOk = lastGaugeOk;
-        pmcArmed = lastPmcArmed;
+        if (g1 & 1u)
+            continue;
+        sleepCount = __atomic_load_n(&sleeps, __ATOMIC_RELAXED);
+        reason = __atomic_load_n(&lastReason, __ATOMIC_RELAXED);
+        wakeType = __atomic_load_n(&lastWakeType, __ATOMIC_RELAXED);
+        dark = __atomic_load_n(&lastDark, __ATOMIC_RELAXED);
+        asleepMs = __atomic_load_n(&lastAsleepMs, __ATOMIC_RELAXED);
+        avgMa = __atomic_load_n(&lastAvgMa, __ATOMIC_RELAXED);
+        gaugeOk = __atomic_load_n(&lastGaugeOk, __ATOMIC_RELAXED);
+        pmcArmed = __atomic_load_n(&lastPmcArmed, __ATOMIC_RELAXED);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        if ((g1 & 1u) == 0u && g1 == __atomic_load_n(&statusGen, __ATOMIC_RELAXED))
+        if (g1 == __atomic_load_n(&statusGen, __ATOMIC_ACQUIRE))
             break;
     }
     char wakeTypeTok[32];

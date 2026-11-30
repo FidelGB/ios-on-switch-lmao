@@ -67,6 +67,8 @@ constexpr uint32_t kPmcIntrPolarity = 1u << 17;
 constexpr uint32_t kWatchdogMS = 10000;  // with as much leeway (switch_check_after_ms): no wakeup of its own
 #endif
 constexpr unsigned kPmicBurst = 20;      // PMIC interrupts per second that mean the line is stuck
+constexpr unsigned kPmicMaxRetries = 5;  // transient I2C5 retries before disabling the shared PMIC IRQ
+constexpr uint32_t kPmicRetryMS = 5;
 constexpr uint32_t kBtClickHoldMS = 50;  // synthetic press duration for SpringBoard recognizers
 constexpr uint32_t kBtClickGapMS = 50;   // release gap between queued back-to-back clicks
 constexpr uint8_t kBtClickMaxQueue = 4;
@@ -124,6 +126,7 @@ class SwitchButtons : public IOService {
         IOWorkLoop *loop = nullptr;
     IOInterruptEventSource *volume[kVolumeCount] = {};
     IOInterruptEventSource *pmic = nullptr;
+    IOTimerEventSource *pmicRetryTimer = nullptr;
     IOInterruptEventSource *home = nullptr;  // software source (no provider): switch_buttons_bt_click
     IOTimerEventSource *btTimer = nullptr;   // synthetic hold/gap timer for Bluetooth clicks
     uint8_t clicks = 0;                      // SWITCH_BT_HOME | SWITCH_BT_CAPTURE asked for (atomics)
@@ -133,11 +136,19 @@ class SwitchButtons : public IOService {
 #endif
     IOService *hid = nullptr;
     uint8_t buttons = 0;
+    uint8_t pmicPendingEdges = 0;
     unsigned pmicCount = 0;
+    unsigned pmicRetryCount = 0;
     uint64_t pmicWindow = 0;
+    bool pmicDisabled = false;
+    bool pmicSuspended = false;
+    bool tornDown = false;
+    bool sourcesRemoved = false;
+    bool stopped = false;
 
     static void volumeChanged(OSObject *owner, IOInterruptEventSource *sender, int count);
     static void pmicInterrupt(OSObject *owner, IOInterruptEventSource *sender, int count);
+    static void pmicRetryFired(OSObject *owner, IOTimerEventSource *sender);
 #if DEVELOPMENT || DEBUG
     static void watchdogFired(OSObject *owner, IOTimerEventSource *sender);
 #endif
@@ -145,22 +156,29 @@ class SwitchButtons : public IOService {
     static void btTimerFired(OSObject *owner, IOTimerEventSource *sender);
     void advanceBtClicks();
     bool setUpPmic();
+    void servicePmic(bool fromIrq);
     void powerKeyOff();
+    void teardown();
     void change(uint8_t button, bool pressed, bool pulse);
     void post();
 
 public:
     bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
     void free() override;
+    void suspend();
+    void resume();
 
     void click(uint8_t which)
     {
+        if (__atomic_load_n(&stopped, __ATOMIC_ACQUIRE) || !home)
+            return;
         __atomic_fetch_or(&clicks, which, __ATOMIC_ACQ_REL);
         home->interruptOccurred(nullptr, nullptr, 0);
     }
 };
 
-static SwitchButtons *volatile gButtons;  // set once started
+static SwitchButtons *gButtons;  // set once started, cleared on stop/free
 
 OSDefineMetaClassAndStructors(SwitchButtons, IOService)
 
@@ -196,8 +214,11 @@ OSDefineMetaClassAndStructors(SwitchButtons, IOService)
     if (setUpPmic()) {
         pmic = IOInterruptEventSource::interruptEventSource(this, &SwitchButtons::pmicInterrupt,
                                                             switch_interrupt_nub(kPmicIntid, false), 0);
-        if (!pmic || loop->addEventSource(pmic) != kIOReturnSuccess)
+        pmicRetryTimer = IOTimerEventSource::timerEventSource(this, &SwitchButtons::pmicRetryFired);
+        if (!pmic || !pmicRetryTimer || loop->addEventSource(pmic) != kIOReturnSuccess ||
+            loop->addEventSource(pmicRetryTimer) != kIOReturnSuccess) {
             panic("SwitchButtons: cannot attach the MAX77620 interrupt (INTID 118)");
+        }
     }
 
     home = IOInterruptEventSource::interruptEventSource(this, &SwitchButtons::btClicks);
@@ -221,29 +242,82 @@ OSDefineMetaClassAndStructors(SwitchButtons, IOService)
     return true;
 }
 
+void SwitchButtons::teardown()
+{
+    SwitchButtons *expected = this;
+    __atomic_compare_exchange_n(&gButtons, &expected, static_cast<SwitchButtons *>(nullptr), false, __ATOMIC_ACQ_REL,
+                                __ATOMIC_ACQUIRE);
+    __atomic_store_n(&stopped, true, __ATOMIC_RELEASE);
+    if (!loop)
+        return;
+
+    // Disable and cancel inside the gate before removing so no in-flight handler can re-arm a timer.
+    loop->runAction(
+        [](OSObject *target, void *, void *, void *, void *) -> IOReturn {
+            auto *self = static_cast<SwitchButtons *>(target);
+            if (self->tornDown)
+                return kIOReturnSuccess;
+            self->tornDown = true;
+            for (auto *source : self->volume) {
+                if (source)
+                    source->disable();
+            }
+            if (self->pmic)
+                self->pmic->disable();
+            if (self->pmicRetryTimer) {
+                self->pmicRetryTimer->cancelTimeout();
+                self->pmicRetryTimer->disable();
+            }
+            if (self->home)
+                self->home->disable();
+            if (self->btTimer) {
+                self->btTimer->cancelTimeout();
+                self->btTimer->disable();
+            }
+#if DEVELOPMENT || DEBUG
+            if (self->watchdog) {
+                self->watchdog->cancelTimeout();
+                self->watchdog->disable();
+            }
+#endif
+            return kIOReturnSuccess;
+        },
+        this);
+
+    if (sourcesRemoved)
+        return;
+    sourcesRemoved = true;
+    for (auto *source : volume) {
+        if (source)
+            loop->removeEventSource(source);
+    }
+    if (pmic)
+        loop->removeEventSource(pmic);
+    if (pmicRetryTimer)
+        loop->removeEventSource(pmicRetryTimer);
+    if (home)
+        loop->removeEventSource(home);
+    if (btTimer)
+        loop->removeEventSource(btTimer);
+#if DEVELOPMENT || DEBUG
+    if (watchdog)
+        loop->removeEventSource(watchdog);
+#endif
+}
+
+void SwitchButtons::stop(IOService *provider)
+{
+    teardown();
+    IOService::stop(provider);
+}
+
 void SwitchButtons::free()
 {
-    if (loop) {
-        for (auto *source : volume) {
-            if (source)
-                loop->removeEventSource(source);
-        }
-        if (pmic)
-            loop->removeEventSource(pmic);
-        if (home)
-            loop->removeEventSource(home);
-        if (btTimer) {
-            btTimer->cancelTimeout();
-            loop->removeEventSource(btTimer);
-        }
-#if DEVELOPMENT || DEBUG
-        if (watchdog)
-            loop->removeEventSource(watchdog);
-#endif
-    }
+    teardown();
     for (auto *&source : volume)
         OSSafeReleaseNULL(source);
     OSSafeReleaseNULL(pmic);
+    OSSafeReleaseNULL(pmicRetryTimer);
     OSSafeReleaseNULL(home);
     OSSafeReleaseNULL(btTimer);
 #if DEVELOPMENT || DEBUG
@@ -294,7 +368,13 @@ bool SwitchButtons::setUpPmic()
 // Work loop: the PMIC's interrupt stays masked for the rest of the boot (nIRQ may stay low: nothing reads it again).
 void SwitchButtons::powerKeyOff()
 {
-    pmic->disable();
+    pmicDisabled = true;
+    pmicRetryCount = 0;
+    pmicPendingEdges = 0;
+    if (pmicRetryTimer)
+        pmicRetryTimer->cancelTimeout();
+    if (pmic)
+        pmic->disable();
     change(kSwitchButtonPower, false, false);
 }
 
@@ -329,51 +409,134 @@ void SwitchButtons::volumeChanged(OSObject *owner, IOInterruptEventSource *sende
     }
 }
 
-// Work loop, INTID 118 masked until return: reading ONOFFIRQ releases nIRQ.
-void SwitchButtons::pmicInterrupt(OSObject *owner, IOInterruptEventSource *, int)
+void SwitchButtons::servicePmic(bool fromIrq)
 {
-    auto *self = OSDynamicCast(SwitchButtons, owner);
-    if (!self)
+    if (tornDown || pmicSuspended || pmicDisabled)
         return;
+
     uint8_t top = 0;
     uint8_t edges = 0;
     uint8_t state = 0;
     int err = pmicRead(IrqTop, &top);
-    if (!err && (top & kTopOnOff))
+    if (!err && (top & kTopOnOff)) {
         err = pmicRead(OnOffIrq, &edges);
+        if (!err)
+            pmicPendingEdges |= edges;
+    }
     // The RTC alarm shares nIRQ; it is unmasked only around system sleep (SwitchPMIC's wake alarm).
     if (!err && (top & kTopRtc))
         switch_rtc_interrupt();
     if (!err)
         err = pmicRead(OnOffStat, &state);
     if (err) {
-        IOLog("SwitchButtons: power key off: reading the MAX77620 interrupt status failed: I2C error %d\n", err);
-        self->powerKeyOff();
+        const bool transient = err == TEGRA_I2C_EARB || err == TEGRA_I2C_ETIMEDOUT;
+        if (transient && pmicRetryTimer && pmicRetryCount < kPmicMaxRetries) {
+            ++pmicRetryCount;
+            if (pmic)
+                pmic->disable();
+            pmicRetryTimer->setTimeoutMS(kPmicRetryMS);
+            return;
+        }
+        IOLog("SwitchButtons: power key off: reading the MAX77620 interrupt status failed (retries=%u): I2C error %d\n",
+              pmicRetryCount, err);
+        powerKeyOff();
         return;
     }
 
-    const uint64_t now = mach_absolute_time();
-    uint64_t elapsedNS = 0;
-    absolutetime_to_nanoseconds(now - self->pmicWindow, &elapsedNS);
-    if (elapsedNS > 1000000000ULL) {
-        self->pmicWindow = now;
-        self->pmicCount = 0;
+    const bool rearm = pmicRetryCount > 0 || !fromIrq;
+    pmicRetryCount = 0;
+    const uint8_t allEdges = static_cast<uint8_t>(edges | pmicPendingEdges);
+    pmicPendingEdges = 0;
+    if (rearm && pmic)
+        pmic->enable();
+
+    if (fromIrq) {
+        const uint64_t now = mach_absolute_time();
+        uint64_t elapsedNS = 0;
+        absolutetime_to_nanoseconds(now - pmicWindow, &elapsedNS);
+        if (elapsedNS > 1000000000ULL) {
+            pmicWindow = now;
+            pmicCount = 0;
+        }
+        if (++pmicCount > kPmicBurst) {
+            char gic[160];
+            switch_interrupt_describe(kPmicIntid, gic, sizeof(gic));
+            IOLog("SwitchButtons: power key off: MAX77620 interrupt (INTID 118) fired %u times in %llu ms: IRQTOP %#x "
+                  "ONOFFIRQ %#x ONOFFSTAT %#x, %s\n",
+                  pmicCount, elapsedNS / 1000000, top, allEdges, state, gic);
+            powerKeyOff();
+            return;
+        }
     }
-    if (++self->pmicCount > kPmicBurst) {
-        char gic[160];
-        switch_interrupt_describe(kPmicIntid, gic, sizeof(gic));
-        IOLog("SwitchButtons: power key off: MAX77620 interrupt (INTID 118) fired %u times in %llu ms: IRQTOP %#x "
-              "ONOFFIRQ %#x ONOFFSTAT %#x, %s\n",
-              self->pmicCount, elapsedNS / 1000000, top, edges, state, gic);
-        self->powerKeyOff();
-        return;
-    }
-    const bool wasPressed = (self->buttons & kSwitchButtonPower) != 0;
-    self->change(kSwitchButtonPower, (state & kEn0Pressed) != 0,
-                 (edges & (kEn0Falling | kEn0Rising)) == (kEn0Falling | kEn0Rising));
+
+    const bool wasPressed = (buttons & kSwitchButtonPower) != 0;
+    const bool pulse = (allEdges & (kEn0Falling | kEn0Rising)) == (kEn0Falling | kEn0Rising);
+    change(kSwitchButtonPower, (state & kEn0Pressed) != 0, pulse);
     // A press (down, or a whole press latched before this ran) with the panel off: a wake source.
-    if ((!wasPressed && (state & kEn0Pressed)) || (edges & (kEn0Falling | kEn0Rising)) == (kEn0Falling | kEn0Rising))
+    if ((!wasPressed && (state & kEn0Pressed)) || pulse)
         switch_wake_event(SWITCH_WAKE_POWER_KEY);
+}
+
+// Work loop, INTID 118 masked until return: reading ONOFFIRQ releases nIRQ.
+void SwitchButtons::pmicInterrupt(OSObject *owner, IOInterruptEventSource *, int)
+{
+    if (auto *self = OSDynamicCast(SwitchButtons, owner))
+        self->servicePmic(true);
+}
+
+void SwitchButtons::pmicRetryFired(OSObject *owner, IOTimerEventSource *)
+{
+    if (auto *self = OSDynamicCast(SwitchButtons, owner))
+        self->servicePmic(false);
+}
+
+void SwitchButtons::suspend()
+{
+    if (!loop || __atomic_load_n(&stopped, __ATOMIC_ACQUIRE))
+        return;
+    loop->runAction(
+        [](OSObject *target, void *, void *, void *, void *) -> IOReturn {
+            auto *self = static_cast<SwitchButtons *>(target);
+            if (self->tornDown)
+                return kIOReturnSuccess;
+            self->pmicSuspended = true;
+            self->pmicRetryCount = 0;
+            if (self->pmicRetryTimer)
+                self->pmicRetryTimer->cancelTimeout();
+            if (self->pmic)
+                self->pmic->disable();
+#if DEVELOPMENT || DEBUG
+            if (self->watchdog)
+                self->watchdog->cancelTimeout();
+#endif
+            return kIOReturnSuccess;
+        },
+        this);
+}
+
+void SwitchButtons::resume()
+{
+    if (!loop || __atomic_load_n(&stopped, __ATOMIC_ACQUIRE))
+        return;
+    loop->runAction(
+        [](OSObject *target, void *, void *, void *, void *) -> IOReturn {
+            auto *self = static_cast<SwitchButtons *>(target);
+            if (self->tornDown)
+                return kIOReturnSuccess;
+            self->pmicSuspended = false;
+#if DEVELOPMENT || DEBUG
+            if (self->watchdog)
+                switch_check_after_ms(self->watchdog, kWatchdogMS);
+#endif
+            if (self->pmic && !self->pmicDisabled) {
+                switch_pmc_rmw(kPmcCntrl, 0, kPmcIntrPolarity);
+                self->pmicWindow = mach_absolute_time();
+                self->pmicCount = 0;
+                self->servicePmic(false);
+            }
+            return kIOReturnSuccess;
+        },
+        this);
 }
 
 void SwitchButtons::advanceBtClicks()
@@ -447,6 +610,9 @@ void SwitchButtons::btClicks(OSObject *owner, IOInterruptEventSource *, int)
 #if DEVELOPMENT || DEBUG
 void SwitchButtons::watchdogFired(OSObject *owner, IOTimerEventSource *sender)
 {
+    auto *self = OSDynamicCast(SwitchButtons, owner);
+    if (!self || self->tornDown || self->pmicSuspended)
+        return;
     for (const Volume &v : kVolume)
         tegra_gpio_check_delivery(v.gpio, "SwitchButtons");
     switch_check_after_ms(sender, kWatchdogMS);
@@ -455,8 +621,7 @@ void SwitchButtons::watchdogFired(OSObject *owner, IOTimerEventSource *sender)
 
 extern "C" int switch_buttons_start(void)
 {
-    static SwitchButtons *buttons;
-    if (buttons)
+    if (__atomic_load_n(&gButtons, __ATOMIC_ACQUIRE))
         return 0;
     IOService *resources = IOService::getResourceService();
     SwitchButtons *candidate = OSTypeAlloc(SwitchButtons);
@@ -464,10 +629,21 @@ extern "C" int switch_buttons_start(void)
         !candidate->start(resources)) {
         panic("SwitchButtons: attach or start failed");
     }
-    buttons = candidate;  // the attachment keeps it
     __atomic_store_n(&gButtons, candidate, __ATOMIC_RELEASE);
     candidate->release();
     return 0;
+}
+
+extern "C" void switch_buttons_suspend(void)
+{
+    if (SwitchButtons *driver = __atomic_load_n(&gButtons, __ATOMIC_ACQUIRE))
+        driver->suspend();
+}
+
+extern "C" void switch_buttons_resume(void)
+{
+    if (SwitchButtons *driver = __atomic_load_n(&gButtons, __ATOMIC_ACQUIRE))
+        driver->resume();
 }
 
 extern "C" void switch_buttons_bt_click(uint8_t buttons)

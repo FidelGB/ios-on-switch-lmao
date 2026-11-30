@@ -40,6 +40,34 @@ __attribute__((no_thread_safety_analysis)) inline void IOLockUnlock(IOLock *lock
     lock->mutex.unlock();
 }
 
+using IOInterruptState = unsigned;
+
+struct IOSimpleLock {
+    std::mutex mutex;
+};
+
+inline IOSimpleLock *IOSimpleLockAlloc()
+{
+    return new IOSimpleLock;
+}
+
+inline void IOSimpleLockFree(const IOSimpleLock *lock)
+{
+    delete lock;
+}
+
+__attribute__((no_thread_safety_analysis)) inline IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *lock)
+{
+    lock->mutex.lock();
+    return 0;
+}
+
+__attribute__((no_thread_safety_analysis)) inline void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *lock,
+                                                                                         IOInterruptState)
+{
+    lock->mutex.unlock();
+}
+
 inline void IODelay(unsigned us)
 {
     switch_test_delay_us(us);

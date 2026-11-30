@@ -238,3 +238,12 @@ uint32_t hold_erstba0(void)
 {
     return XHCI_ERSTBA0;
 }
+
+int shadow_slot(uint64_t address, uint64_t cap_base, uint32_t runtime_offset, uint32_t hw_interrupters,
+                uint32_t apple_interrupters, uint32_t bytes, uint32_t *set_out, uint32_t *word_out)
+{
+    return xhci_shadow_slot(address, cap_base, runtime_offset, hw_interrupters, apple_interrupters, bytes, set_out,
+                            word_out)
+               ? 1
+               : 0;
+}

@@ -54,6 +54,8 @@ void hold_usbsts_write(uint32_t value);
 void hold_lost(void);
 int hold_keeps(uint64_t value, uint64_t current);
 uint32_t hold_erstba0(void);
+int shadow_slot(uint64_t address, uint64_t cap_base, uint32_t runtime_offset, uint32_t hw_interrupters,
+                uint32_t apple_interrupters, uint32_t bytes, uint32_t *set_out, uint32_t *word_out);
 
 #ifdef __cplusplus
 }

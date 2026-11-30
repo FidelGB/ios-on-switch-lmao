@@ -8,6 +8,7 @@
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <kern/clock.h>
 #include "../../kits/SwitchDMA/SwitchDcache.h"
 
 namespace {
@@ -91,7 +92,9 @@ class SwitchDMAMapper : public IOMapper {
     uint64_t poolPA = 0;
     uint8_t *usedPages = nullptr;  // kPoolPages entries
     Mapping *mappings = nullptr;   // kMaxMappings entries
-    bool reportedFull = false;
+    uint64_t fullLogNext = 0;
+    uint64_t fullLogInterval = 0;
+    uint32_t fullSuppressed = 0;
 
     int allocatePages(uint32_t count, uint64_t alignment);
     void releasePages(uint32_t first, uint32_t pages);
@@ -147,6 +150,7 @@ bool SwitchDMAMapper::initHardware(IOService *)
         return false;
     poolVA = static_cast<uint8_t *>(gPool->getBytesNoCopy());
     poolPA = gPool->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+    nanoseconds_to_absolutetime(5ULL * 1000000000ULL, &fullLogInterval);
     return true;
 }
 
@@ -205,7 +209,6 @@ int SwitchDMAMapper::allocatePages(uint32_t count, uint64_t alignment)
 void SwitchDMAMapper::releasePages(uint32_t first, uint32_t pages)
 {
     bzero(usedPages + first, pages);
-    reportedFull = false;
 }
 
 Mapping *SwitchDMAMapper::slot()
@@ -253,8 +256,10 @@ IOReturn SwitchDMAMapper::iovmMapMemory(IOMemoryDescriptor *memory, uint64_t off
     // physical + length does.
     const UsbDmaPlan plan = planFor(memory, physical, length);
     const uint64_t direct = segment >= length ? directAddress(physical, length) : UINT64_MAX;
+    const bool ownManaged = plan.atUnmap != UsbDmaCacheOp::Invalidate ||
+                            (switch_dma_pa_managed(physical) && switch_dma_pa_managed(physical + length - 1));
     uint64_t translated = 0;
-    if (!plan.bounce && direct != UINT64_MAX && (direct & (alignment - 1)) == 0u) {
+    if (!plan.bounce && ownManaged && direct != UINT64_MAX && (direct & (alignment - 1)) == 0u) {
         translated = direct;
     } else if (plan.bounce || !gSmmu ||
                !switch_usb_smmu_map(memory, offset, length, writable, alignment, &translated)) {
@@ -282,11 +287,21 @@ IOReturn SwitchDMAMapper::bounce(IOMemoryDescriptor *memory, uint64_t offset, ui
     Mapping *m = slot();
     const int first = m && pages <= kPoolPages ? allocatePages(pages, alignment) : -1;
     if (first < 0) {
-        const bool report = !reportedFull;
-        reportedFull = true;
+        const uint64_t now = mach_absolute_time();
+        const bool report = now >= fullLogNext;
+        uint32_t suppressed = 0;
+        if (report) {
+            fullLogNext = now + fullLogInterval;
+            suppressed = fullSuppressed;
+            fullSuppressed = 0;
+        } else {
+            ++fullSuppressed;
+        }
         IOLockUnlock(lock);
-        if (report)
-            IOLog("SwitchUSB: DMA %s full (%llu bytes asked)\n", m ? "bounce pool" : "mapping table", length);
+        if (report) {
+            IOLog("SwitchUSB: DMA %s full (%llu bytes asked, %u suppressed)\n", m ? "bounce pool" : "mapping table",
+                  length, suppressed);
+        }
         return kIOReturnNoResources;
     }
     const uint64_t address = poolPA + static_cast<uint64_t>(first) * kPage;
@@ -319,6 +334,8 @@ IOReturn SwitchDMAMapper::bounce(IOMemoryDescriptor *memory, uint64_t offset, ui
 IOReturn SwitchDMAMapper::iovmUnmapMemory(IOMemoryDescriptor *memory, IODMACommand *, uint64_t mapAddress,
                                           uint64_t mapLength)
 {
+    if (!memory)
+        return kIOReturnBadArgument;
     uint64_t translatedOffset = 0;
     uint64_t translatedLength = 0;
     bool translatedWritable = false;

@@ -382,8 +382,8 @@ TEST(SwitchUsbHostSource, MailboxCommandsCompleteFromTheInterrupt)
 TEST(SwitchUsbHostSource, SuperSpeedFollowsThePll)
 {
     const std::string pcie = SourceText("../../SwitchWLAN/TegraPCIe.cpp");
-    const std::string bringUp = Body(pcie, "bool TegraPcie::bringUp(");
-    EXPECT_LT(at(bringUp, "switch_uphy_announce(false)"), at(bringUp, "powerUp(why, whyLength)"));
+    const std::string bringUp = Body(pcie, "StepStatus TegraPcie::startBringUp(");
+    EXPECT_LT(at(bringUp, "switch_uphy_announce(false)"), at(bringUp, "step(ep, why, whyLength, waitMs)"));
     const std::string uphy = Body(pcie, "bool TegraPcie::uphy(");
     EXPECT_EQ(Count(uphy, "switch_uphy_announce(true)"), 1u);
     EXPECT_LT(at(uphy, "kCtl1Lockdet"), at(uphy, "switch_uphy_announce(true)"));
@@ -623,8 +623,9 @@ TEST(SwitchUsbHostSource, WindowMapIsTheTestedComposition)
     const std::string map = Body(SourceText("../UsbSmmuMapper.cpp"), "bool switch_usb_smmu_map(");
     EXPECT_THAT(map, HasSubstr("usb_iova_page_aligned(segments(memory, offset), length, TegraSMMUDomain::kLimit * 4"));
     EXPECT_THAT(map, HasSubstr("usb_iova_map_pages(segments(memory, offset), length, pages, mapPage, &mapped)"));
+    EXPECT_THAT(map, HasSubstr("writable);"));
     EXPECT_THAT(SourceText("../UsbSmmuSpace.h"),
-                HasSubstr("domain_.map(base + static_cast<uint64_t>(i) * UsbIovaWindow::kPage, &pa, 1, true)"));
+                HasSubstr("domain_.map(base + static_cast<uint64_t>(i) * UsbIovaWindow::kPage, &pa, 1, writable)"));
 }
 
 TEST(SwitchUsbHostSource, BouncedMappingOwnsACompleteSnapshotBeforePublication)
@@ -660,17 +661,18 @@ TEST(SwitchUsbHostSource, MapperHoldsNoDescriptor)
 TEST(SwitchUsbHostSource, SleepAndHaltWaitOutTheRolePass)
 {
     const std::string usb = stripComments(SourceText("../SwitchUSB.cpp"));
-    EXPECT_TRUE(Block(usb, "extern \"C\" void switch_usb_suspend(").startsWith("holdRoleThread(gSleeping,"));
-    EXPECT_TRUE(Block(usb, "extern \"C\" void switch_usb_shutdown(").startsWith("holdRoleThread(gShuttingDown,"));
-    const auto hold = Block(usb, "void holdRoleThread(bool &stop, const char *why)");
-    EXPECT_TRUE(hold.before("IOLockLock(gLock); __atomic_store_n(&stop, true, __ATOMIC_RELEASE); IOLockUnlock(gLock);",
-                            "thread_call_cancel(gRoleCall);"));
-    EXPECT_TRUE(hold.before("thread_call_cancel(gRoleCall);", "IOLockSleepDeadline(gLock, &gApplyingRole, deadline,"));
-    EXPECT_TRUE(hold.endsWith("if (running) IOLog(\"SwitchUSB: %s with a role pass still running after %u ms\\n\", "
-                              "why, kRolePassMS);"));
+    EXPECT_TRUE(Block(usb, "extern \"C\" void switch_usb_suspend(").startsWith("holdRoleThread(gSleeping);"));
+    EXPECT_TRUE(Block(usb, "extern \"C\" void switch_usb_shutdown(").startsWith("holdRoleThread(gShuttingDown);"));
+    const auto hold = Block(usb, "void holdRoleThread(bool &stop)");
+    EXPECT_TRUE(hold.has("kRoleHolding"));
+    EXPECT_TRUE(hold.has("kRoleHeld"));
+    EXPECT_TRUE(hold.has("IOLockSleep(lock, &gApplyingRole, THREAD_UNINT);"));
+    EXPECT_TRUE(hold.has("thread_call_cancel_wait(roleCall);"));
+    EXPECT_TRUE(hold.has("thread_call_cancel_wait(reportCall);"));
+    EXPECT_FALSE(hold.has("IOLockSleepDeadline"));
     const auto apply = Block(usb, "void applyRole(thread_call_param_t, thread_call_param_t)");
-    EXPECT_TRUE(apply.startsWith("IOLockLock(gLock); if (gSleeping || gShuttingDown) { IOLockUnlock(gLock); return; } "
-                                 "gApplyingRole = true;"));
+    EXPECT_TRUE(apply.startsWith("IOLockLock(gLock); if (gRoleState != kRoleRunning || gSleeping || gShuttingDown) { "
+                                 "IOLockUnlock(gLock); return; } gApplyingRole = true;"));
     EXPECT_TRUE(
         apply.before("} else { if (roleStopping()) return; char why[160]", "switchxhci_start(why, sizeof(why))"));
     EXPECT_TRUE(apply.between("switchxhci_start(why, sizeof(why))", "applyLanes(attached);")
@@ -687,4 +689,43 @@ TEST(SwitchUsbHostSource, HaltArmsNoRemoteWake)
     EXPECT_TRUE(halt.has("->systemSleep(true);"));
     EXPECT_EQ(halt.count("armRemoteWake("), 0u);
     EXPECT_EQ(halt.count("saveContext("), 0u);
+}
+
+TEST(SwitchUsbHostSource, RootDeviceRetainedInIteratorAndMailboxOrderedAcrossStartAndSleep)
+{
+    const std::string events = SourceText("../SwitchXHCIEvents.cpp");
+    const std::string copy = Body(events, "IOService *switchxhci_copy_root_device(");
+    EXPECT_THAT(copy, HasSubstr("SwitchXHCI::retainRunning()"));
+    EXPECT_LT(at(copy, "candidate->retain();"), at(copy, "it->release();"));
+    const std::string start = Body(SourceText("../SwitchXHCI.cpp"), "bool SwitchXHCI::start(");
+    EXPECT_LT(at(start, "AppleUSBXHCI::start(provider)"), at(start, "mailbox->enable();"));
+    const std::string sleep = Body(events, "IOReturn SwitchXHCI::systemSleep(");
+    EXPECT_LT(at(sleep, "mailbox->disable();"), at(sleep, "gHost.armRemoteWake("));
+    EXPECT_LT(at(sleep, "mailbox->disable();"), at(sleep, "gHost.saveContext();"));
+    EXPECT_LT(at(sleep, "gHost.saveContext();"), at(sleep, "gHost.lostPower();"));
+}
+
+TEST(SwitchUsbHostSource, DmaMapperAndProbeSafetyGuards)
+{
+    const std::string mapper = SourceText("../UsbDmaMapper.cpp");
+    const std::string unmap = Body(mapper, "IOReturn SwitchDMAMapper::iovmUnmapMemory(");
+    EXPECT_LT(at(unmap, "if (!memory)"), at(unmap, "usb_dma_probe_unmap_call("));
+    const std::string map = Body(mapper, "IOReturn SwitchDMAMapper::iovmMapMemory(");
+    EXPECT_THAT(map, HasSubstr("switch_dma_pa_managed(physical)"));
+    EXPECT_THAT(mapper, HasSubstr("fullLogNext"));
+    EXPECT_THAT(SourceText("../UsbDmaProbe.h"),
+                HasSubstr("#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO"));
+    EXPECT_THAT(SourceText("../UsbDmaProbeHeld.cpp"), HasSubstr("IOSimpleLockLockDisableInterrupt"));
+    EXPECT_THAT(SourceText("../UsbSmmuSpace.cpp"), HasSubstr("void UsbSmmuSpace::destroy()"));
+}
+
+TEST(SwitchUsbHostSource, PadctlLockDroppedAcrossDelaysAndSleep)
+{
+    const std::string ground = Body(SourceText("../XusbHostPower.cpp"), "void Controller::groundId(");
+    EXPECT_THAT(ground, HasSubstr("const SwitchPadctlLocked locked;"));
+    EXPECT_LT(at(ground, "if (waitVbus)"), at(ground, "IOSleep(kVbusOffMS);"));
+    const std::string sleepwalk = Body(SourceText("../XusbSleepwalk.cpp"), "bool Controller::armRemoteWake(");
+    EXPECT_LT(at(sleepwalk, "const SwitchPadctlLocked locked;"), at(sleepwalk, "XUSB_USB2_VBUS_ID"));
+    const std::string ss = Body(SourceText("../XusbSuperSpeed.cpp"), "void runSteps(");
+    EXPECT_LT(at(ss, "const SwitchPadctlLocked locked;"), at(ss, "IODelay(steps[i].delay_us);"));
 }

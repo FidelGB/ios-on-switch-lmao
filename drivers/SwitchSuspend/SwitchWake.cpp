@@ -55,6 +55,7 @@ uint64_t gLastShot;                                          // gLock
 char gShotWhy[96];                                           // gLock
 bool gCopiedPrevious, gWriteFailed;                          // gWriteLock
 volatile bool gJournalStopped;                               // atomic + gWriteLock
+volatile bool gJournalPaused;                                // atomic + gLock
 char gRender[SWITCH_POWER_LINES * SWITCH_POWER_LINE + 256];  // gWriteLock
 #endif
 switch_bt_buttons gButtons;  // SwitchBluetooth's receive path only (its ACL packets and link events)
@@ -87,7 +88,8 @@ thread_call_t onceCall(thread_call_t volatile *slot, thread_call_func_t func)
     thread_call_t call = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
     if (call)
         return call;
-    thread_call_t fresh = thread_call_allocate_with_options(func, nullptr, THREAD_CALL_PRIORITY_KERNEL, 0);
+    thread_call_t fresh =
+        thread_call_allocate_with_options(func, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
     thread_call_t expected = nullptr;
     if (!fresh)
         return nullptr;
@@ -170,14 +172,15 @@ void copyPrevious()
         (void)writeFile(kPrevious, gRender, sizeof(gRender) - static_cast<size_t>(resid), 0644, -1);
 }
 
-void writeJournal(bool durable, bool stopAfter = false)
+void writeJournal(bool durable, bool stopAfter = false, bool bypassPaused = false)
 {
     IOLock *lock = once(&gLock);
     IOLock *writeLock = once(&gWriteLock);
     if (!lock || !writeLock)
         return;
     IOLockLock(writeLock);
-    if (__atomic_load_n(&gJournalStopped, __ATOMIC_ACQUIRE)) {
+    if (__atomic_load_n(&gJournalStopped, __ATOMIC_ACQUIRE) ||
+        (!bypassPaused && !stopAfter && __atomic_load_n(&gJournalPaused, __ATOMIC_ACQUIRE))) {
         IOLockUnlock(writeLock);
         return;
     }
@@ -211,7 +214,7 @@ void flushCall(thread_call_param_t, thread_call_param_t)
 
 void shotCall(thread_call_param_t, thread_call_param_t)
 {
-    if (__atomic_load_n(&gJournalStopped, __ATOMIC_ACQUIRE))
+    if (__atomic_load_n(&gJournalStopped, __ATOMIC_ACQUIRE) || __atomic_load_n(&gJournalPaused, __ATOMIC_ACQUIRE))
         return;
     IOLock *lock = once(&gLock);
     char why[sizeof(gShotWhy)] = "";
@@ -251,7 +254,8 @@ void shotCall(thread_call_param_t, thread_call_param_t)
     int copyError = EROFS;
     if (writeLock) {
         IOLockLock(writeLock);
-        if (!__atomic_load_n(&gJournalStopped, __ATOMIC_ACQUIRE)) {
+        if (!__atomic_load_n(&gJournalStopped, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&gJournalPaused, __ATOMIC_ACQUIRE)) {
             snprintf(path, sizeof(path), "/private/var/Switch/wake-%s.kcdata", stamp);
             error = writeFile(path, buffer, bytes, 0644, -1);
             snprintf(path, sizeof(path), "%s/Switch-wake-%s.kcdata", kCrashReporter, stamp);
@@ -289,24 +293,66 @@ extern "C" void switch_power_journal(const char *format, ...)
 
 extern "C" void switch_power_journal_flush(bool wait)
 {
-    if (__atomic_load_n(&gJournalStopped, __ATOMIC_ACQUIRE))
+    if (__atomic_load_n(&gJournalStopped, __ATOMIC_ACQUIRE) || __atomic_load_n(&gJournalPaused, __ATOMIC_ACQUIRE))
         return;
     if (wait) {
         if (thread_call_t call = __atomic_load_n(&gFlushCall, __ATOMIC_ACQUIRE))
-            (void)thread_call_cancel(call);
+            (void)thread_call_cancel_wait(call);
         writeJournal(true);
         return;
     }
-    if (thread_call_t call = onceCall(&gFlushCall, flushCall))
+    IOLock *lock = once(&gLock);
+    thread_call_t call = onceCall(&gFlushCall, flushCall);
+    if (!lock || !call)
+        return;
+    IOLockLock(lock);
+    const bool allow =
+        !__atomic_load_n(&gJournalStopped, __ATOMIC_ACQUIRE) && !__atomic_load_n(&gJournalPaused, __ATOMIC_ACQUIRE);
+    if (allow)
         thread_call_enter(call);
+    IOLockUnlock(lock);
+}
+
+extern "C" void switch_power_journal_suspend(void)
+{
+    if (IOLock *lock = once(&gLock)) {
+        IOLockLock(lock);
+        __atomic_store_n(&gJournalPaused, true, __ATOMIC_RELEASE);
+        IOLockUnlock(lock);
+    } else {
+        __atomic_store_n(&gJournalPaused, true, __ATOMIC_RELEASE);
+    }
+    if (thread_call_t call = __atomic_load_n(&gFlushCall, __ATOMIC_ACQUIRE))
+        (void)thread_call_cancel_wait(call);
+    if (thread_call_t shot = __atomic_load_n(&gShotCall, __ATOMIC_ACQUIRE))
+        (void)thread_call_cancel_wait(shot);
+    writeJournal(true, false, true);
+}
+
+extern "C" void switch_power_journal_resume(void)
+{
+    if (IOLock *lock = once(&gLock)) {
+        IOLockLock(lock);
+        __atomic_store_n(&gJournalPaused, false, __ATOMIC_RELEASE);
+        IOLockUnlock(lock);
+    } else {
+        __atomic_store_n(&gJournalPaused, false, __ATOMIC_RELEASE);
+    }
 }
 
 extern "C" void switch_power_journal_shutdown(void)
 {
+    if (IOLock *lock = once(&gLock)) {
+        IOLockLock(lock);
+        __atomic_store_n(&gJournalPaused, true, __ATOMIC_RELEASE);
+        IOLockUnlock(lock);
+    } else {
+        __atomic_store_n(&gJournalPaused, true, __ATOMIC_RELEASE);
+    }
     if (thread_call_t call = __atomic_load_n(&gFlushCall, __ATOMIC_ACQUIRE))
-        (void)thread_call_cancel(call);
+        (void)thread_call_cancel_wait(call);
     if (thread_call_t shot = __atomic_load_n(&gShotCall, __ATOMIC_ACQUIRE))
-        (void)thread_call_cancel(shot);
+        (void)thread_call_cancel_wait(shot);
     writeJournal(true, true);
 }
 #endif
@@ -412,7 +458,7 @@ extern "C" void switch_wake_bt_reset(void)
 #if DEVELOPMENT || DEBUG
 extern "C" void switch_wake_stackshot(const char *why)
 {
-    if (__atomic_load_n(&gJournalStopped, __ATOMIC_ACQUIRE))
+    if (__atomic_load_n(&gJournalStopped, __ATOMIC_ACQUIRE) || __atomic_load_n(&gJournalPaused, __ATOMIC_ACQUIRE))
         return;
     IOLock *lock = once(&gLock);
     thread_call_t call = onceCall(&gShotCall, shotCall);
@@ -420,13 +466,15 @@ extern "C" void switch_wake_stackshot(const char *why)
         return;
     const uint64_t now = mach_absolute_time();
     IOLockLock(lock);
-    const bool fresh = (gLastShot == 0u) || switch_abs_to_ns(now - gLastShot) >= kShotGapNS;
+    const bool allow =
+        !__atomic_load_n(&gJournalStopped, __ATOMIC_ACQUIRE) && !__atomic_load_n(&gJournalPaused, __ATOMIC_ACQUIRE);
+    const bool fresh =
+        allow && ((gLastShot == 0u) || switch_abs_to_ns(now - gLastShot) >= kShotGapNS);
     if (fresh) {
         gLastShot = now;
         strlcpy(gShotWhy, why ? why : "", sizeof(gShotWhy));
+        thread_call_enter(call);
     }
     IOLockUnlock(lock);
-    if (fresh)
-        thread_call_enter(call);
 }
 #endif

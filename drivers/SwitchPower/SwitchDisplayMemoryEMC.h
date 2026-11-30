@@ -67,15 +67,14 @@ void SwitchEMC::publishMemorySnapshot()
     __atomic_store_n(&memorySeq, seq + 2u, __ATOMIC_RELEASE);
 }
 
-void SwitchEMC::lockMemoryPending()
+IOInterruptState SwitchEMC::lockMemoryPending()
 {
-    while (__atomic_exchange_n(&memoryPendingLock, 1u, __ATOMIC_ACQUIRE) != 0u) {
-    }
+    return IOSimpleLockLockDisableInterrupt(memoryPendingLock);
 }
 
-void SwitchEMC::unlockMemoryPending()
+void SwitchEMC::unlockMemoryPending(IOInterruptState state)
 {
-    __atomic_store_n(&memoryPendingLock, 0u, __ATOMIC_RELEASE);
+    IOSimpleLockUnlockEnableInterrupt(memoryPendingLock, state);
 }
 
 int SwitchEMC::applyMemoryLocked(const switch_display_memory_head &request)
@@ -140,12 +139,14 @@ int SwitchEMC::applyMemoryLocked(const switch_display_memory_head &request)
 
 void SwitchEMC::drainPendingMemory(unsigned skipHead)
 {
-    if (!__atomic_load_n(&memoryPendingMask, __ATOMIC_ACQUIRE))
+    if (!__atomic_load_n(&memoryPendingMask, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&memorySignalQueued, __ATOMIC_ACQUIRE))
         return;
     switch_display_memory_head queued[2] = {};
     uint32_t mask = 0;
-    lockMemoryPending();
+    const IOInterruptState state = lockMemoryPending();
     mask = memoryPendingMask;
+    __atomic_store_n(&memorySignalQueued, false, __ATOMIC_RELEASE);
     if (skipHead < 2) {
         mask &= ~(1u << skipHead);
         __atomic_store_n(&memoryPendingMask, 0u, __ATOMIC_RELEASE);
@@ -156,7 +157,7 @@ void SwitchEMC::drainPendingMemory(unsigned skipHead)
         if (mask & (1u << head))
             queued[head] = memoryPendingHeads[head];
     }
-    unlockMemoryPending();
+    unlockMemoryPending(state);
     for (unsigned head = 0; head != 2; ++head) {
         if (mask & (1u << head))
             (void)applyMemoryLocked(queued[head]);
@@ -212,11 +213,14 @@ int SwitchEMC::reserveMemory(const switch_display_memory_head &request)
         }
         switch_display::MemoryPlan curPlans[2];
         if (floor <= curRow && next.calculate(khz[curRow], curPlans)) {
-            lockMemoryPending();
+            const IOInterruptState state = lockMemoryPending();
             memoryPendingHeads[request.head] = request;
             __atomic_store_n(&memoryPendingMask, memoryPendingMask | headBit, __ATOMIC_RELEASE);
-            unlockMemoryPending();
-            signalMemory();
+            const bool kick = !memorySignalQueued;
+            __atomic_store_n(&memorySignalQueued, true, __ATOMIC_RELEASE);
+            if (kick)
+                signalMemory();
+            unlockMemoryPending(state);
             return 0;
         }
     }

@@ -848,17 +848,51 @@ struct IrqRecord {
 };
 
 static std::vector<IrqRecord> gIrqs;
+static bool gHasPendingIrq = false;
+static IrqRecord gPendingIrq = {};
+
+static void finalizePendingIrq(bool record)
+{
+    if (!gHasPendingIrq)
+        return;
+    gHasPendingIrq = false;
+    if (record) {
+        gPendingIrq.end = gNow;
+        gPendingIrq.opsAfter = gFtm4.ops.size();
+        gPendingIrq.reportsAfter = gReports.size();
+        gPendingIrq.i2cActionsAfter = 0;  // populated by caller below
+    }
+    gTouchInAction = false;
+    gTouchPending = false;
+}
 
 static unsigned i2cActions(unsigned bus)
 {
     unsigned n = gControllers[bus].filterCalls;
     if (bus == 3)
         n += gDma[TEGRA_APBDMA_CH_I2C3_RX].interrupts;
+    OSObject *touchOwner = gTouchSource ? gTouchSource->owner : nullptr;
     for (const IOInterruptEventSource *s : IOInterruptEventSource::all) {
+        if (touchOwner && s->owner == touchOwner)
+            continue;
         if (s->provider == gInterruptNubs[gIntid[bus]] || (bus == 3 && !s->provider))
             n += s->actions;
     }
     return n;
+}
+
+static void onEventSourceEnabled(IOEventSource *src)
+{
+    if (src == gTouchSource && gHasPendingIrq) {
+        const bool ok = gResetLine == 1 && gFtm4.intEnabled;
+        gPendingIrq.end = gNow;
+        gPendingIrq.opsAfter = gFtm4.ops.size();
+        gPendingIrq.reportsAfter = gReports.size();
+        gPendingIrq.i2cActionsAfter = i2cActions(3);
+        if (ok)
+            gIrqs.push_back(gPendingIrq);
+        finalizePendingIrq(false);
+    }
 }
 
 static void deliver()
@@ -915,13 +949,18 @@ static void deliver()
                 gTouchInAction = true;
                 IrqRecord r = {filterAt, gNow, 0, gFtm4.ops.size(), 0, gReports.size(), 0, i2cActions(3), 0};
                 gTouchSource->run();
-                r.end = gNow;
-                r.opsAfter = gFtm4.ops.size();
-                r.reportsAfter = gReports.size();
-                r.i2cActionsAfter = i2cActions(3);
-                gIrqs.push_back(r);
-                gTouchInAction = false;
-                gTouchPending = false;  // the level pin unmasked (TegraGPIO enableVector)
+                if (gTouchSource->enabled) {
+                    r.end = gNow;
+                    r.opsAfter = gFtm4.ops.size();
+                    r.reportsAfter = gReports.size();
+                    r.i2cActionsAfter = i2cActions(3);
+                    gIrqs.push_back(r);
+                    gTouchInAction = false;
+                    gTouchPending = false;  // the level pin unmasked (TegraGPIO enableVector)
+                } else {
+                    gPendingIrq = r;
+                    gHasPendingIrq = true;
+                }
             });
         }
     }
@@ -939,15 +978,32 @@ static void fireWatchdog()
 
 static void driveBringUp()
 {
+    gOnEventSourceEnabled = onEventSourceEnabled;
+    finalizePendingIrq(false);
     IOTimerEventSource *timer = IOTimerEventSource::last;
-    check(timer && timer->armed, "touch bring-up timer armed");
     if (!timer)
         return;
+    // Drain any queued async kick (e.g. displayPower(true)) before checking whether bring-up armed the timer.
+    unsigned pre = 0;
+    while (!timer->armed && !gQueue.empty() && pre < 64) {
+        gRunUntil(gQueue.begin()->first);
+        ++pre;
+    }
+    check(timer->armed, "touch bring-up timer armed");
     unsigned steps = 0;
-    while (timer->armed && timer->ms <= 20 && steps < 100) {
-        gRunUntil(gNow + static_cast<uint64_t>(timer->ms) * 1000000ULL);
-        timer->armed = false;
-        timer->action(timer->owner, timer);
+    while (steps < 400) {
+        const bool timerDue = timer->armed && timer->ms <= 20;
+        const bool hasQueued = !gQueue.empty();
+        if (!timerDue && !hasQueued)
+            break;
+        const uint64_t timerAt = timerDue ? gNow + static_cast<uint64_t>(timer->ms) * 1000000ULL : UINT64_MAX;
+        if (hasQueued && gQueue.begin()->first <= timerAt) {
+            gRunUntil(gQueue.begin()->first);
+        } else {
+            gRunUntil(timerAt);
+            timer->armed = false;
+            timer->action(timer->owner, timer);
+        }
         ++steps;
     }
     gRunUntil(gNow + 1000000);
@@ -959,6 +1015,7 @@ static void bringUp()
     gControllers[5].devices[0x3c] = &gPmic;
     for (unsigned bus = 1; bus <= 5; ++bus)
         gControllers[bus].bus = bus;
+    gOnEventSourceEnabled = onEventSourceEnabled;
     gAfterEvent = deliver;
     gFtm4.fifo.push_back({0x10, 0, 0, 0, 0, 0, 0, 0});  // power-on ready
     check(switch_touch_start() == 0, "switch_touch_start");
@@ -1316,6 +1373,7 @@ static void scenarioDmaLostLater()
     expectPanic(
         [] {
             drag(5, 3, 8333333);
+            gRunUntil(gNow + 200000000);
         },
         "TegraI2C: I2C3 DMA end of count lost: APB DMA ch4", "lost DMA interrupt");
 }
@@ -1733,8 +1791,12 @@ static void scenarioFilterOnlyNoWorkLoop()
     drag(5, 5, 8333333);
     check(gControllers[3].filter->actions == 0, "I2C3 runs zero work-loop actions");
     check(gControllers[5].filter->actions == 0, "I2C5 runs zero work-loop actions");
-    for (const IOInterruptEventSource *s : IOInterruptEventSource::all)
+    OSObject *touchOwner = gTouchSource ? gTouchSource->owner : nullptr;
+    for (const IOInterruptEventSource *s : IOInterruptEventSource::all) {
+        if (touchOwner && s->owner == touchOwner)
+            continue;
         check(s->provider != nullptr, "no provider-less dmaDoneSource created");
+    }
     check(gDmaInvalidates == gDma[TEGRA_APBDMA_CH_I2C3_RX].starts,
           "exactly one invalidate per DMA read across bring-up and drags");
     check(gDmaInvalidateWhileActive == 0, "DMA invalidate only runs after completion");
@@ -1815,6 +1877,7 @@ static void scenarioJoyConTouchPreemptHook()
     const size_t hooksWhileDown = gJoyConTouchMs.size();
     check(hooksWhileDown == dispatched + 1, "contact-down notified SwitchJoyCon");
     switch_touch_display_power(false);
+    gRunUntil(gNow + 5000000);
     check(gReports.size() == reportsWhileDown + 1, "display off released held contact");
     check(gJoyConTouchMs.size() == hooksWhileDown, "releaseAll on display off does not notify SwitchJoyCon");
 
@@ -1868,6 +1931,54 @@ static void scenarioSharedWorkLoop()
     switch_touch_display_power(false);
     switch_touch_display_power(true);
     driveBringUp();
+}
+
+static void scenarioEvReadyBreaksMidBatch()
+{
+    bringUp();
+    // Put contact 1 down first.
+    gSchedule(gNow + 1000000, [] {
+        gFtm4.scan({contactEvent(3, 1, 500, 350)});
+    });
+    gRunUntil(gNow + 5000000);
+    check(!gReports.empty() && downContacts(gReports.back().report) == 1, "contact 1 down before ESD");
+
+    const size_t reportsBefore = gReports.size();
+    // ESD reset event followed in the same FIFO batch by a stale enter for contact 0.
+    gSchedule(gNow + 1000000, [] {
+        gFtm4.scan({{0x10, 0, 0, 0, 0, 0, 0, 0}, contactEvent(3, 0, 400, 400)});
+    });
+    gRunUntil(gNow + 5000000);
+    // Only the synthetic lift of contact 1 should be reported; trailing contact 0 must be ignored.
+    check(gReports.size() == reportsBefore + 1,
+          format("EvReady breaks mid-batch: 1 lift report, not trailing contact (got %zu)",
+                 gReports.size() - reportsBefore));
+    check(downContacts(gReports.back().report) == 0, "all contacts lifted on EvReady");
+    check((gReports.back().report.slot[0].flags & kSwitchTouchTip) == 0, "trailing EvEnter ignored after EvReady");
+
+    // Drive the async SenseFinish timer so the controller comes back online cleanly.
+    driveBringUp();
+    check(gFtm4.intEnabled && gFtm4.sensing, "FTM4 recovered after EvReady");
+}
+
+static void scenarioDisplayPowerAndSuspendAsync()
+{
+    bringUp();
+    const size_t pmicOpsBefore = gControllers[5].trace.size();
+    switch_touch_display_power(false);
+    check(gControllers[5].trace.size() == pmicOpsBefore, "displayPower(false) does not block synchronously on I2C5");
+    gRunUntil(gNow + 5000000);
+    check(gResetLine == 0 && (gPmic.regs[0x2f] & 0xc0) == 0, "async displayPower(false) powered panel down");
+
+    switch_touch_display_power(true);
+    driveBringUp();
+    check(gResetLine == 1 && gFtm4.intEnabled && gFtm4.sensing, "async displayPower(true) brought panel back");
+
+    switch_touch_suspend();
+    check(gResetLine == 0 && (gPmic.regs[0x2f] & 0xc0) == 0, "suspend quiesced and powered panel down");
+    switch_touch_resume();
+    driveBringUp();
+    check(gResetLine == 1 && gFtm4.intEnabled && gFtm4.sensing, "resume brought panel back");
 }
 
 // --- One process per scenario (the drivers keep boot-wide state) ------------------------------------------------------
@@ -2026,4 +2137,14 @@ TEST(SwitchTouch, JoyConTouchPreemptHook)
 TEST(SwitchTouch, SharedWorkLoop)
 {
     run(scenarioSharedWorkLoop);
+}
+
+TEST(SwitchTouch, EvReadyBreaksMidBatch)
+{
+    run(scenarioEvReadyBreaksMidBatch);
+}
+
+TEST(SwitchTouch, DisplayPowerAndSuspendAsync)
+{
+    run(scenarioDisplayPowerAndSuspendAsync);
 }

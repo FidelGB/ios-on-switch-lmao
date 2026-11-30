@@ -3,6 +3,8 @@
 // on debug kernels, the backstop, both PMC wake 16), the SoC watchdog's journal line and the hold on the CPU after a
 // radio wake.
 #include <IOKit/IOLib.h>
+#include <kern/clock.h>
+#include "../../kits/SwitchTime/SwitchTime.h"
 #include "SwitchSuspendService.h"
 #include "SwitchWake.h"
 
@@ -57,8 +59,13 @@ bool SwitchSuspend::rtcClockOn(bool log)
 
 bool SwitchSuspend::rtcWrite(uint32_t o, uint32_t v)
 {
-    if (!switch_mmio_wait32(pmc, RTC_BUSY, 1, 0, kRtcBusyUS))
-        return false;
+    constexpr uint32_t kRtcPollStepUS = 150;
+    const uint64_t start = mach_absolute_time();
+    while (rd(RTC_BUSY) & 1u) {
+        if (switch_ns_since(start) >= static_cast<uint64_t>(kRtcBusyUS) * 1000u)
+            return false;
+        delay_for_interval(kRtcPollStepUS, NSEC_PER_USEC);
+    }
     wr(o, v);
     return true;
 }
@@ -120,39 +127,84 @@ void SwitchSuspend::disarmBackstop()
 }
 #endif
 
+void SwitchSuspend::armWakeHold()
+{
+    if (!wakeHoldLock)
+        return;
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(SWITCH_BT_RECONNECT_MS, kMillisecondScale, &deadline);
+    IOLockLock(wakeHoldLock);
+    const bool kick = wakeHoldState.request(deadline);
+    IOLockUnlock(wakeHoldLock);
+    if (kick && wakeHoldBegin)
+        thread_call_enter(wakeHoldBegin);
+    if (wakeHoldEnd)
+        thread_call_enter_delayed(wakeHoldEnd, deadline);
+}
+
 void SwitchSuspend::beginWakeHold(thread_call_param_t owner, thread_call_param_t)
 {
     auto *self = static_cast<SwitchSuspend *>(owner);
     IOPMrootDomain *root = getPMRootDomain();
-    if (!root || !__atomic_load_n(&self->wakeHoldWanted, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(&self->wakeHold, __ATOMIC_ACQUIRE))
+    if (!root || !self->wakeHoldLock)
+        return;
+    IOLockLock(self->wakeHoldLock);
+    const bool acquire = self->wakeHoldState.beginStart();
+    IOLockUnlock(self->wakeHoldLock);
+    if (!acquire)
         return;
     const IOPMDriverAssertionID id = root->createPMAssertion(kIOPMDriverAssertionCPUBit, kIOPMDriverAssertionLevelOn,
                                                              self, "SwitchSuspend radio wake");
-    IOPMDriverAssertionID none = 0;
-    if (id && (!__atomic_load_n(&self->wakeHoldWanted, __ATOMIC_ACQUIRE) ||
-               !__atomic_compare_exchange_n(&self->wakeHold, &none, id, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)))
-        root->releasePMAssertion(id);
+    IOLockLock(self->wakeHoldLock);
+    const IOPMDriverAssertionID drop = self->wakeHoldState.beginFinish(id);
+    IOLockUnlock(self->wakeHoldLock);
+    if (drop) {
+        root->releasePMAssertion(drop);
+        IOLockLock(self->wakeHoldLock);
+        const bool retry = self->wakeHoldState.releaseFinish();
+        IOLockUnlock(self->wakeHoldLock);
+        if (retry && self->wakeHoldBegin)
+            thread_call_enter(self->wakeHoldBegin);
+    }
 }
 
 void SwitchSuspend::endWakeHold(thread_call_param_t owner, thread_call_param_t)
 {
     auto *self = static_cast<SwitchSuspend *>(owner);
-    __atomic_store_n(&self->wakeHoldWanted, false, __ATOMIC_RELEASE);
-    IOPMrootDomain *root = getPMRootDomain();
-    const IOPMDriverAssertionID id = __atomic_exchange_n(&self->wakeHold, 0, __ATOMIC_ACQ_REL);
-    if (root && id)
+    if (!self->wakeHoldLock)
+        return;
+    uint64_t rearmDeadline = 0;
+    IOLockLock(self->wakeHoldLock);
+    const IOPMDriverAssertionID id = self->wakeHoldState.releaseStart(mach_absolute_time(), &rearmDeadline);
+    IOLockUnlock(self->wakeHoldLock);
+    if (rearmDeadline) {
+        if (self->wakeHoldEnd)
+            thread_call_enter_delayed(self->wakeHoldEnd, rearmDeadline);
+        return;
+    }
+    if (!id)
+        return;
+    if (IOPMrootDomain *root = getPMRootDomain())
         root->releasePMAssertion(id);
+    IOLockLock(self->wakeHoldLock);
+    const bool retry = self->wakeHoldState.releaseFinish();
+    IOLockUnlock(self->wakeHoldLock);
+    if (retry && self->wakeHoldBegin)
+        thread_call_enter(self->wakeHoldBegin);
 }
 
 void SwitchSuspend::releaseWakeHold()
 {
-    __atomic_store_n(&wakeHoldWanted, false, __ATOMIC_RELEASE);
+    if (!wakeHoldLock)
+        return;
+    IOLockLock(wakeHoldLock);
+    const bool scheduleEnd = wakeHoldState.requestRelease();
+    IOLockUnlock(wakeHoldLock);
     if (wakeHoldBegin)
         (void)thread_call_cancel(wakeHoldBegin);
     if (wakeHoldEnd) {
         (void)thread_call_cancel(wakeHoldEnd);
-        if (__atomic_load_n(&wakeHold, __ATOMIC_ACQUIRE))
+        if (scheduleEnd)
             thread_call_enter(wakeHoldEnd);
     }
 }

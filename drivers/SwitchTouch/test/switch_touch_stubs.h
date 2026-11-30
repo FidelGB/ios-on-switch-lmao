@@ -226,6 +226,9 @@ public:
         return true;
     }
 
+    virtual void stop(IOService *)
+    {}
+
     void free() override
     {}
 
@@ -243,6 +246,9 @@ public:
     }
 };
 
+class IOEventSource;
+inline std::function<void(IOEventSource *)> gOnEventSourceEnabled;
+
 class IOEventSource : public OSObject {
 public:
     OSObject *owner = nullptr;
@@ -251,6 +257,8 @@ public:
     virtual void enable()
     {
         enabled = true;
+        if (gOnEventSourceEnabled)
+            gOnEventSourceEnabled(this);
     }
 
     virtual void disable()
@@ -493,5 +501,89 @@ inline int IOLockSleepDeadline(IOLock *lock, void *event, uint64_t deadline, uin
         gWakeups.erase(event);
     IOLockLock(lock);
     return woken ? THREAD_AWAKENED : THREAD_TIMED_OUT;
+}
+
+// --- Thread calls (<kern/thread_call.h>) ----------------------------------------------------------------------------
+typedef void *thread_call_param_t;
+typedef void (*thread_call_func_t)(thread_call_param_t param0, thread_call_param_t param1);
+
+enum {
+    THREAD_CALL_PRIORITY_HIGH = 0,
+    THREAD_CALL_PRIORITY_KERNEL = 1,
+    THREAD_CALL_PRIORITY_USER = 2,
+    THREAD_CALL_PRIORITY_LOW = 3,
+    THREAD_CALL_PRIORITY_KERNEL_HIGH = 4,
+};
+
+enum {
+    THREAD_CALL_OPTIONS_ONCE = 0x1,
+};
+
+struct StubThreadCall {
+    thread_call_func_t fn = nullptr;
+    thread_call_param_t param0 = nullptr;
+    uint64_t token = 0;
+    bool pending = false;
+    bool running = false;
+    bool rearm = false;
+};
+
+typedef StubThreadCall *thread_call_t;
+
+inline void stubScheduleThreadCall(thread_call_t call)
+{
+    call->pending = true;
+    const uint64_t tok = ++call->token;
+    gSchedule(gNow, [call, tok] {
+        if (!call->pending || call->token != tok)
+            return;
+        call->pending = false;
+        call->running = true;
+        call->fn(call->param0, nullptr);
+        call->running = false;
+        if (call->rearm) {
+            call->rearm = false;
+            stubScheduleThreadCall(call);
+        }
+    });
+}
+
+inline thread_call_t thread_call_allocate_with_options(thread_call_func_t fn, thread_call_param_t param0, int,
+                                                       uint32_t)
+{
+    auto *tc = new StubThreadCall;
+    tc->fn = fn;
+    tc->param0 = param0;
+    return tc;
+}
+
+inline boolean_t thread_call_enter(thread_call_t call)
+{
+    if (!call)
+        return 0;
+    const boolean_t wasPending = call->pending ? 1 : 0;
+    if (call->running) {
+        call->rearm = true;
+        return wasPending;
+    }
+    stubScheduleThreadCall(call);
+    return wasPending;
+}
+
+inline boolean_t thread_call_cancel_wait(thread_call_t call)
+{
+    if (!call)
+        return 0;
+    const boolean_t wasPending = call->pending ? 1 : 0;
+    ++call->token;
+    call->pending = false;
+    call->rearm = false;
+    return wasPending;
+}
+
+inline boolean_t thread_call_free(thread_call_t call)
+{
+    delete call;
+    return 1;
 }
 #endif

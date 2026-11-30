@@ -286,8 +286,21 @@ TEST(SwitchSc7Source, GicI2cApbdmaAndSeQuiesceAndRestoreCleanly)
     EXPECT_TRUE(sleepDev.before("switch_displayport_suspend();", "tegra_display_suspend"));
     EXPECT_TRUE(sleepDev.before("switch_bluetooth_suspend()", "tegra_apbdma_suspend();"));
     const CodeText wakeDev(Block(devices, "void switch_wake_devices(bool darkWake)"));
+    EXPECT_TRUE(wakeDev.before("switch_block_resume", "switch_power_journal_resume();"));
+    EXPECT_TRUE(wakeDev.before("switch_sensors_resume", "switch_thermal_resume"));
+    EXPECT_TRUE(wakeDev.has("switch_buttons_resume();"));
     EXPECT_TRUE(wakeDev.before("tegra_apbdma_resume();", "switch_bluetooth_resume"));
     EXPECT_TRUE(wakeDev.before("tegra_display_resume_mode(darkWake);", "switch_backlight_resume();"));
+    EXPECT_TRUE(sleepDev.has("switch_sensors_suspend();"));
+    EXPECT_TRUE(sleepDev.has("switch_buttons_suspend();"));
+    const CodeText storage(Block(devices, "void switch_sleep_storage()"));
+    EXPECT_TRUE(storage.before("switch_power_journal_suspend();", "switch_block_suspend"));
+
+    const std::string suspendSrc = SourceText("../SwitchSuspend.cpp");
+    const CodeText suspendWake(Block(suspendSrc, "void SwitchSuspend::wakeDevices()"));
+    EXPECT_TRUE(suspendWake.before("__atomic_store_n(&statusGen, nextGen, __ATOMIC_RELEASE);", "++sleeps;"));
+    EXPECT_TRUE(Block(suspendSrc, "void SwitchSuspend::stop(").has("IOService::stop(provider);"));
+    EXPECT_TRUE(Block(suspendSrc, "void SwitchSuspend::free()").has("IOService::free();"));
 
     const CodeText seResume(Block(SourceText("../../TegraSE/TegraSE.cpp"), "extern \"C\" void tegra_se_resume(void)"));
     EXPECT_TRUE(seResume.has("switch_car_clock_enable(kClockSe);"));

@@ -61,20 +61,17 @@ void SwitchXUDC::kickWaiting()
 IOReturn SwitchXUDC::ioGated(_IOUSBDeviceIORequestTag *request)
 {
     const int address = get<int32_t>(request, kReqEndpoint);
-    const uint32_t waitDci = dciFor(address);
-    if (waitDci < kMaxDci && __builtin_expect((settlingDcis & (1u << waitDci)) != 0u, 0))
-        waitForSettling(1u << waitDci);
     if (!onBus)
         return kIOReturnNotReady;
     if (!(static_cast<uint32_t>(address) & 0x7fu))
         return ep0Io(request, (static_cast<uint32_t>(address) & 0x80u) != 0);
-    const uint32_t dci = waitDci;
+    const uint32_t dci = dciFor(address);
     if (dci >= kMaxDci || !endpoints[dci].active)
         return kIOReturnNotReady;
     Endpoint &ep = endpoints[dci];
     if (get<uint8_t>(request, kReqIsoc) || ep.isoch)
         return isocIo(dci, request);
-    if (get<uint64_t>(request, kReqLength) > UINT32_MAX || ep.count == kQueueDepth)
+    if (get<uint64_t>(request, kReqLength) > UINT32_MAX || ep.count + ep.cancelCount == kQueueDepth)
         return kIOReturnNoResources;
     const uint64_t entered = XudcStats::clock();
     Request &r = ep.queue[(ep.head + ep.count++) % kQueueDepth];
@@ -127,7 +124,7 @@ void SwitchXUDC::kick(uint32_t dci)
     bool queued = false;
     bool waiting = false;
     HeldTrb held = {};
-    while (ep.active && !ep.serialBusy && !ep.tds->fenced() && !(settlingDcis & (1u << dci)) &&
+    while (ep.active && !ep.serialBusy && !ep.cancelling && !ep.tds->fenced() && !(settlingDcis & (1u << dci)) &&
            ep.tds->onRing() < ep.count && !hw.halted(dci)) {
         Request &r = ep.queue[(ep.head + ep.tds->onRing()) % kQueueDepth];
         HeldTrb last = {};
@@ -143,7 +140,8 @@ void SwitchXUDC::kick(uint32_t dci)
             break;  // room comes with completions; the rest waits for the head
         }
         if (a == Admit::Serial) {
-            startSerial(dci);
+            if (!startSerial(dci))
+                waiting = true;
             break;
         }
         complete(dci, kIOReturnDMAError, 0, nullptr);  // Failed, at the head (not on the ring)
@@ -204,7 +202,7 @@ SwitchXUDC::Admit SwitchXUDC::admit(uint32_t dci, Request &r, HeldTrb *last)
     if (!runs)
         return Admit::Failed;
     if (!r.iovaPages && smmu.attached() && remapHelps(runs, count) &&
-        bounceBytes(runs, count, r.length, ep.mps, out) >= kRemapWorthBytes && remap(r, runCount))
+        bounceBytes(runs, count, r.length, ep.mps, out) >= kRemapWorthBytes && remap(r, runCount, out))
         runs = viewOf(r, runCount, &count);
     const uint32_t room = ep.tds->room();
     Piece *const pieces = scratchPieces;
@@ -354,20 +352,28 @@ void SwitchXUDC::complete(uint32_t dci, IOReturn status, uint32_t actual, const 
     kick(dci);
 }
 
-// The serial path (the section comment): the head request alone, one TRB at a time through ep.serial.
+// The serial path: the head request alone, one TRB at a time through the direction's pre-allocated serialBuf.
+// Returns false when another endpoint of the same direction currently holds that serial buffer.
 // NOLINTNEXTLINE(misc-no-recursion): each round completes the head request, so it goes at most kQueueDepth deep
-void SwitchXUDC::startSerial(uint32_t dci)
+bool SwitchXUDC::startSerial(uint32_t dci)
 {
     Endpoint &ep = endpoints[dci];
     Request &r = ep.queue[ep.head];
-    if (!ep.serial.va && !ep.serial.allocate(kSerialBytes)) {
-        complete(dci, kIOReturnNoMemory, 0, nullptr);
-        return;
+    const uint32_t dir = ep.in ? 1u : 0u;
+    if (r.length) {
+        if (!serialBuf[dir].va) {
+            complete(dci, kIOReturnNoMemory, 0, nullptr);
+            return true;
+        }
+        if (serialOwner[dir] && serialOwner[dir] != dci)
+            return false;
+        serialOwner[dir] = dci;
     }
     if (r.md && !r.prepared) {
         if (r.md->prepare() != kIOReturnSuccess) {
+            releaseSerial(dci);
             complete(dci, kIOReturnDMAError, 0, nullptr);
-            return;
+            return true;
         }
         r.prepared = true;
     }
@@ -375,6 +381,18 @@ void SwitchXUDC::startSerial(uint32_t dci)
     ep.serialBusy = true;
     stats.serial(ep.in);
     serialPiece(dci);
+    return true;
+}
+
+void SwitchXUDC::releaseSerial(uint32_t dci)
+{
+    Endpoint &ep = endpoints[dci];
+    ep.serialBusy = false;
+    const uint32_t dir = ep.in ? 1u : 0u;
+    if (serialOwner[dir] == dci) {
+        serialOwner[dir] = 0;
+        poolFreed = true;
+    }
 }
 
 // NOLINTNEXTLINE(misc-no-recursion): each round completes the head request, so it goes at most kQueueDepth deep
@@ -382,22 +400,24 @@ void SwitchXUDC::serialPiece(uint32_t dci)
 {
     Endpoint &ep = endpoints[dci];
     const Request &r = ep.queue[ep.head];
+    const DmaBuffer &buf = serialBuf[ep.in ? 1u : 0u];
     const uint32_t left = r.length - r.done;
-    const uint32_t piece = left < ep.serial.size ? left : ep.serial.size;
-    if (ep.in && piece && r.md->readBytes(r.done, ep.serial.va, piece) != piece) {
-        ep.serialBusy = false;
+    const uint32_t piece = left < buf.size ? left : buf.size;
+    if (ep.in && piece && r.md->readBytes(r.done, buf.va, piece) != piece) {
+        releaseSerial(dci);
         complete(dci, kIOReturnDMAError, 0, nullptr);
         return;
     }
     if (ep.in) {
         if (piece)
-            switch_dcache_clean(ep.serial.va, piece);
-    } else {
-        const size_t aligned = ((piece ? piece : 1) + SWITCH_DCACHE_LINE - 1) & ~(SWITCH_DCACHE_LINE - 1);
-        switch_dcache_invalidate(ep.serial.va, aligned);
+            switch_dcache_clean(buf.va, piece);
+    } else if (piece) {
+        const size_t aligned = (piece + SWITCH_DCACHE_LINE - 1) & ~(SWITCH_DCACHE_LINE - 1);
+        switch_dcache_invalidate(buf.va, aligned);
     }
     ep.serialLength = piece;
-    const uint32_t index = hw.pushData(dci, ep.serial.pa, piece, 0, trbType(TRB_NORMAL) | TRB_ISP | TRB_IOC);
+    const uint32_t index =
+        hw.pushData(dci, piece ? buf.pa : 0u, piece, 0, trbType(TRB_NORMAL) | TRB_ISP | TRB_IOC);
     ep.tds->push({static_cast<uint16_t>(index), 1, piece});
     hw.doorbell(dci);
 }
@@ -416,12 +436,13 @@ void SwitchXUDC::serialEvent(uint32_t dci, const Decision &d)
     Endpoint &ep = endpoints[dci];
     ep.tds->apply(d);
     Request &r = ep.queue[ep.head];
+    const DmaBuffer &buf = serialBuf[ep.in ? 1u : 0u];
     const uint32_t actual = d.outcome == Outcome::Done && d.actual <= ep.serialLength ? d.actual : 0;
     IOReturn status = statusOf(d.outcome);
     if (status == kIOReturnSuccess && !ep.in && actual) {
         const size_t aligned = (actual + SWITCH_DCACHE_LINE - 1) & ~(SWITCH_DCACHE_LINE - 1);
-        switch_dcache_invalidate(ep.serial.va, aligned);
-        if (r.md->writeBytes(r.done, ep.serial.va, actual) != actual)
+        switch_dcache_invalidate(buf.va, aligned);
+        if (r.md->writeBytes(r.done, buf.va, actual) != actual)
             status = kIOReturnDMAError;
     }
     r.done += actual;
@@ -429,7 +450,7 @@ void SwitchXUDC::serialEvent(uint32_t dci, const Decision &d)
         serialPiece(dci);
         return;
     }
-    ep.serialBusy = false;
+    releaseSerial(dci);
     const uint32_t moved = r.done;
     stats.serialMoved(ep.in, moved);
     complete(dci, status, moved, nullptr);
@@ -489,7 +510,7 @@ void SwitchXUDC::transferEvent(const Event &e)
     if (d.outcome == Outcome::Error || d.outcome == Outcome::Stall)
         oddEvent(dci, e, index, "with an error");
     if (d.outcome == Outcome::Error && e.code() == COMP_BABBLE)
-        hw.haltAfterBabble(dci);
+        startHaltAfterBabble(dci);
     if (d.outcome == Outcome::Failed)
         oddEvent(dci, e, index, "with a residue larger than its TRB");
     if (ep.serialBusy) {
@@ -527,6 +548,63 @@ void SwitchXUDC::oddEvent(uint32_t dci, const Event &e, uint32_t index, const ch
           onRing ? static_cast<uint32_t>(tds->td(0).first) : 0, tds ? tds->tailTrbs() : 0);
 }
 
+// Completes requests that have not been pushed onto the hardware ring yet (for example while a cancel or enable is
+// settling asynchronously on this DCI).
+void SwitchXUDC::cancelUnqueued(uint32_t dci, IOReturn status)
+{
+    Endpoint &ep = endpoints[dci];
+    if (!ep.queue || !ep.count)
+        return;
+    _IOUSBDeviceIORequestTag *pending[kQueueDepth];
+    const uint32_t count = ep.count;
+    for (uint32_t i = 0; i < count; ++i) {
+        Request &r = ep.queue[(ep.head + i) % kQueueDepth];
+        releaseMemory(r);
+        pending[i] = r.tag;
+    }
+    ep.head = (ep.head + count) % kQueueDepth;
+    ep.count = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (ep.isoch)
+            finishIsoc(pending[i], status);
+        else
+            finish(pending[i], status, 0);
+    }
+}
+
+void SwitchXUDC::completeCancelSlice(uint32_t dci)
+{
+    Endpoint &ep = endpoints[dci];
+    if (!ep.cancelling)
+        return;
+    _IOUSBDeviceIORequestTag *pending[kQueueDepth];
+    const uint32_t count = ep.cancelCount;
+    const IOReturn status = ep.cancelStatus;
+    const bool wasSerial = ep.serialBusy;
+    for (uint32_t i = 0; i < count; ++i) {
+        Request &r = ep.queue[(ep.cancelHead + i) % kQueueDepth];
+        if (!wasSerial && i < ep.tds->onRing())
+            releaseTrbs(dci, ep.tds->td(i), r, false, 0);
+        releaseMemory(r);
+        pending[i] = r.tag;
+    }
+    ep.cancelling = false;
+    ep.cancelHead = ep.cancelCount = 0;
+    releaseSerial(dci);
+    if (ep.tds->cancel() && !draining && !hw.eventPending())
+        ep.tds->liftFence();
+    drainSoon();
+    for (uint32_t i = 0; i < count; ++i)
+        finish(pending[i], status, 0);
+    kickWaiting();
+    if (onBus) {
+        if (ep.pendingOp != PendingEpOp::None)
+            runPendingOp(dci);
+        else if (ep.active && ep.count)
+            kick(dci);
+    }
+}
+
 // Requests are taken off the queue before completion: completions re-enter ioGated(). The events the controller wrote
 // for what was on the ring may still be in the event ring: the endpoint is fenced (XudcTransfer.h TdRing::cancel) until
 // an event drain has read them, at once if none is there and no drain is under way (the controller wrote them before
@@ -540,28 +618,32 @@ void SwitchXUDC::cancel(uint32_t dci, IOReturn status)
         cancelIsoc(dci, status);
         return;
     }
-    DciOp op(this, 1u << dci);
-    if (ep.tds->busy())
-        hw.dropQueued(dci);
-
-    _IOUSBDeviceIORequestTag *pending[kQueueDepth];
-    const uint32_t count = ep.count;
-    for (uint32_t i = 0; i < count; ++i) {
-        Request &r = ep.queue[(ep.head + i) % kQueueDepth];
-        if (!ep.serialBusy && i < ep.tds->onRing())
-            releaseTrbs(dci, ep.tds->td(i), r, false, 0);
-        releaseMemory(r);
-        pending[i] = r.tag;
+    if (ep.cancelling) {
+        cancelUnqueued(dci, status);
+        return;
     }
-    ep.head = ep.count = 0;
-    ep.serialBusy = false;
-    if (ep.tds->cancel() && !draining && !hw.eventPending())
-        ep.tds->liftFence();
-    op.end();
-    drainSoon();
-    for (uint32_t i = 0; i < count; ++i)
-        finish(pending[i], status, 0);
-    kickWaiting();
+    const bool busy = ep.tds->busy();
+    ep.cancelling = true;
+    ep.cancelIsoch = false;
+    ep.cancelHead = ep.head;
+    ep.cancelCount = ep.count;
+    ep.cancelStatus = status;
+    ep.head = (ep.head + ep.count) % kQueueDepth;
+    ep.count = 0;
+    if (busy) {
+        const SettleStatus st = hw.startDropQueued(dci, dciSettles[dci]);
+        if (st == SettleStatus::Pending) {
+            recomputeSettlingMask();
+            armSettleTimer();
+            return;
+        }
+        recomputeSettlingMask();
+        if (st == SettleStatus::TimedOut) {
+            emergencyDisconnect("data endpoint dropQueued failed to quiesce");
+            return;
+        }
+    }
+    completeCancelSlice(dci);
 }
 
 void SwitchXUDC::finish(_IOUSBDeviceIORequestTag *request, IOReturn status, uint32_t actual)
