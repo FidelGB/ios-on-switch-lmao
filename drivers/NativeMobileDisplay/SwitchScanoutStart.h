@@ -141,7 +141,11 @@ void checkRotation()
             if (replaced != kNoBuffer)
                 ++stReplaced;
             const uint64_t stamp = __atomic_load_n(&feStamp, __ATOMIC_ACQUIRE);
+#if defined(SWITCH_DISPLAY_NO_FRAME_MARKS)
+            notePresent(stamp, frameEnds - flipRequested, asked);
+#else
             notePresent(stamp, frameEnds - flipRequested, marks[asked]);
+#endif
             retireThrough(entrySeq[asked], stamp);  // r18-planes: retiring at the latch from the first frame on
             flipLatched();
         }

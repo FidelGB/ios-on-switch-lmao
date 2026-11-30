@@ -101,7 +101,7 @@ protected:
     {
         return {::gSimpleLockTakes.load(),
                 d.intMaskLock->takes,
-                gHarnessSimpleLocks,
+                gHarnessSimpleLocks - d.intMaskLock->takes,
                 gRmws,
                 d.vblankSource.signals,
                 d.gpuDoneStore.signals,
@@ -274,11 +274,11 @@ TEST_F(DisplayPeriod, TheKicksMaskShadowFollowsEveryWriter)
     d.writeIntMask(Display::kFrameEndInt, 0);
     kick();
     EXPECT_TRUE(frameEndUnmasked());
-    d.scanoutStopped = true;
+    d.setIntMaskScanoutStopped(true);
     d.writeIntMask(Display::kFrameEndInt, 0);
     kick();
     EXPECT_FALSE(frameEndUnmasked()) << "a stopped scanout gives no frame end";
-    d.scanoutStopped = false;
+    d.setIntMaskScanoutStopped(false);
     d.writeIntMask(0, Display::kFrameEndInt);
     const unsigned live = d.intMaskLock->takes;
     kick();
@@ -478,6 +478,64 @@ TEST_F(DisplayPeriod, RepeatedColorSettersDeduplicateWithoutRebuildsOrHolds)
     for (int i = 0; i < 8; ++i)
         frameEnd();
     EXPECT_EQ(gHolds, holdsStart);
+}
+
+TEST_F(DisplayPeriod, SuspendedControllerBlocksIntMaskMmio)
+{
+    d.suspendIntMask();
+    EXPECT_FALSE(d.intMaskLive);
+    EXPECT_TRUE(d.hwSuspended);
+    EXPECT_TRUE(d.scanoutStopped);
+    EXPECT_FALSE(gPanicRestore.hwClocked);
+    EXPECT_TRUE(gPanicRestore.hwSuspended);
+
+    d.model.clocked = false;
+    EXPECT_NO_THROW(d.unmaskFrameEnd());
+    EXPECT_NO_THROW(d.writeIntMask(0, Display::kFrameEndInt));
+    EXPECT_NO_THROW(d.maskIdleFrameEnd());
+
+    d.model.clocked = true;
+    d.resumeIntMask(Display::kFrameEndInt);
+    EXPECT_TRUE(d.intMaskLive);
+    EXPECT_FALSE(d.hwSuspended);
+    EXPECT_TRUE(d.scanoutStopped);
+    EXPECT_TRUE(gPanicRestore.hwClocked);
+    EXPECT_FALSE(gPanicRestore.hwSuspended);
+    EXPECT_EQ(d.model.general[Display::kDcIntMask] & Display::kFrameEndInt, Display::kFrameEndInt);
+}
+
+TEST_F(DisplayPeriod, FlipTimerUsesLeewayAndStaysIdleWhenNothingIsOut)
+{
+    d.idleFlipDeadline();
+    d.armDeadlineTimer();
+    EXPECT_EQ(d.flipTimerStore.lastOptions, kIOTimeOptionsWithLeeway);
+    EXPECT_EQ(d.flipTimerStore.lastInterval, d.flipDeadlineTicks());
+    EXPECT_EQ(d.flipTimerStore.lastLeeway, d.flipDeadlineLeewayTicks());
+
+    const unsigned arms = d.flipTimerStore.arms;
+    d.checkFlipDeadline();
+    EXPECT_EQ(d.flipTimerStore.arms, arms);
+    EXPECT_FALSE(d.flipDeadlineArmed);
+
+    d.hwSuspended = true;
+    ASSERT_EQ(d.offer(kSlot), 0);
+    d.complete(0);
+    const unsigned suspendedArms = d.flipTimerStore.arms;
+    d.checkFlipDeadline();
+    EXPECT_EQ(d.flipTimerStore.arms, suspendedArms);
+    d.hwSuspended = false;
+}
+
+TEST_F(DisplayPeriod, VblankSeqlockReadsConsistentPair)
+{
+    d.model.general[DcModel::kIntStatus] |= Display::kVblankInt;
+    d.frameEndInterrupt(false);
+    uint64_t absTime = 0, contTime = 0;
+    d.readVblankTimes(absTime, contTime);
+    EXPECT_EQ(absTime, d.vblankTime);
+    EXPECT_EQ(contTime, d.vblankContinuous);
+    EXPECT_NE(absTime, 0u);
+    EXPECT_EQ(d.vblankSeq & 1u, 0u);
 }
 
 }  // namespace

@@ -27,4 +27,23 @@ TEST(AVEServiceWait, TheKernelPublishesTheAbsenceWhenItsBringUpEndsWithoutTheSer
     EXPECT_THAT(Body(source, "extern \"C\" int tegra_nvenc_probe(void)"),
                 HasSubstr("IOService::publishResource(TEGRA_NVENC_ABSENT_RESOURCE);"));
 }
+
+TEST(AVEServiceWait, ClientHardeningAndAsyncFramePipelineWiring)
+{
+    const std::string client = SourceText("../AVE/NVENCClient.c");
+    EXPECT_THAT(Body(client, "NVENCClient *nvenc_open(int *error)"), HasSubstr("static _Atomic uint32_t admitted"));
+    EXPECT_THAT(Body(client, "kern_return_t nvenc_tunnel("), HasSubstr("size != outSize"));
+    EXPECT_THAT(Body(client, "int nvenc_submit("), HasSubstr("size != sizeof(reply)"));
+
+    const std::string listener = SourceText("../AVE/NVENCListener.c");
+    const std::string start = Body(listener, "NVENCListener *nvenc_listener_start(");
+    const auto elseBranch = start.find("} else {");
+    ASSERT_NE(elseBranch, std::string::npos);
+    EXPECT_THAT(start.substr(elseBranch),
+                HasSubstr("mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_RECEIVE, -1)"));
+
+    const std::string encoder = SourceText("../AVE/AVEEncoder.c");
+    EXPECT_THAT(Body(encoder, "static OSStatus encodeFrame("), HasSubstr("encodePictureAsync("));
+    EXPECT_THAT(Body(encoder, "static OSStatus completeFrames("), HasSubstr("ave_flush_frames(e);"));
+}
 }  // namespace

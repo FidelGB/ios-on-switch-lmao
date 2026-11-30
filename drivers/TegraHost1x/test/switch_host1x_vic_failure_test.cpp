@@ -235,6 +235,14 @@ IOLock *switch_vic_power_lock()
     return gPowerLock;
 }
 
+bool switch_vic_power_hold()
+{
+    return true;
+}
+
+void switch_vic_power_release()
+{}
+
 bool switch_vic_engine_powered()
 {
     return true;
@@ -331,17 +339,33 @@ struct Host1xVicFailure : testing::Test {
         syncpt(gVicSyncpt) = kBase;
         gQueue = {};
         gQueue.submitted = gQueue.completed = gCompleted = kBase;
-        gFailed = gSuspended = gCancelling = gRecovered = gRecoveredReady = false;
+        gFailed = gSuspended = gSuspending = gCancelling = gRecovered = gRecoveredReady = false;
         gPowerLock = IOLockAlloc();
         ASSERT_TRUE(switch_vic_cancel_start(gVicSyncpt));
         for (auto &stage : Stages::stages)
             stage = {};
-        gLock = IOLockAlloc();
-        gSyncpt = gVicSyncpt;
+        ASSERT_TRUE(switch_vic_jobs_start({0x90000000, sizeof(configurations), configurations}, gVicSyncpt, kBase));
         ASSERT_TRUE(Results::start(gSyncpt));
-        gConfigs = {0x90000000, sizeof(configurations), configurations};
         jobs[0].count = 1;
         jobs[0].method[0] = TEGRA_VIC_M_SET_CONFIG_STRUCT_OFFSET;
+    }
+
+    void TearDown() override
+    {
+        switch_vic_cancel_stop();
+        switch_vic_jobs_stop();
+        if (gPowerLock) {
+            IOLockFree(gPowerLock);
+            gPowerLock = nullptr;
+        }
+    }
+
+    static void pumpDoneWorker()
+    {
+        ASSERT_NE(gDoneWorker, nullptr);
+        ASSERT_GT(gDoneWorker->entered, 0u);
+        gDoneWorker->entered = 0;
+        gDoneWorker->fire(gDoneWorker->param, nullptr);
     }
 
     int submit(void (*completion)(void *, int), void *context)
@@ -401,6 +425,8 @@ TEST_F(Host1xVicFailure, AnIllegalOpcodeOnVicsChannelFailsItsJobThroughVicsCance
     EXPECT_TRUE(anyLine("syncpoint " + std::to_string(gVicSyncpt) + ": 1 failed"));
     EXPECT_EQ(switch_test_sync(kHintMaskExt) & (1u << kVicChannel), 0u) << "masked while the channel is stopped";
     switch_host1x_intr_handle();
+    EXPECT_EQ(stopped, 1) << "completion offloaded off Host1x work loop onto VIC's done worker";
+    pumpDoneWorker();
     EXPECT_EQ(stopped, Stages::kCancelled) << "failed at once, as its bound would have failed it";
     ASSERT_EQ(gCancel->entered, 1u) << "VIC's own cancellation, as for a stalled job";
     EXPECT_EQ(switch_test_bounds, nullptr) << "no bound ran out";
@@ -417,6 +443,8 @@ TEST_F(Host1xVicFailure, AnIllegalOpcodeOnVicsChannelFailsItsJobThroughVicsCance
 
     ASSERT_EQ(submit(heard, &next), 0);
     reached(static_cast<uint32_t>(gQueue.submitted));
+    EXPECT_EQ(next, 1);
+    pumpDoneWorker();
     EXPECT_EQ(next, 0) << "the next job on the restarted channel runs: its syncpoint is no longer marked stopped";
     EXPECT_EQ(gQueue.count, 0u);
 }

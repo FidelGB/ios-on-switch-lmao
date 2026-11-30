@@ -40,6 +40,7 @@ void stopSourceReady()
             clear_wait(current_thread(), THREAD_AWAKENED);
     }
     if (sourceReadySource) {
+        sourceReadySource->disable();
         loop->removeEventSource(sourceReadySource);
         OSSafeReleaseNULL(sourceReadySource);
     }
@@ -67,7 +68,8 @@ void watchSource()
 static int sourceReadyQuery(void *owner)
 {
     auto *self = static_cast<NativeLegacyDisplay *>(owner);
-    if (__atomic_load_n(&self->copyStopping, __ATOMIC_ACQUIRE))
+    if (__atomic_load_n(&self->copyStopping, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&self->copySuspending, __ATOMIC_ACQUIRE))
         return kIOReturnAborted;
     if (self->sourceWait->waitPresent && tegra_gm20b_scanout_outstanding(nullptr))
         return 0;

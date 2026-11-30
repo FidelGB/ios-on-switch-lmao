@@ -506,6 +506,8 @@ struct PanicRestore {
     volatile bool armed;                             // window A is rotated: a panic must put the pitch window back
     volatile bool tape;       // window A scans the console tape: it must too, unless the console still owns the screen
     volatile bool panicking;  // a panic began: window A is the panic's
+    volatile bool hwClocked;  // DC A is mapped and clocked; false during SC7/dark wake and after teardown
+    volatile bool hwSuspended;
     volatile bool planes;     // window B may scan a plane, window A may blend over it: both go back (r18-planes)
     uint32_t blend[3];        // window A's BLEND_LAYER_CONTROL, MATCH and NOMATCH as hekate left them
     volatile bool landscape;  // window A may column-scan a video (SwitchLandscapeDisplay.h): its geometry goes back too
@@ -523,6 +525,9 @@ void restorePitchOnPanic(const char *message)
     const bool first = !gPanicRestore.panicking;
     gPanicRestore.panicking = true;
     __asm__ volatile("dmb ish" ::: "memory");
+    if (!__atomic_load_n(&gPanicRestore.hwClocked, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gPanicRestore.hwSuspended, __ATOMIC_ACQUIRE) || !gPanicRestore.dc)
+        return;
     if (gPanicRestore.armed || (gPanicRestore.tape && !vc_tape_panic())) {
         if (first) {
             volatile uint64_t *pixels = gPanicRestore.pixels;
@@ -783,6 +788,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // accepted-swap table, the frame marks and the taken swap hold 25 of these inside the class.
     static constexpr int32_t kNotSeen = INT32_MIN;
 
+#if !SWITCH_FRAME_TIMELINE
+#define SWITCH_DISPLAY_NO_FRAME_MARKS 1
+#endif
+
+#if SWITCH_FRAME_TIMELINE
     struct FrameTimeline {
         uint64_t renderVsync = 0;  // the render thread's window: its vsync (mach; 0: none), wake and first submission
         int32_t renderWokeUs = kNotSeen, renderFirstUs = kNotSeen;
@@ -815,6 +825,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     {
         return n > 0xffff ? 0xffff : static_cast<uint16_t>(n);
     }
+#endif
 
     static uint64_t ticksNs(uint64_t ticks)
     {
@@ -826,7 +837,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     static constexpr unsigned kValidated = 16;
     const OriginalLegacySwapRequest *validated[kValidated] = {};
     uint64_t validatedAt[kValidated] = {};  // when each was first accepted (mach time): the client's submission
+#if SWITCH_FRAME_TIMELINE
     FrameTimeline validatedTl[kValidated] = {};
+#endif
     uint32_t validatedEvicted = 0, validatedStale = 0;  // the gate's
     static inline uint32_t validatedCount = 0;
     static inline uint64_t oneSecondTicks = 0, lastPruneFrame = 0;
@@ -853,7 +866,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         uint64_t at;
         bool accepted, admit;
         uint32_t reason, width, height;
+#if SWITCH_FRAME_TIMELINE
         FrameTimeline tl;
+#endif
         bool present[native_planes::kLayers];
         OSObject *surfaces[native_planes::kLayers];
         native_planes::Layer layers[native_planes::kLayers];
@@ -1017,6 +1032,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         return 0;
     }
 
+#if SWITCH_FRAME_TIMELINE
     FrameTimeline timelineOf(const OriginalLegacySwapRequest *request) const
     {
         for (unsigned i = 0; i < kValidated; ++i) {
@@ -1025,6 +1041,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         return {};
     }
+#endif
 
     const OriginalLegacySwapRequest *gpuRequest = nullptr;
     uint64_t gpuLength = 0;
@@ -1065,8 +1082,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     IOMemoryMap *dcMap = nullptr;
     SwitchMMIOWords dc;
     uint32_t dcEnable = 0, dcMask = 0;  // INT_ENABLE and INT_MASK as found, restored on stop
-    // INT_MASK is written from outside the gate too (frame-end holds), so every write of it takes this lock.
-    IOLock *intMaskLock = nullptr;
+    // INT_MASK is written from outside the gate too (frame-end holds), so every write takes this IRQ-safe spinlock.
+    IOSimpleLock *intMaskLock = nullptr;
     bool intMaskLive = false;     // dc mapped and clocked: a hold may write INT_MASK
     bool scanoutStopped = false;  // display power off (setScanout): no frame ends or vblanks are expected
     uint64_t vblankTime = 0, vblankContinuous = 0, vblankLast = 0, frameEnds = 0;
@@ -1265,7 +1282,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     struct CopyJob {
         const OriginalLegacySwapRequest *request;
         IOMemoryMap *source, *target;
-        bool ownedSource, retired, tiled;
+        bool ownedSource, retired, tiled, rotated;
         uint64_t stride, allocation;
         uint32_t width, height;
         IOReturn status;
@@ -1275,11 +1292,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     };
 
     CopyJob job = {};
+    static inline PE_Video copyVideo = {};
 #include "SwitchUnshownSource.h"
 #include "SwitchSourceWaitDisplay.h"
 #include "SwitchSourceReadyDisplay.h"
     bool copyQueued = false, copyStopping = false,
          presentDeferred = false;  // under the gate; presentDeferred: finished during SC7
+    static inline bool copySuspending = false;
     // Steady-state timing: one line every 5 s from the frame-end action, the only periodic log
     // line. A swap's stages: queue (accepted to taken by a kick, flip wait included), map, GPU wait, cache op, content scans, copy, and
     // accepted to retired; client is the compositor's own time from a retire to its next submission (0 when it submitted before the
@@ -1337,12 +1356,14 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // cause, with the frames it cost (SwitchSlowPresent.h). Also: frames replaced before they were shown (latest frame wins), swaps retired unshown because a
     // newer one was queued behind them (collapsed), V_BLANKs folded into one notification, notifications more than 1 ms after
     // their V_BLANK, and how often the compositor turned vsync off.
+#if SWITCH_FRAME_TIMELINE
     struct FrameMark {
         uint64_t submit, kick, waited, ready;
         FrameTimeline tl;
     };
 
     FrameMark taken = {}, marks[TegraScanoutRing::kMaxEntries] = {};
+#endif
 
     static constexpr unsigned kLongCauses = switch_slow_present::kCauses;
 
@@ -1363,15 +1384,19 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // Under the gate, from flip(): the frame just written into surface i goes out now.
     void markFlip(int i)
     {
+#if SWITCH_FRAME_TIMELINE
         if (i < 0)
             return;
         marks[i] = taken;
         marks[i].ready = mach_absolute_time();
         taken = {};
+#else
+        (void)i;
+#endif
     }
 
-    // Under the gate: a flip latched at stamp (mach time); latchedAt is frameEnds - flipRequested (1: at the first frame end); mark
-    // is the presented frame's own times (all 0 if not known).
+    // Under the gate: a flip latched at stamp (mach time); latchedAt is frameEnds - flipRequested (1: at the first frame end).
+#if SWITCH_FRAME_TIMELINE
     void notePresent(uint64_t stamp, uint64_t latchedAt, const FrameMark &mark)
     {
         if (!stamp)
@@ -1383,6 +1408,30 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         idleSincePresent = false;
     }
 
+    void notePresent(uint64_t stamp, uint64_t latchedAt, int entry)
+    {
+        if (!stamp)
+            return;
+        if (entry >= 0) {
+            notePresent(stamp, latchedAt, marks[entry]);
+            return;
+        }
+        noteMissedFrame(stamp);
+        lastPresent = stamp;
+        idleSincePresent = false;
+    }
+#else
+    void notePresent(uint64_t stamp, uint64_t, int)
+    {
+        if (!stamp)
+            return;
+        noteMissedFrame(stamp);
+        lastPresent = stamp;
+        idleSincePresent = false;
+    }
+#endif
+
+#if SWITCH_FRAME_TIMELINE
     // Debug kernels: the present's counters for the stats line (lastPresent is still the one before).
     void notePresentTimes(uint64_t stamp, uint64_t latchedAt, const FrameMark &mark)
     {
@@ -1596,6 +1645,20 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                      tl.renderWokeUs, tl.renderFirstUs);
         os_log(OS_LOG_DEFAULT, "SwitchFrame: %s", line);  // one string: os_log drops a record whose scalars outgrow it
     }
+#else
+    SwitchFrameStall frameStall;
+
+    uint64_t refreshTicks() const
+    {
+        uint64_t period = vsyncInterval;
+        if (!period)
+            nanoseconds_to_absolutetime(16666667ULL, &period);
+        return period;
+    }
+
+    void checkInteraction()
+    {}
+#endif
 
     // A present two or more refresh periods after the one before it, right after one that came a single period
     // after its own (a full-rate animation broke cadence; a steady 30 Hz client is not a miss), and while frames keep
@@ -1656,7 +1719,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if (colourBlankSwap.waiting())
             return fe::kBlank;
         // The debug-only holders last: a release holder they overlap is counted as the release kernel's.
-        if (tapeAttached || tapeSettle)
+        if (__atomic_load_n(&tapeAttached, __ATOMIC_ACQUIRE) || tapeSettle)
             return fe::kTape;
         if (probeRequest || probe.active() || (!probeRan && (probeTables.memory != nullptr) && doubleBuffer) ||
             planeProbe.active())
@@ -1673,9 +1736,10 @@ public:
     // TegraPanel's contract (native_legacy_frame_end_held): a hold made FRAME_END reach the CPU.
     bool frameEndRouted()
     {
-        IOLockLock(intMaskLock);
-        const bool routed = intMaskLive && ((dc[kDcIntEnable] & dc[kDcIntMask] & kFrameEndInt) != 0u);
-        IOLockUnlock(intMaskLock);
+        const IOInterruptState irq = IOSimpleLockLockDisableInterrupt(intMaskLock);
+        const bool routed = intMaskState.intMaskLive && intMaskState.hwClocked && !intMaskState.hwSuspended &&
+                            ((dc[kDcIntEnable] & dc[kDcIntMask] & kFrameEndInt) != 0u);
+        IOSimpleLockUnlockEnableInterrupt(intMaskLock, irq);
         return routed;
     }
 
@@ -2284,7 +2348,9 @@ private:
             noteVsyncIdle();
             return;
         }
-        deliverVsync(vblankTime, vblankContinuous);
+        uint64_t absTime = 0, contTime = 0;
+        readVblankTimes(absTime, contTime);
+        deliverVsync(absTime, contTime);
     }
 
     // Debug kernels: the frame timeline's vsync, sent to the compositor or not. Core Animation's frame clock is its own
@@ -2384,22 +2450,46 @@ private:
         dcMask = dc[kDcIntMask];
         dc[kDcIntStatus] = kVblankInt | kFrameEndInt;
         dc[kDcIntEnable] = dcEnable | kVblankInt | kFrameEndInt;
-        writeIntMask(~0u, (dcMask & ~kVblankInt) | kFrameEndInt);
-        intMaskLive = true;
+        intMaskStart((dcMask & ~kVblankInt) | kFrameEndInt);
         vblankSource->enable();
         vsyncTimer->setTimeoutMS(250);
         IOLog("SwitchDisplay: vsync from the DC A vblank interrupt (INTID %u)\n", kDisplayAInterrupt);
         return true;
     }
 
+    // Under the work-loop gate: prepare scanout retirement before waiting off-gate in stopVsync().
+    bool prepareStopVblank()
+    {
+        if (!vblankSource)
+            return false;
+        if (hwSuspended)
+            panic("SwitchDisplay: stopped while powered down for SC7 (no tegra_display_resume)");
+        withdrawCompletionFlip();
+        columnScanAbort("the display stopped");
+        windowProbeAbort("the display stopped");
+        host1xFlipAbort("the display stopped");
+        landscapeRunAbort();
+        abortProbe("the display stopped");
+        if (dc && !hwSuspended)
+            landscapeLeaveNow("the display stopped");
+        if (rotated || __atomic_load_n(&tapeAttached, __ATOMIC_ACQUIRE) || directAttached || planesAttached) {
+            beginRetireScanoutStorage();
+            return true;
+        }
+        return false;
+    }
+
     // Under the work-loop gate.
-    void stopVblank()
+    void stopVblank(bool retired)
     {
         if (!vblankSource)
             return;
         if (hwSuspended)
             panic("SwitchDisplay: stopped while powered down for SC7 (no tegra_display_resume)");
+        if (retired)
+            endRetireScanoutStorage();
         stopRotation();
+        unchainPanicHook();
         vblankSource->disable();
         if (IOWorkLoop *loop = getWorkLoop())
             loop->removeEventSource(vblankSource);
@@ -2448,12 +2538,32 @@ private:
     void stopVsync()
     {
         if (IOWorkLoop *loop = vblankSource ? getWorkLoop() : nullptr) {
+            bool needRetire = false;
             loop->runAction(
-                [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
-                    static_cast<NativeLegacyDisplay *>(owner)->stopVblank();
+                [](OSObject *owner, void *out, void *, void *, void *) -> IOReturn {
+                    *static_cast<bool *>(out) = static_cast<NativeLegacyDisplay *>(owner)->prepareStopVblank();
                     return kIOReturnSuccess;
                 },
-                this);
+                this, &needRetire);
+            if (needRetire) {
+                waitRetireScanoutStorage([&]() {
+                    bool done = false;
+                    loop->runAction(
+                        [](OSObject *owner, void *out, void *, void *, void *) -> IOReturn {
+                            *static_cast<bool *>(out) =
+                                static_cast<NativeLegacyDisplay *>(owner)->scanoutStorageRetired();
+                            return kIOReturnSuccess;
+                        },
+                        this, &done);
+                    return done;
+                });
+            }
+            loop->runAction(
+                [](OSObject *owner, void *arg, void *, void *, void *) -> IOReturn {
+                    static_cast<NativeLegacyDisplay *>(owner)->stopVblank(arg != nullptr);
+                    return kIOReturnSuccess;
+                },
+                this, needRetire ? this : nullptr);
         }
         if (!vsyncTimer)
             return;
@@ -2586,7 +2696,7 @@ private:
         }
         tapeAddress = static_cast<uint32_t>(tapeBuffer.pa);
         tapeStrideSet = false;
-        tapeAttached = true;
+        __atomic_store_n(&tapeAttached, true, __ATOMIC_RELEASE);
         unmaskFrameEnd();
         dc[kDcRegActControl] = pitchActControl & ~kWinAActHcntrSel;
         dc[kDcStateAccess] = dc[kDcStateAccess] & ~(kReadMuxActive | kWriteMuxActive);
@@ -2594,7 +2704,7 @@ private:
         if (vc_tape_attach(tapeMapping->getVirtualAddress(), kTapeStride, kTapeGap, kTapeLines, &tapeShow, &tapeLatched,
                            &tapeWait, this)) {
             // Not drawing rotated text (no -v), or no vc_tape in this kernel: nothing was shown.
-            tapeAttached = false;
+            __atomic_store_n(&tapeAttached, false, __ATOMIC_RELEASE);
             dc[kDcRegActControl] = pitchActControl;
             OSSafeReleaseNULL(tapeMapping);
             switch_dma_free(&tapeBuffer);
@@ -2613,7 +2723,8 @@ private:
     static void tapeShow(void *owner, uint32_t line)
     {
         NativeLegacyDisplay *self = static_cast<NativeLegacyDisplay *>(owner);
-        if (self->hwSuspended)
+        if (__atomic_load_n(&self->hwSuspended, __ATOMIC_ACQUIRE) ||
+            !__atomic_load_n(&gPanicRestore.hwClocked, __ATOMIC_ACQUIRE))
             return;  // unclocked for SC7
         const SwitchMMIOWords dc = self->dc;
         __asm__ volatile("dsb oshst" ::: "memory");
@@ -2630,8 +2741,11 @@ private:
     // XNU's console, under its lock: DC A took the last tapeShow (its ACT_REQ is clear).
     static int tapeLatched(void *owner)
     {
-        return static_cast<int>(
-            static_cast<int>((static_cast<NativeLegacyDisplay *>(owner)->dc[kDcStateControl] & kWinAActReq)) == 0u);
+        NativeLegacyDisplay *self = static_cast<NativeLegacyDisplay *>(owner);
+        if (__atomic_load_n(&self->hwSuspended, __ATOMIC_ACQUIRE) ||
+            !__atomic_load_n(&gPanicRestore.hwClocked, __ATOMIC_ACQUIRE))
+            return 1;
+        return static_cast<int>(static_cast<int>((self->dc[kDcStateControl] & kWinAActReq)) == 0u);
     }
 
     static int tapeWait(void *owner)
@@ -2644,7 +2758,13 @@ private:
     // naming the GIC state, as every lost DC A interrupt does.
     int waitTapeFrame()
     {
-        if (scanoutStopped || hwSuspended || gPanicRestore.panicking || !tapeAttached)
+        const auto tapeOff = [this]() {
+            return __atomic_load_n(&scanoutStopped, __ATOMIC_ACQUIRE) ||
+                   __atomic_load_n(&hwSuspended, __ATOMIC_ACQUIRE) ||
+                   __atomic_load_n(&gPanicRestore.panicking, __ATOMIC_ACQUIRE) ||
+                   !__atomic_load_n(&tapeAttached, __ATOMIC_ACQUIRE);
+        };
+        if (tapeOff())
             return 0;
         // No frame end can arrive while the display's interrupt action is pending or running: IOKit keeps the level-triggered
         // DC A line disabled from the filter until vblankFired returns, so a console printing from that action (its stats line)
@@ -2665,7 +2785,7 @@ private:
         if (thread_block(THREAD_CONTINUE_NULL) != THREAD_TIMED_OUT ||
             __atomic_load_n(&tapeFrames, __ATOMIC_ACQUIRE) != seen)
             return 1;
-        if (scanoutStopped || hwSuspended || gPanicRestore.panicking || !tapeAttached)
+        if (tapeOff())
             return 0;
         char gic[192];
         switch_interrupt_describe(kDisplayAInterrupt, gic, sizeof(gic));
@@ -2678,12 +2798,12 @@ private:
     // Under the gate, once window A no longer scans the tape: the console (released at the first frame) leaves it, its pages go.
     void stopConsoleTape()
     {
-        if (!tapeAttached)
+        if (!__atomic_load_n(&tapeAttached, __ATOMIC_ACQUIRE))
             return;
         gPanicRestore.tape = false;
         __asm__ volatile("dmb ish" ::: "memory");
         vc_tape_detach();
-        tapeAttached = false;
+        __atomic_store_n(&tapeAttached, false, __ATOMIC_RELEASE);
         tapeSettle = false;
         thread_wakeup((event_t)&tapeFrames);  // a console still waiting to scroll: there is no tape now
         OSSafeReleaseNULL(tapeMapping);
@@ -2695,7 +2815,7 @@ private:
     // end that shows it taken (checkTapeSettled).
     bool tapeSettling()
     {
-        if (!tapeAttached || rotated || !(dc[kDcStateControl] & kWinAActReq))
+        if (!__atomic_load_n(&tapeAttached, __ATOMIC_ACQUIRE) || rotated || !(dc[kDcStateControl] & kWinAActReq))
             return false;
         if (!tapeSettle) {
             tapeSettle = true;
@@ -2842,7 +2962,13 @@ private:
         const int asked = ring.pending;
         const int replaced = ring.superseded;
         const int scanned = ring.front;
-        const uint64_t stamp = atFrameEnd ? __atomic_load_n(&feStamp, __ATOMIC_ACQUIRE) : vblankTime;
+        uint64_t stamp = 0;
+        if (atFrameEnd) {
+            stamp = __atomic_load_n(&feStamp, __ATOMIC_ACQUIRE);
+        } else {
+            uint64_t contTime = 0;
+            readVblankTimes(stamp, contTime);
+        }
         const auto latch = ring.latch(surfaceIndex(start), (control & (kGeneralActReq | uiRequest())) != 0u);
         if (latch == TegraScanoutRing::kTaken || latch == TegraScanoutRing::kTakenReplaced)
             releaseIdleDirectReads();
@@ -2869,11 +2995,11 @@ private:
                 KDBG(SWITCH_KDBG_CODE(SWITCH_KDBG_LATCH), surfaceAddress(asked), frameEnds - flipRequested);
             if (replaced != kNoBuffer)
                 ++stReplaced;  // that frame was never shown
-            notePresent(stamp, frameEnds - flipRequested, marks[asked]);
+            notePresent(stamp, frameEnds - flipRequested, asked);
             retireThrough(entrySeq[asked], stamp);
             break;
         case TegraScanoutRing::kTakenReplaced:
-            notePresent(stamp, 1, marks[replaced]);  // shown for a frame after all; the newer one is still out
+            notePresent(stamp, 1, replaced);  // shown for a frame after all; the newer one is still out
             retireThrough(entrySeq[replaced], stamp);
             break;
         }
@@ -2930,7 +3056,7 @@ private:
             // Out until a frame end shows it taken (probeFrameEnd); a lost DC A interrupt panics at the flip deadline.
             d->probeRequest = true;
             d->flipRequested = d->frameEnds;
-            d->flipTimer->setTimeoutMS(kFlipDeadlineMS);
+            d->armFlipDeadline();
         }
 
         void detach() const
@@ -3121,7 +3247,7 @@ private:
         if (!probe.active())
             return;
         ProbeIo io = {this};
-        probe.perform(probe.fail(reason), io);
+        probe.abortImmediate(reason, io);
         finishProbe();
     }
 
@@ -3257,9 +3383,25 @@ private:
         gPanicRestore.kind = pitchKind;
         gPanicRestore.hOffset = pitchHOffset;
         gPanicRestore.start = surfaceAddress(0);
+        __atomic_store_n(&gPanicRestore.hwSuspended, __atomic_load_n(&hwSuspended, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+        __atomic_store_n(&gPanicRestore.hwClocked, intMaskState.hwClocked, __ATOMIC_RELEASE);
         __asm__ volatile("dmb ish" ::: "memory");  // a CPU that panics sees the fields before the hook that reads them
         switch_display_panic_hook = restorePitchOnPanic;
         __asm__ volatile("dmb ish" ::: "memory");
+    }
+
+    void unchainPanicHook()
+    {
+        __atomic_store_n(&gPanicRestore.hwClocked, false, __ATOMIC_RELEASE);
+        gPanicRestore.armed = false;
+        gPanicRestore.tape = false;
+        gPanicRestore.planes = false;
+        if (switch_display_panic_hook == restorePitchOnPanic)
+            switch_display_panic_hook = nullptr;
+        __asm__ volatile("dmb ish" ::: "memory");
+        gPanicRestore.dc = SwitchMMIOWords();
+        gPanicRestore.pixels = nullptr;
+        gPanicRestore.bytes = 0;
     }
 
     // Under the gate: hekate's pitch window over the boot framebuffer again, from the next frame boundary.
@@ -3281,8 +3423,8 @@ private:
 #include "SwitchScanoutRetirement.h"
 #include "SwitchScanoutHalt.h"
 
-    // Under the gate, before the controller is unmapped: back to hekate's pitch window over a black frame, or, from the console
-    // tape, over the console's screen (it redraws it in the boot framebuffer first; the tape may be read once more, never written).
+    // Under the gate, after stopVsync() waited off-gate for scanout retirement and before the controller is unmapped:
+    // back to hekate's pitch window over a black frame, or, from the console tape, over the console's screen.
     void stopRotation()
     {
         withdrawCompletionFlip();
@@ -3293,9 +3435,8 @@ private:
         abortProbe("the display stopped");
         if (dc && !hwSuspended)
             landscapeLeaveNow("the display stopped");
-        if (rotated || tapeAttached || directAttached || planesAttached)
-            retireScanoutStorage();
         stopDirect();
+        switch_dma_free(&probeTables);
         if (rotated) {
             gPanicRestore.armed = false;
             __asm__ volatile("dmb ish" ::: "memory");
@@ -3306,7 +3447,7 @@ private:
             restorePitchWindow();
             rotated = false;
             rotationLatched = false;
-        } else if (tapeAttached) {
+        } else if (__atomic_load_n(&tapeAttached, __ATOMIC_ACQUIRE)) {
             gPanicRestore.tape = false;
             __asm__ volatile("dmb ish" ::: "memory");
             vc_tape_detach();
@@ -3350,7 +3491,7 @@ public:
         }
         if (!on && !hwSuspended && planeProbe.active()) {  // r18-planes: no frame end comes once the scan stops
             PlaneProbeIo io = {this};
-            planeProbe.perform(planeProbe.fail("the display went off"), io);
+            planeProbe.abortImmediate("the display went off", io);
             planeProbeFinish();
         }
         if (!on && !hwSuspended && (probe.active() || probeRequest)) {
@@ -3385,7 +3526,7 @@ public:
         dc[kDcIntStatus] = kVblankInt | kFrameEndInt | uiUnderflow();
         clearUnderflowCounts();
         underflowRun = 0;
-        scanoutStopped = !on;
+        setIntMaskScanoutStopped(!on);
         publishCompletionPass();
         if (on) {
             writeIntMask(0, kFrameEndInt | (vsyncArmed ? kVblankInt : 0));
@@ -3393,14 +3534,14 @@ public:
             landscapeScanoutStopped();
             armFlipDeadline();  // what is in flight now settles
         }
-        if (!on && tapeAttached)
+        if (!on && __atomic_load_n(&tapeAttached, __ATOMIC_ACQUIRE))
             thread_wakeup((event_t)&tapeFrames);  // no frame end comes now: the console scrolls without one
         return true;
     }
 
     bool isHwSuspended() const
     {
-        return hwSuspended;
+        return __atomic_load_n(&hwSuspended, __ATOMIC_ACQUIRE);
     }
 
     bool wantDeferredResume(bool darkWake) const
@@ -3423,11 +3564,48 @@ public:
         return !scanoutStopped;
     }
 
-    // SC7, step 2, under the gate, the panel asleep: the scanout stops as for display power off, window A's assembly registers (what
-    // was last requested, a flip or the rotation not latched yet included) and the interrupt state are kept, and from here nothing
-    // touches the controller until the resume. The panel comes back lit if the scanout still ran now (a display power request
-    // between the steps is honoured, not undone).
-    void quiesceForSuspend()
+    // SC7, off the display work-loop gate: stop new submissions and drain running copyLoop, planeComposite,
+    // sourceReady watches, and EMC bandwidth worker before DC A powers down.
+    void quiesceAsyncForSuspend()
+    {
+        if (IOWorkLoop *loop = getWorkLoop()) {
+            loop->runAction(
+                [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+                    auto *self = static_cast<NativeLegacyDisplay *>(owner);
+                    __atomic_store_n(&self->copySuspending, true, __ATOMIC_RELEASE);
+                    switch_gpu_ready_cancel(&self->sourceReady);
+                    return kIOReturnSuccess;
+                },
+                this);
+        }
+        while (__atomic_load_n(&sourceReadyArmed, __ATOMIC_ACQUIRE)) {
+            assert_wait(&sourceReadyArmed, THREAD_UNINT);
+            if (__atomic_load_n(&sourceReadyArmed, __ATOMIC_ACQUIRE))
+                thread_block(THREAD_CONTINUE_NULL);
+            else
+                clear_wait(current_thread(), THREAD_AWAKENED);
+        }
+        if (copyLoop) {
+            copyLoop->runAction(
+                [](OSObject *, void *, void *, void *, void *) -> IOReturn {
+                    return kIOReturnSuccess;
+                },
+                this);
+        }
+        quiescePlaneCompositeForSuspend();
+        quiesceDisplayMemoryWorkerForSuspend();
+    }
+
+    // Under the display gate on resume: allow async workers to accept work again.
+    void resumeAsyncAfterResume()
+    {
+        __atomic_store_n(&copySuspending, false, __ATOMIC_RELEASE);
+        resumePlaneCompositeAfterResume();
+        resumeDisplayMemoryWorkerAfterResume();
+    }
+
+    // SC7, step 2a (under the gate): stop scanout and arm the halt wait; returns true if caller must wait off-gate.
+    bool beginQuiesceForSuspend(uint64_t &asked, uint64_t &deadline, uint64_t &retireSeq)
     {
         suspendCompletionFlip();
         columnScanAbort("the display suspended (SC7)");
@@ -3437,10 +3615,22 @@ public:
         abortProbe("the display suspended (SC7)");
         const uint64_t shown = suspendShownSeq();
         const uint64_t blank = colourBlankSwap.ended();
+        retireSeq = shown > blank ? shown : blank;
         planesQuiesce();  // r18-planes
         resumeLit = !scanoutStopped;
         setScanout(false);
-        waitScanoutHalted();
+        idleFlipDeadline();
+        return !beginWaitScanoutHalted(asked, deadline);
+    }
+
+    friend void tegra_display_suspend(void);
+
+    // SC7, step 2b (under the gate, after off-gate waitScanoutHaltedOffGate): save DC A state and mark DC A unclocked
+    // under intMaskLock BEFORE disabling vblankSource and gating clocks.
+    void finishQuiesceForSuspend(uint64_t asked, bool halted, bool waited, uint64_t retireSeq)
+    {
+        if (waited)
+            endWaitScanoutHalted(asked, halted);
         dc[kDcStateAccess] = dc[kDcStateAccess] & ~(kReadMuxActive | kWriteMuxActive);
         dc[kDcWindowHeader] = kWindowASelect;
         for (size_t i = 0; i < sizeof(kWindowAState) / sizeof(kWindowAState[0]); ++i)
@@ -3452,11 +3642,11 @@ public:
         savedIntMask = dc[kDcIntMask];
         // The requested surface is complete (flip() follows the copy); it is the one window A gets back.
         ring.settle();
+        flushSourceMappingCache();
         gPanicRestore.armed = false;
-        __asm__ volatile("dmb ish" ::: "memory");
+        suspendIntMask();
         vblankSource->disable();
-        hwSuspended = true;
-        retireSuspendShown(shown > blank ? shown : blank);
+        retireSuspendShown(retireSeq);
     }
 
 #include "SwitchDisplayResume.h"
@@ -3466,10 +3656,24 @@ public:
     void free() override
     {
         forgetPrimary();
+        unchainPanicHook();
         stopCopyLoop();
         stopGpuCopy();
         stopPlaneComposite();
+        stopDisplayMemoryWorker();
+        stopCompletionFlip();
         stopVsync();
+        flushSourceMappingCache();
+        stopRelbufLoop();
+        columnScanCleanup();
+        windowProbeCleanup();
+        dcClassCleanup();
+        host1xFlipCleanup();
+        refreshValuesUnregister();
+        planeTotalsUnregister();
+        frameInfoTimedUnregister();
+        scanTotalsUnregister();
+        switch_dma_free(&probeTables);
 #if SWITCH_FRAME_TIMELINE
         if (statsCall) {
             thread_call_cancel_wait(statsCall);
@@ -3483,30 +3687,46 @@ public:
 #endif
         if (logicalPM) {
             PMstop();
-            logicalPM = false;
+            __atomic_store_n(&logicalPM, false, __ATOMIC_RELEASE);
         }
-        primary = false;
-        OSSafeReleaseNULL(bootMapping);
+        __atomic_store_n(&primary, false, __ATOMIC_RELEASE);
+        if (IOMemoryMap *boot = __atomic_exchange_n(&bootMapping, nullptr, __ATOMIC_ACQ_REL))
+            boot->release();
         scanAddresses[0] = 0;
-        if (hists)
+        if (hists) {
             IOFreeType(hists, FrameHists);
+            hists = nullptr;
+        }
         if (color) {
             color->free();
             IOFreeType(color, TegraDisplayColor);
+            color = nullptr;
         }
-        if (frameInfo)
+        if (frameInfo) {
             IOFreeType(frameInfo, switch_frame_info::State);
-        if (planeSets)
+            frameInfo = nullptr;
+        }
+        if (planeSets) {
             IODelete(planeSets, PlaneSet, PlaneCommits::kSlots + 1);
+            planeSets = nullptr;
+        }
         releasePlaneUses();
-        if (entryPlane)
+        if (entryPlane) {
             IODelete(entryPlane, PlaneSet, TegraScanoutRing::kMaxEntries);
-        if (planeSlots)
+            entryPlane = nullptr;
+        }
+        if (planeSlots) {
             IODelete(planeSlots, PlaneSlot, kPlaneSlots);
-        if (planeSpace.used)
+            planeSlots = nullptr;
+        }
+        if (planeSpace.used) {
             IODelete(planeSpace.used, uint32_t, kPlaneSpaceWords);
-        if (intMaskLock)
-            IOLockFree(intMaskLock);
+            planeSpace.used = nullptr;
+        }
+        if (intMaskLock) {
+            IOSimpleLockFree(intMaskLock);
+            intMaskLock = nullptr;
+        }
         removeSwapSubmitFilter();
         IOMobileFramebufferLegacy::free();
     }
@@ -3514,10 +3734,22 @@ public:
     void stop(IOService *provider) override
     {
         forgetPrimary();
+        unchainPanicHook();
         stopCopyLoop();
         stopGpuCopy();
         stopPlaneComposite();
+        stopDisplayMemoryWorker();
+        stopCompletionFlip();
         stopVsync();
+        flushSourceMappingCache();
+        columnScanCleanup();
+        windowProbeCleanup();
+        dcClassCleanup();
+        host1xFlipCleanup();
+        refreshValuesUnregister();
+        planeTotalsUnregister();
+        frameInfoTimedUnregister();
+        scanTotalsUnregister();
 #if SWITCH_FRAME_TIMELINE
         if (statsCall)
             thread_call_cancel_wait(statsCall);
@@ -3530,11 +3762,13 @@ public:
         gpuRetired = false;
         if (logicalPM) {
             PMstop();
-            logicalPM = false;
+            __atomic_store_n(&logicalPM, false, __ATOMIC_RELEASE);
         }
-        primary = false;
+        __atomic_store_n(&primary, false, __ATOMIC_RELEASE);
         IOMobileFramebufferLegacy::stop(provider);
-        OSSafeReleaseNULL(bootMapping);
+        stopRelbufLoop();
+        if (IOMemoryMap *boot = __atomic_exchange_n(&bootMapping, nullptr, __ATOMIC_ACQ_REL))
+            boot->release();
         scanAddresses[0] = 0;
     }
 
@@ -3577,8 +3811,11 @@ public:
             return false;
         }
         setEdrScalingEnabled(true);
-        intMaskLock = IOLockAlloc();
+        intMaskLock = IOSimpleLockAlloc();
         if (intMaskLock == nullptr) {
+            return false;
+        }
+        if (!startDisplayMemoryWorker()) {
             return false;
         }
         frameInfo = IOMallocType(switch_frame_info::State);
@@ -3662,7 +3899,7 @@ public:
         states[0].version = states[1].version = 1;
         states[1].capabilityFlags = kIOPMDeviceUsable;
         PMinit();
-        logicalPM = initialized;
+        __atomic_store_n(&logicalPM, initialized, __ATOMIC_RELEASE);
         if (!logicalPM) {
             native_legacy_pm_observed(1, kIOReturnNotReady, 0);
             IOMobileFramebufferLegacy::stop(provider);
@@ -3677,7 +3914,7 @@ public:
         }
         if (status != kIOReturnSuccess) {
             PMstop();
-            logicalPM = false;
+            __atomic_store_n(&logicalPM, false, __ATOMIC_RELEASE);
             IOMobileFramebufferLegacy::stop(provider);
             return false;
         }
@@ -3776,7 +4013,7 @@ public:
         pruneValidated();
         // r18-planes: what this swap does to each window, from the family's effective layers (a layer it does not update keeps
         // its surface). A swap that leaves window A alone (a video frame under a still UI) changes window B only: no GPU work.
-        if (hwSuspended) {
+        if (hwSuspended || __atomic_load_n(&copySuspending, __ATOMIC_ACQUIRE)) {
             deferHead(request, "the display is suspended (SC7)");
             return;
         }
@@ -4012,15 +4249,22 @@ public:
         if (stats)
             stMap.add(mach_absolute_time() - mapAt);
         const void *sourceAddress = reinterpret_cast<const void *>(source->getVirtualAddress());
-        if (asyncCopy && hwRotate) {
-            if (!native_legacy_block_layout(reinterpret_cast<volatile void *>(drawSurface()->getVirtualAddress()),
-                                            drawSurface()->getLength(), sourceAddress, source->getLength(),
-                                            sourceStride, width, height)) {
+        if (asyncCopy) {
+            const bool layoutOk =
+                hwRotate
+                    ? native_legacy_block_layout(reinterpret_cast<volatile void *>(drawSurface()->getVirtualAddress()),
+                                                 drawSurface()->getLength(), sourceAddress, source->getLength(),
+                                                 sourceStride, width, height)
+                    : native_legacy_scanout_layout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+                                                   bootMapping->getLength(), video, sourceAddress, source->getLength(),
+                                                   sourceStride, width, height);
+            if (!layoutOk) {
                 releaseSource();
                 native_legacy_transfer_observed(kIOReturnBadArgument, request, 0);
                 return;
             }
-            startCopy(request, source, ownedSource, sourceStride, allocation, width, height, tiled, kickAt);
+            startCopy(request, source, ownedSource, sourceStride, allocation, width, height, tiled, hwRotate, video,
+                      kickAt);
             return;
         }
         uint64_t gpu = 0, cache = 0;
@@ -4144,8 +4388,10 @@ public:
         scanReturnTaken(request);
         readbackTaken();
         flipRequest = request;
+#if SWITCH_FRAME_TIMELINE
         // r6-lows/r14-pacing: carried to the flip of this frame (flip, markFlip), then to its present (notePresent).
         taken = {submittedAt(request), kickAt, 0, 0, timelineOf(request)};
+#endif
         noteFrameInfoTaken(request);
         if (gpuRequest == request) {
             frameInfo->tickets.gpu(seqOf(request), gpuSequence);
@@ -4155,6 +4401,7 @@ public:
                  ticket ? ticket->swapId : 0, seqOf(request));
 #endif
         }
+#if SWITCH_FRAME_TIMELINE
         if (taken.submit && stats)
             stQueue.add(kickAt > taken.submit ? kickAt - taken.submit : 0);
         if (deferredAt) {
@@ -4163,13 +4410,83 @@ public:
                 stFlipWait.add(taken.waited);
             deferredAt = 0;
         }
+#else
+        deferredAt = 0;
+#endif
     }
 
-    // The kernel mapping of a surface's memory for its copy; the caller releases it.
-    static IOMemoryMap *sourceMapping(IOMemoryDescriptor *memory, bool &owned)
+    struct SourceMappingSlot {
+        IOMemoryDescriptor *memory;
+        IOMemoryMap *map;
+        uint64_t used;
+    };
+
+    static constexpr unsigned kSourceMappingSlots = 4;
+    static inline SourceMappingSlot sourceMappingCache[kSourceMappingSlots] = {};
+    static inline uint64_t sourceMappingUses = 0;
+
+    // Under the display gate: prepared and cached kernel mapping for CPU scanout copies.
+    IOMemoryMap *sourceMapping(IOMemoryDescriptor *memory, bool &owned)
     {
-        owned = true;
-        return memory->map(kIOMapAnywhere | kIOMapReadOnly);
+        owned = false;
+        if (!memory)
+            return nullptr;
+        for (SourceMappingSlot &slot : sourceMappingCache) {
+            if (slot.memory == memory && slot.map) {
+                slot.used = ++sourceMappingUses;
+                return slot.map;
+            }
+        }
+        if (memory->prepare(kIODirectionOut) != kIOReturnSuccess)
+            return nullptr;
+        IOMemoryMap *map = memory->map(kIOMapAnywhere | kIOMapReadOnly);
+        if (!map || !map->getVirtualAddress()) {
+            OSSafeReleaseNULL(map);
+            memory->complete(kIODirectionOut);
+            return nullptr;
+        }
+        SourceMappingSlot *victim = nullptr;
+        for (SourceMappingSlot &slot : sourceMappingCache) {
+            if (!slot.map) {
+                victim = &slot;
+                break;
+            }
+            if (copyQueued && slot.map == job.source)
+                continue;
+            if (!victim || slot.used < victim->used)
+                victim = &slot;
+        }
+        if (!victim) {
+            OSSafeReleaseNULL(map);
+            memory->complete(kIODirectionOut);
+            return nullptr;
+        }
+        OSSafeReleaseNULL(victim->map);
+        if (victim->memory) {
+            victim->memory->complete(kIODirectionOut);
+            OSSafeReleaseNULL(victim->memory);
+        }
+        memory->retain();
+        victim->memory = memory;
+        victim->map = map;
+        victim->used = ++sourceMappingUses;
+        if (stats)
+            ++stNewMaps;
+        return map;
+    }
+
+    void flushSourceMappingCache()
+    {
+        for (SourceMappingSlot &slot : sourceMappingCache) {
+            if (copyQueued && slot.map == job.source)
+                continue;
+            OSSafeReleaseNULL(slot.map);
+            if (slot.memory) {
+                slot.memory->complete(kIODirectionOut);
+                OSSafeReleaseNULL(slot.memory);
+            }
+            slot.used = 0;
+        }
     }
 
     // The block-linear pass into target: kSwizzleTiled, kSwizzleByte or kSwizzleFailed; native_legacy_block_layout (the
@@ -4206,11 +4523,11 @@ public:
         }
     }
 
-    // After startHardwareRotation, which it needs.
+    // After startHardwareRotation, so every CPU scanout copy runs off the display work loop.
     void startCopyLoop()
     {
         constexpr unsigned mode = 2;
-        if (!primary || !hwRotate)
+        if (!primary)
             return;
         copyLoop = IOWorkLoop::workLoop();
         copySource =
@@ -4239,6 +4556,8 @@ public:
             },
             this);
         stopSourceReady();
+        if (copySource)
+            copySource->disable();
         copyLoop->removeEventSource(copySource);
         OSSafeReleaseNULL(copySource);
         OSSafeReleaseNULL(copyLoop);
@@ -4249,6 +4568,7 @@ public:
                 if (self->copyQueued && self->job.ownedSource)
                     OSSafeReleaseNULL(self->job.source);
                 self->copyQueued = false;
+                self->flushSourceMappingCache();
                 self->sourceWaitQueued = false;
                 self->stopPlaneConversion();
                 self->stopVicCopy();
@@ -4267,7 +4587,8 @@ public:
 
     // Under the gate, a validated surface swap mapped and bounded: hand it to the copy thread.
     void startCopy(const OriginalLegacySwapRequest *request, IOMemoryMap *source, bool ownedSource, uint64_t stride,
-                   uint64_t allocation, uint32_t width, uint32_t height, bool tiled, uint64_t kickAt)
+                   uint64_t allocation, uint32_t width, uint32_t height, bool tiled, bool rotatedMode,
+                   const PE_Video &video, uint64_t kickAt)
     {
         if (!holdCopySource(planeShownUi)) {
             if (ownedSource)
@@ -4278,9 +4599,12 @@ public:
         job = {};
         job.request = request;
         job.tiled = tiled;
+        job.rotated = rotatedMode;
         job.source = source;
-        job.target = drawSurface();
-        if (doubleBuffer)
+        job.target = rotatedMode ? drawSurface() : bootMapping;
+        if (!rotatedMode)
+            copyVideo = video;
+        if (rotatedMode && doubleBuffer)
             ring.claim(ring.target());  // the copy thread writes it until copyFinished
         job.ownedSource = ownedSource;
         job.stride = stride;
@@ -4312,7 +4636,8 @@ public:
             return;
         if (planeFenceQueued) {
             planeFenceWork();
-            if (copyQueued && !__atomic_load_n(&copyStopping, __ATOMIC_ACQUIRE))
+            if (copyQueued && !__atomic_load_n(&copyStopping, __ATOMIC_ACQUIRE) &&
+                !__atomic_load_n(&copySuspending, __ATOMIC_ACQUIRE))
                 copySource->interruptOccurred(nullptr, nullptr, 0);
             return;
         }
@@ -4326,7 +4651,7 @@ public:
         }
         const void *source = reinterpret_cast<const void *>(job.source->getVirtualAddress());
         job.status = kIOReturnSuccess;
-        if (__atomic_load_n(&copyStopping, __ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(&copyStopping, __ATOMIC_ACQUIRE) || __atomic_load_n(&copySuspending, __ATOMIC_ACQUIRE)) {
             job.status = kIOReturnAborted;
         } else if (const int error = readyCopySource(source, job.allocation, job.gpu, job.cache)) {
             job.status = error;
@@ -4335,10 +4660,18 @@ public:
                 job.status = kIOReturnNotReady;
             } else {
                 const uint64_t start = counterNow();
-                job.swizzled =
-                    swizzle(job.target, source, job.source->getLength(), job.stride, job.width, job.height, job.tiled);
-                if (job.swizzled == kSwizzleFailed)
-                    job.status = kIOReturnBadArgument;
+                if (job.rotated) {
+                    job.swizzled = swizzle(job.target, source, job.source->getLength(), job.stride, job.width,
+                                           job.height, job.tiled);
+                    if (job.swizzled == kSwizzleFailed)
+                        job.status = kIOReturnBadArgument;
+                } else {
+                    job.swizzled = kSwizzleFailed;
+                    if (!native_legacy_scanout_copy(reinterpret_cast<volatile void *>(job.target->getVirtualAddress()),
+                                                    job.target->getLength(), copyVideo, source, job.source->getLength(),
+                                                    job.stride, job.width, job.height))
+                        job.status = kIOReturnBadArgument;
+                }
                 __asm__ volatile("dsb oshst" ::: "memory");
                 const uint64_t end = counterNow();
                 job.copy = end - start;
@@ -4395,7 +4728,7 @@ public:
         if (job.status != kIOReturnSuccess) {
             // As a failed copy under the gate: the swap stays queued for the next kick. One retired at the start is gone, so the
             // next may go at once (a refused one is not tried again here, which could loop). Its surface holds nothing to show.
-            if (doubleBuffer)
+            if (job.rotated && doubleBuffer)
                 ring.release();
             native_legacy_transfer_observed(job.status, job.request, 0);
             transferred = false;
@@ -4416,7 +4749,8 @@ public:
     void presentCopied()
     {
         const OriginalLegacySwapRequest *request = job.request;
-        presentBlock();
+        if (job.rotated)
+            presentBlock();
         native_legacy_transfer_observed(kIOReturnSuccess, request, static_cast<uint64_t>(job.width) * job.height * 4);
         // Retired at the start, or gone from the queue while the gate was open (the family discarded it): nothing left to retire.
         if (job.retired || pendingSwapRequest() != request) {
@@ -4470,25 +4804,27 @@ public:
         kickSwapQueue();
     }
 
-    // After startHardwareRotation. The copy goes to the buffer window A does not scan, so it needs the second
-    // buffer; the GPU driver may still decline any frame (the CPU copies that one).
+    // After startHardwareRotation. Always attach gpuDoneSource for primary so gpuComplete() never falls back to a
+    // synchronous workloop runAction from foreign IRQ context; GPU frame copies still need double buffering and rotation.
     void startGpuCopy()
     {
         if (!primary)
             return;
+        IOWorkLoop *loop = getWorkLoop();
+        IOInterruptEventSource *done = IOInterruptEventSource::interruptEventSource(
+            this, &NativeLegacyDisplay::gpuDoneFired<NativeLegacyDisplay *>);
+        if (!loop || !done || loop->addEventSource(done) != kIOReturnSuccess)
+            panic("SwitchDisplay: cannot add the GPU completion source");
+        __atomic_store_n(&gpuDoneSource, done, __ATOMIC_RELEASE);
         if (!hwRotate || !doubleBuffer || !tegra_gm20b_scanout_copy) {
             IOLog("SwitchDisplay: no GPU copy: it needs the double-buffered scanout, the hardware rotation and "
                   "TegraGM20B's tegra_gm20b_scanout_copy%s\n",
                   tegra_gm20b_scanout_copy ? "" : " (not linked)");
             return;
         }
-        IOWorkLoop *loop = getWorkLoop();
-        gpuDoneSource = IOInterruptEventSource::interruptEventSource(
-            this, &NativeLegacyDisplay::gpuDoneFired<NativeLegacyDisplay *>);
         gpuDeadline = IOTimerEventSource::timerEventSource(this, &NativeLegacyDisplay::gpuDeadlineFired);
-        if (!loop || !gpuDoneSource || !gpuDeadline || loop->addEventSource(gpuDoneSource) != kIOReturnSuccess ||
-            loop->addEventSource(gpuDeadline) != kIOReturnSuccess)
-            panic("SwitchDisplay: cannot add the GPU copy's completion sources");
+        if (!gpuDeadline || loop->addEventSource(gpuDeadline) != kIOReturnSuccess)
+            panic("SwitchDisplay: cannot add the GPU copy's deadline source");
         gpuCopy = true;
     }
 
@@ -4498,15 +4834,21 @@ public:
         if (__atomic_load_n(&gpuScanout, __ATOMIC_RELAXED))
             panic("SwitchDisplay: stopped with GPU frame copy %llu outstanding", gpuSequence);
         IOWorkLoop *loop = getWorkLoop();
-        IOEventSource *sources[] = {gpuDoneSource, gpuDeadline};
-        for (IOEventSource *source : sources) {
-            if (source && loop)
-                loop->removeEventSource(source);
+        IOInterruptEventSource *done = __atomic_exchange_n(&gpuDoneSource, nullptr, __ATOMIC_ACQ_REL);
+        IOTimerEventSource *deadline = gpuDeadline;
+        gpuDeadline = nullptr;
+        if (done)
+            done->disable();
+        if (deadline)
+            deadline->cancelTimeout();
+        if (loop) {
+            if (done)
+                loop->removeEventSource(done);
+            if (deadline)
+                loop->removeEventSource(deadline);
         }
-        if (gpuDeadline)
-            gpuDeadline->cancelTimeout();
-        OSSafeReleaseNULL(gpuDoneSource);
-        OSSafeReleaseNULL(gpuDeadline);
+        OSSafeReleaseNULL(done);
+        OSSafeReleaseNULL(deadline);
         gpuCopy = false;
     }
 
@@ -4522,6 +4864,8 @@ public:
         const int target = ring.target();
         if (target == kNoBuffer)
             return false;
+        if (tegra_gm20b_scanout_outstanding(nullptr))
+            return deferSource(request, planeShownUi, true);
         TegraScanoutCopy copy = {};
         copy.version = TEGRA_SCANOUT_COPY_VERSION;
         copy.width = width;
@@ -4620,6 +4964,20 @@ public:
         return ticks;
     }
 
+    uint64_t flipDeadlineTicks() const
+    {
+        uint64_t ticks = 0;
+        nanoseconds_to_absolutetime(static_cast<uint64_t>(kFlipDeadlineMS) * 1000000ULL, &ticks);
+        return ticks;
+    }
+
+    uint64_t flipDeadlineLeewayTicks() const
+    {
+        uint64_t ticks = 0;
+        nanoseconds_to_absolutetime(static_cast<uint64_t>(kFlipDeadlineLeewayMS) * 1000000ULL, &ticks);
+        return ticks;
+    }
+
     // Under the gate: the GPU frame copy or direct frame is done (status 0), and window A flips to it (after SC7: at the resume) and the
     // swap retires, or, retired at the offer, the next one may go. Its source gone or refused, nothing of it is flipped to or copied
     // and the swap retires unshown (SwitchUnshownSource.h).
@@ -4641,11 +4999,11 @@ public:
             retireSwapUnshown(request, directEntry);
             return;
         }
-        if (SWITCH_FRAME_TIMELINE) {
-            taken.tl.doneUs =
-                taken.submit ? usFrom(ticksNs(taken.submit), ticksNs(__atomic_load_n(&gpuDoneAt, __ATOMIC_RELAXED)))
-                             : kNotSeen;
-        }
+#if SWITCH_FRAME_TIMELINE
+        taken.tl.doneUs =
+            taken.submit ? usFrom(ticksNs(taken.submit), ticksNs(__atomic_load_n(&gpuDoneAt, __ATOMIC_RELAXED)))
+                         : kNotSeen;
+#endif
         gpuPresented = request;
         gpuPresentedEntry = directEntry;
         if (hwSuspended) {
@@ -4929,6 +5287,10 @@ public:
             tegra_gm20b_scanout_presented(ticksNs(kickAt));
             return true;
         }
+        if (tegra_gm20b_scanout_outstanding(nullptr)) {
+            releaseIdleDirectReads();
+            return deferSource(request, planeShownUi, true);
+        }
         TegraScanoutCopy copy = {};
         copy.version = TEGRA_SCANOUT_COPY_VERSION;
         copy.width = width;
@@ -4997,8 +5359,21 @@ public:
             return false;
         }
         cleanDomain();
+        flushSourceMappingCache();
         directAttached = directOn = latchRetire = true;
         return true;
+    }
+
+    // Release all direct slots after the SMMU domain has already gone to bypass (e.g. failed SC7 reattach).
+    void dropDirectSlots()
+    {
+        for (unsigned k = 0; k < kSlots; ++k) {
+            dropSlotInternal(k, false);
+            if (slots[k].read) {
+                IODelete(slots[k].read, SwitchNativeScanout, 1);
+                slots[k].read = nullptr;
+            }
+        }
     }
 
     // The display stops: the swgroup back to bypass, every slot given back.
@@ -5022,6 +5397,7 @@ public:
         switch_display_memory_head timing = {};
         uint32_t width = 0, height = 0;
         getDisplayDimensions(&width, &height);
+        invalidateDisplayMemoryWorker();
         // PLLD and the DSI shift divider program this sole built-in panel mode at 78 MHz.
         if (!dc || !switch_display::memoryTiming(dc, 78000000, timing, bank) ||
             !displayMemory.configure(timing, width, height, (kBlockScan & kScanColumn) != 0)) {
@@ -5087,7 +5463,9 @@ public:
         unsigned reason = 1;
         bool accepted = false;
         Verdict verdict = {};
-        if (logicalPM && primary && bootMapping && request) {
+        const bool livePrimary = __atomic_load_n(&primary, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&logicalPM, __ATOMIC_ACQUIRE) && livePrimary &&
+            __atomic_load_n(&bootMapping, __ATOMIC_ACQUIRE) && request) {
             OSObject *surfaces[native_planes::kLayers] = {};
             memcpy(surfaces, bytes + swapSurfaces, sizeof(surfaces));
             uint32_t width = 0;
@@ -5167,7 +5545,7 @@ public:
         verdict.request = request;
         verdict.accepted = accepted;
         verdict.reason = reason;
-        if (primary)
+        if (livePrimary)
             publishVerdict(verdict);
         native_legacy_swap_validation_observed(accepted, reason, request, surface);
         return accepted;
@@ -5192,12 +5570,15 @@ public:
     void publishVerdict(Verdict &verdict)
     {
         verdict.at = mach_absolute_time();
-        if (SWITCH_FRAME_TIMELINE && verdict.accepted)
+#if SWITCH_FRAME_TIMELINE
+        if (verdict.accepted)
             verdict.tl = swapTimeline(verdict.at);
+#endif
         if (!verdicts.publish(verdict))
             __atomic_fetch_add(&verdictsDropped, 1u, __ATOMIC_RELAXED);
     }
 
+#if SWITCH_FRAME_TIMELINE
     // The last timeline vsync before a swap submitted at `submit`, in microseconds from it (negative), if within two periods
     int32_t timelineVsyncUs(uint64_t submit) const
     {
@@ -5206,6 +5587,7 @@ public:
             return kNotSeen;
         return -static_cast<int32_t>(Span::ticksToUs(submit - vsync));
     }
+#endif
 
     // Under the gate, before anything reads the table: every verdict published so far, in order. One a full ring
     // dropped (32 verdicts with no gated kick between) counts as an eviction.
@@ -5216,7 +5598,11 @@ public:
                 admitPlaneBandwidth(verdict.present, verdict.layers, verdict.width, verdict.height);
             if (verdict.accepted) {
                 native_legacy_swap_stage(0);
+#if SWITCH_FRAME_TIMELINE
                 noteSubmitted(verdict.request, verdict.at, verdict.tl);
+#else
+                noteSubmitted(verdict.request, verdict.at);
+#endif
                 if (verdict.admit)
                     cacheValidatedLayers(verdict);
                 return;
@@ -5234,19 +5620,16 @@ public:
 
     // Under the gate: an accepted swap remembered for the kick, and for the stats its submission time, the interval since
     // the previous one and the compositor's own time since the last retire (0 when the previous swap was still on its way).
+#if SWITCH_FRAME_TIMELINE
     void noteSubmitted(const OriginalLegacySwapRequest *request, uint64_t at, const FrameTimeline &tl)
     {
         const int i = addValidated(request, at);
         if (i < 0)
             return;
-        if (SWITCH_FRAME_TIMELINE) {
-            validatedTl[i] = tl;
-#if SWITCH_FRAME_TIMELINE
-            const auto *ticket = frameInfo->tickets.find(request);
-            KDBG(SWITCH_KDBG_CODE(SWITCH_KDBG_SWAP), ticket ? ticket->id : 0, ticket ? ticket->swapId : 0,
-                 ticket ? ticket->requested : 0, frameEnds);
-#endif
-        }
+        validatedTl[i] = tl;
+        const auto *ticket = frameInfo->tickets.find(request);
+        KDBG(SWITCH_KDBG_CODE(SWITCH_KDBG_SWAP), ticket ? ticket->id : 0, ticket ? ticket->swapId : 0,
+             ticket ? ticket->requested : 0, frameEnds);
         if (!stats)
             return;
         if (lastSubmit) {
@@ -5301,6 +5684,12 @@ public:
         switch_sched_render_swapped();
         return tl;
     }
+#else
+    void noteSubmitted(const OriginalLegacySwapRequest *request, uint64_t at)
+    {
+        (void)addValidated(request, at);
+    }
+#endif
 
     // The original slot-188 caller passes a uint32_t output and consumes an
     // IOReturn. Its implementation assumes an AppleARMIODevice provider.
@@ -5552,11 +5941,90 @@ public:
         return off == 0;
     }
 
+    static void stopRelbufLoop()
+    {
+#if SWITCH_IPSW_KIND_24B119
+        if (IOWorkLoop *loop = __atomic_exchange_n(&relbufLoop, nullptr, __ATOMIC_ACQ_REL))
+            loop->release();
+#endif
+    }
+
+    static constexpr unsigned kMaxPatchedClientVtables = 4;
+#if SWITCH_IPSW_KIND_24B119
+    static constexpr unsigned kPatchedClientWords = kClientTableWords;
+#else
+    static constexpr unsigned kPatchedClientWords = kClientSlots + 1;
+#endif
+
+    struct PatchedClientVtable {
+        const uintptr_t *original;
+        uintptr_t table[kPatchedClientWords];
+    };
+
+    static inline IOSimpleLock *patchedClientVtableLock = nullptr;
+    static inline PatchedClientVtable patchedClientVtables[kMaxPatchedClientVtables] = {};
+    static inline unsigned patchedClientVtableCount = 0;
+
+    static IOSimpleLock *clientVtableLock()
+    {
+        IOSimpleLock *lock = __atomic_load_n(&patchedClientVtableLock, __ATOMIC_ACQUIRE);
+        if (lock)
+            return lock;
+        IOSimpleLock *made = IOSimpleLockAlloc();
+        if (!made)
+            return nullptr;
+        if (__atomic_compare_exchange_n(&patchedClientVtableLock, &lock, made, false, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE))
+            return made;
+        IOSimpleLockFree(made);
+        return lock;
+    }
+
+    static uintptr_t *sharedPatchedClientVtable(const uintptr_t *table)
+    {
+        IOSimpleLock *lock = clientVtableLock();
+        if (!lock || !table)
+            return nullptr;
+        uintptr_t *result = nullptr;
+        IOSimpleLockLock(lock);
+        for (unsigned i = 0; i < patchedClientVtableCount; ++i) {
+            if (patchedClientVtables[i].table == table || patchedClientVtables[i].original == table) {
+                result = patchedClientVtables[i].table;
+                break;
+            }
+        }
+        if (!result && patchedClientVtableCount < kMaxPatchedClientVtables) {
+            PatchedClientVtable &slot = patchedClientVtables[patchedClientVtableCount];
+            memcpy(slot.table, table, kClientSlots * sizeof(uintptr_t));
+#if SWITCH_IPSW_KIND_24B119
+            slot.table[kOrigExternal] = slot.table[kExternalMethodSlot];
+            slot.table[kOrigRegisterPort64] = slot.table[kRegisterPort64Slot];
+            slot.table[kOrigClientClose] = slot.table[kClientCloseSlot];
+            slot.table[kOrigFree] = slot.table[kFreeSlot];
+            slot.table[kOrigRegisterPort32] = slot.table[kRegisterPort32Slot];
+            slot.table[kExternalMethodSlot] = reinterpret_cast<uintptr_t>(&powerExternal);
+            slot.table[kRegisterPort64Slot] = reinterpret_cast<uintptr_t>(&relbufRegisterPort64);
+            slot.table[kClientCloseSlot] = reinterpret_cast<uintptr_t>(&relbufClientClose);
+            slot.table[kFreeSlot] = reinterpret_cast<uintptr_t>(&relbufClientFree);
+            slot.table[kRegisterPort32Slot] = reinterpret_cast<uintptr_t>(&relbufRegisterPort32);
+#else
+            slot.table[kClientSlots] = slot.table[kExternalMethodSlot];
+            slot.table[kExternalMethodSlot] = reinterpret_cast<uintptr_t>(&powerExternal);
+#endif
+            slot.original = table;
+            __asm__ volatile("dmb ish" ::: "memory");
+            ++patchedClientVtableCount;
+            result = slot.table;
+        }
+        IOSimpleLockUnlock(lock);
+        return result;
+    }
+
 #if SWITCH_IPSW_KIND_24B119
     static void hookPrimaryClient(IOUserClient *client, task_t task)
     {
         const uintptr_t *table = *reinterpret_cast<uintptr_t *const *>(client);
-        uintptr_t *copy = static_cast<uintptr_t *>(IOMalloc(kClientTableWords * sizeof(uintptr_t)));
+        uintptr_t *copy = sharedPatchedClientVtable(table);
         if (!copy)
             return;
         if (IOWorkLoop *loop = relbufWorkLoop()) {
@@ -5567,31 +6035,15 @@ public:
                 },
                 client, task);
         }
-        memcpy(copy, table, kClientSlots * sizeof(uintptr_t));
-        copy[kOrigExternal] = copy[kExternalMethodSlot];
-        copy[kOrigRegisterPort64] = copy[kRegisterPort64Slot];
-        copy[kOrigClientClose] = copy[kClientCloseSlot];
-        copy[kOrigFree] = copy[kFreeSlot];
-        copy[kOrigRegisterPort32] = copy[kRegisterPort32Slot];
-        copy[kExternalMethodSlot] = reinterpret_cast<uintptr_t>(&powerExternal);
-        copy[kRegisterPort64Slot] = reinterpret_cast<uintptr_t>(&relbufRegisterPort64);
-        copy[kClientCloseSlot] = reinterpret_cast<uintptr_t>(&relbufClientClose);
-        copy[kFreeSlot] = reinterpret_cast<uintptr_t>(&relbufClientFree);
-        copy[kRegisterPort32Slot] = reinterpret_cast<uintptr_t>(&relbufRegisterPort32);
-        __asm__ volatile("dmb ish" ::: "memory");
         *reinterpret_cast<uintptr_t **>(client) = copy;
     }
 #else
     static void answerPowerRequests(IOUserClient *client)
     {
         const uintptr_t *table = *reinterpret_cast<uintptr_t *const *>(client);
-        uintptr_t *copy = static_cast<uintptr_t *>(IOMalloc((kClientSlots + 1) * sizeof(uintptr_t)));
+        uintptr_t *copy = sharedPatchedClientVtable(table);
         if (!copy)
             return;
-        memcpy(copy, table, kClientSlots * sizeof(uintptr_t));
-        copy[kClientSlots] = copy[kExternalMethodSlot];
-        copy[kExternalMethodSlot] = reinterpret_cast<uintptr_t>(&powerExternal);
-        __asm__ volatile("dmb ish" ::: "memory");
         *reinterpret_cast<uintptr_t **>(client) = copy;
     }
 #endif
@@ -5614,12 +6066,12 @@ public:
             getDisplayDimensions(&width, &height);
             valid = width == native_legacy_video_width(video) && height == native_legacy_video_height(video);
             if (valid) {
-                OSSafeReleaseNULL(bootMapping);
-                bootMapping = mapping;
-                scanAddresses[0] = bootMapping->getPhysicalAddress();
+                if (IOMemoryMap *prev = __atomic_exchange_n(&bootMapping, mapping, __ATOMIC_ACQ_REL))
+                    prev->release();
+                scanAddresses[0] = mapping->getPhysicalAddress();
                 mapping = nullptr;
                 // The Switch boots its panel in text mode (v_display=0); it is still the one built-in display.
-                primary = true;
+                __atomic_store_n(&primary, true, __ATOMIC_RELEASE);
                 valid = native_legacy_gop_mapping_observed(this, bootMapping, width, height);
                 if (valid && SWITCH_PORTRAIT_NATIVE)
                     publishStrideRequirements();
@@ -6089,8 +6541,14 @@ extern "C" void tegra_display_suspend(void)
     });
     if (lit && tegra_panel_power_off())
         IOLog("SwitchDisplay: SC7 panel power-off failed: the display is not running\n");
-    onDisplayLoop(display, [](NativeLegacyDisplay *d) {
-        d->quiesceForSuspend();
+    display->quiesceAsyncForSuspend();
+    uint64_t asked = 0, deadline = 0, retireSeq = 0;
+    const bool needWait = onDisplayLoop(display, [&](NativeLegacyDisplay *d) {
+        return d->beginQuiesceForSuspend(asked, deadline, retireSeq);
+    });
+    const bool halted = needWait ? display->waitScanoutHaltedOffGate(deadline) : true;
+    onDisplayLoop(display, [&](NativeLegacyDisplay *d) {
+        d->finishQuiesceForSuspend(asked, halted, needWait, retireSeq);
         return true;
     });
     switch_sleep_mark(SWITCH_STEP_DISPLAY_QUIESCED);

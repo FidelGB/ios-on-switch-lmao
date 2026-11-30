@@ -45,7 +45,7 @@ public:
     using Action = void (*)(OSObject *, IOInterruptEventSource *, int);
     OSObject *owner = nullptr;
     Action action = nullptr;
-    unsigned fires = 0, released = 0;
+    unsigned fires = 0, released = 0, disabled = 0;
 
     static IOInterruptEventSource *interruptEventSource(OSObject *owner, Action action)
     {
@@ -53,6 +53,11 @@ public:
         source->owner = owner;
         source->action = action;
         return source;
+    }
+
+    void disable()
+    {
+        ++disabled;
     }
 
     void interruptOccurred(void *, void *, int)
@@ -195,7 +200,7 @@ struct NativeLegacyDisplay : OSObject {
 
     SourceWait storage = {};
     SourceWait *sourceWait = &storage;
-    bool sourceWaitQueued = false, copyStopping = false;
+    bool sourceWaitQueued = false, copyStopping = false, copySuspending = false;
     IOWorkLoop loop;
     IOInterruptEventSource copyThread;
     IOInterruptEventSource *copySource = &copyThread;

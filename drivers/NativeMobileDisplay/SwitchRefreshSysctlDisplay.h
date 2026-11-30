@@ -8,6 +8,7 @@
 static constexpr unsigned kRefreshKeys = 6;
 static inline int64_t refreshValues[kRefreshKeys] = {-1, -1, -1, -1, -1, -1};
 static inline struct sysctl_oid refreshOids[kRefreshKeys] = {};
+static inline bool refreshValuesRegistered = false;
 
 static int refreshSysctl(struct sysctl_oid *, void *, int which, struct sysctl_req *req)
 {
@@ -29,7 +30,7 @@ void refreshValuesRegister()
         const OSNumber *number = refresh ? OSDynamicCast(OSNumber, refresh->getObject(keys[i])) : nullptr;
         __atomic_store_n(&refreshValues[i], number ? static_cast<int64_t>(number->unsigned64BitValue()) : -1,
                          __ATOMIC_RELAXED);
-        if (refreshOids[i].oid_name)
+        if (refreshValuesRegistered)
             continue;
         switch_sysctl_oid(&refreshOids[i], &sysctl__kern_children, names[i],
                           static_cast<int>(CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED), refreshSysctl, "Q",
@@ -37,8 +38,21 @@ void refreshValuesRegister()
         refreshOids[i].oid_arg2 = static_cast<int>(i);
         sysctl_register_oid(&refreshOids[i]);
     }
+    refreshValuesRegistered = true;
+}
+
+static void refreshValuesUnregister()
+{
+    if (!refreshValuesRegistered)
+        return;
+    for (unsigned i = 0; i < kRefreshKeys; ++i)
+        sysctl_unregister_oid(&refreshOids[i]);
+    refreshValuesRegistered = false;
 }
 #else
 void refreshValuesRegister()
+{}
+
+static void refreshValuesUnregister()
 {}
 #endif

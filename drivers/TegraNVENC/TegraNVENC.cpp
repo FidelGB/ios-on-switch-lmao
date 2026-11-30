@@ -53,10 +53,12 @@
 #include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <string.h>
+#include "../TegraGM20B/SwitchGpuBridge.h"
 #include "../TegraHost1x/SwitchHost1xFence.h"
 #include "../TegraHost1x/TegraHost1x.h"
 #include "../TegraSMMU/TegraSMMU.h"
 #include "../../kits/SwitchBootArgs/SwitchBootArgs.h"
+#include "SwitchNVENCCompletions.h"
 #include "SwitchNVENCFlight.h"
 #include "TegraNVENC.h"
 #include "TegraNVENCCheck.h"
@@ -136,7 +138,7 @@ constexpr uint32_t kErrorIntid = 32 + 68;
 uint32_t gSyncpt, gBase, gIssued, gSubmitted;  // job n's fence is gBase + n; gSubmitted is atomic gBase + gIssued
 uint32_t gFailedThrough;                       // with gFailed: every fence up to this one failed (wrapping compare)
 uint8_t gJobCodec[kSetupSlots];                // by setup slot: the codec of the job using it
-bool gUp, gWedged, gSuspended, gFailed, gAttached = true, gPublished;
+bool gUp, gWedged, gSuspended, gSuspending, gDraining, gReserving, gFailed, gAttached = true, gPublished;
 switch_dma_buffer gSetup, gSink;  // setup slots and the scratch buffer, never mapped into a client
 SwitchEngineGate<SwitchEngineGateKernel> gGate;
 TegraNVENCInputs gInputs;
@@ -144,6 +146,25 @@ static_assert(TegraNVENCInputs::kProducers == TEGRA_NVENC_ORDER_WAITS + 1, "the 
 
 int boundedWait(uint32_t fence);
 int stalled(uint32_t);
+
+void releaseDirectCleanup(void *map, void *bridgePtr)
+{
+    if (map)
+        tegra_nvenc_native_unmap(map);
+    auto *bridge = static_cast<switch_gpu_bridge *>(bridgePtr);
+    if (bridge)
+        switch_gpu_bridge_release(&bridge);
+}
+
+bool holdGate()
+{
+    gGate.platform().lock();
+    const bool powered = gGate.powered();
+    if (powered)
+        gGate.holdLocked();
+    gGate.platform().unlock();
+    return powered;
+}
 
 struct KernelFlight {
     static void lock()
@@ -181,6 +202,11 @@ struct KernelFlight {
         return gSuspended;
     }
 
+    static bool suspending()
+    {
+        return gSuspending;
+    }
+
     static bool wedged()
     {
         return __atomic_load_n(&gWedged, __ATOMIC_ACQUIRE);
@@ -199,6 +225,11 @@ struct KernelFlight {
     static int stalledLocked(uint32_t fence)
     {
         return stalled(fence);
+    }
+
+    static void retireDirect(void *map, void *bridge)
+    {
+        switch_nvenc_completions_enqueue_cleanup(releaseDirectCleanup, map, bridge);
     }
 };
 
@@ -323,16 +354,20 @@ int answer(uint32_t id, uint32_t from, const char **stage)
     return ret;
 }
 
-bool proofOfLife(uint64_t *us, uint32_t *id, uint32_t *from)
+bool proofOfLife(uint64_t *us, uint32_t *id, uint32_t *from, bool *haveSyncpt, bool *submitted)
 {
+    *haveSyncpt = false;
+    *submitted = false;
     if (tegra_host1x_syncpt_alloc(id)) {
         snprintf(gLine, sizeof(gLine), "E2 FAIL no syncpoint left");
         return false;
     }
+    *haveSyncpt = true;
     *from = tegra_host1x_syncpt_read(*id);
     const uint64_t began = switch_now_us();
     const char *stage = nullptr;
     const int ret = answer(*id, *from, &stage);
+    *submitted = stage && strcmp(stage, "submit") != 0;
     *us = switch_now_us() - began;
     if (ret) {
         char host[200];
@@ -416,10 +451,14 @@ void watchdog(thread_call_param_t, thread_call_param_t)
             return;
         const int ret = boundedWait(threshold);
         if (ret == TEGRA_HOST1X_ETIMEDOUT || ret == TEGRA_HOST1X_EFALCON) {
+            const bool held = holdGate();
+            if (!held)
+                return;
             IOLockLock(gEngineLock);
             if (epoch == gFlight.epoch())
                 (void)stalled(threshold);
             IOLockUnlock(gEngineLock);
+            gGate.release();
             continue;
         }
         if (!wasOverdue)
@@ -447,15 +486,16 @@ void falconFailed(const switch_falcon_error &)
 // rebooted engine; one the reset does not bring back is parked, and the gate powers it on at a later encode. One line
 // per cancellation. gEngineLock held on entry and exit; dropped across releaseFailed() and answer() so host1x's work
 // loop can retire flights without deadlocking on gEngineLock.
+// Caller holds gGate (via use() or holdGate()) and gEngineLock on entry and exit.
 int stalled(uint32_t fence)
 {
-    while (gFlight.cancelling())
+    while (gFlight.cancelling() || gReserving)
         gFlight.sleepLocked();
     if (failedFence(fence))
         return -5;
     if (SwitchNVENCFlight<KernelFlight>::reached(tegra_host1x_syncpt_read(gSyncpt), fence))
         return 0;
-    if (gSuspended || __atomic_load_n(&gWedged, __ATOMIC_ACQUIRE))
+    if ((!gDraining && gSuspended) || __atomic_load_n(&gWedged, __ATOMIC_ACQUIRE))
         return -19;
     gFlight.setCancellingLocked(true);
     char why[288];
@@ -465,7 +505,11 @@ int stalled(uint32_t fence)
     char host[200];
     tegra_host1x_describe_channel(TEGRA_HOST1X_CHANNEL_NVENC, host, sizeof(host));
     const uint32_t reached = tegra_host1x_syncpt_read(gSyncpt);
-    const char *app = tegra_nvenc_app_dump(gNvenc, gJobCodec[(reached + 1 - gBase) % kSetupSlots]);
+    const uint8_t failedCodec = gJobCodec[(reached + 1 - gBase) % kSetupSlots];
+    const uint32_t failedThrough = gBase + gIssued;
+    IOLockUnlock(gEngineLock);
+
+    const char *app = tegra_nvenc_app_dump(gNvenc, failedCodec);
     const char *falcon = tegra_nvenc_falcon_dump(gNvenc);
     tegra_host1x_channel_teardown(TEGRA_HOST1X_CHANNEL_NVENC);
     (void)switch_engine_power::flush(kPower);
@@ -477,15 +521,14 @@ int stalled(uint32_t fence)
     bool wasOn = false;
     gLine[0] = 0;
     const bool reset = powerUp(&wasOn);
-    const uint32_t failedThrough = gBase + gIssued;
     __atomic_store_n(&gFailedThrough, failedThrough, __ATOMIC_RELEASE);
     __atomic_store_n(&gFailed, true, __ATOMIC_RELEASE);
-    IOLockUnlock(gEngineLock);
     releaseFailed();
     tegra_host1x_channel_restart(TEGRA_HOST1X_CHANNEL_NVENC);
     const uint32_t from = tegra_host1x_syncpt_read(gSyncpt);
     const char *stage = nullptr;
     const bool back = reset && bootFalcon() && !answer(gSyncpt, from, &stage);
+
     IOLockLock(gEngineLock);
     gFlight.drainOverdueAndWaitLocked(-5);
     gBase = tegra_host1x_syncpt_read(gSyncpt);
@@ -499,7 +542,6 @@ int stalled(uint32_t fence)
     } else {
         gErrors.on();
     }
-    gFlight.setCancellingLocked(false);
     IOLog("TegraNVENC: job fence %u %s (syncpoint %u at %u); %s; %s; %s; cancelled through fence %u, engine reset: "
           "%s%s\n",
           fence, why, gSyncpt, reached, app, falcon, host, failedThrough,
@@ -508,6 +550,7 @@ int stalled(uint32_t fence)
                : (gLine[0] ? gLine
                   : stage  ? stage
                            : "falcon"));
+    gFlight.setCancellingLocked(false);
     return -5;
 }
 
@@ -522,14 +565,41 @@ void park()
 
 void bringUpStages()
 {
-    // A failed bring-up leaves nothing behind: the engine back in reset with its clock off (once it was touched), then
-    // its address space and kernel buffers returned.
-    const auto giveUp = [](bool touched) {
+    bool haveMemory = false;
+    bool haveSyncpt = false;
+    bool submittedProof = false;
+    bool haveErrors = false;
+    bool haveGate = false;
+    uint32_t id = 0;
+    const auto giveUp = [&](bool touched) {
+        if (haveGate)
+            gGate.stop();
+        if (haveErrors)
+            gErrors.stop();
+        if (submittedProof) {
+            tegra_host1x_channel_teardown(TEGRA_HOST1X_CHANNEL_NVENC);
+            tegra_host1x_channel_restart(TEGRA_HOST1X_CHANNEL_NVENC);
+        }
         if (touched)
             park();
-        tegra_nvenc_memory_release();
+        if (haveSyncpt)
+            tegra_host1x_syncpt_free(id);
+        if (haveMemory)
+            tegra_nvenc_memory_release();
         switch_dma_free(&gSetup);
         switch_dma_free(&gSink);
+        switch_dma_free(&gFirmware);
+        switch_nvenc_completions_stop();
+        if (gWatchdog) {
+            thread_call_cancel_wait(gWatchdog);
+            thread_call_free(gWatchdog);
+            gWatchdog = nullptr;
+        }
+        gInputs.stop();
+        if (gEngineLock) {
+            IOLockFree(gEngineLock);
+            gEngineLock = nullptr;
+        }
     };
     if (tegra_host1x_start()) {
         IOLog("TegraNVENC: E0 FAIL host1x is not up (see the TegraHost1x line)\n");
@@ -540,8 +610,9 @@ void bringUpStages()
     gEngineLock = IOLockAlloc();
     gWatchdog =
         thread_call_allocate_with_options(watchdog, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
-    if (!gNvenc || !gMc || !gEngineLock || !gWatchdog || !gInputs.start()) {
+    if (!gNvenc || !gMc || !gEngineLock || !gWatchdog || !gInputs.start() || !switch_nvenc_completions_start()) {
         IOLog("TegraNVENC: E1 FAIL no mapping or lock\n");
+        giveUp(false);
         return;
     }
     gLine[0] = 0;
@@ -556,6 +627,7 @@ void bringUpStages()
         giveUp(false);
         return;
     }
+    haveMemory = true;
     bool wasOn = false;
     gLine[0] = 0;
     if (!powerUp(&wasOn) || !bootFalcon()) {
@@ -567,13 +639,13 @@ void bringUpStages()
           kPartition, wasOn ? "already on" : "powered here", gClockKHz, gImage.code, gImage.code_size, gImage.data,
           gImage.data_size, gImage.apps);
     uint64_t us = 0;
-    uint32_t id = 0;
     uint32_t from = 0;
-    if (!proofOfLife(&us, &id, &from)) {
+    if (!proofOfLife(&us, &id, &from, &haveSyncpt, &submittedProof)) {
         IOLog("TegraNVENC: %s\n", gLine);
         giveUp(true);
         return;
     }
+    submittedProof = false;
     IOLog("TegraNVENC: E2 ok host interface and falcon incremented syncpoint %u %u->%u by interrupt in %llu us; %s\n",
           id, from, tegra_host1x_syncpt_read(id), us, falconState());
     gSyncpt = id;
@@ -584,13 +656,15 @@ void bringUpStages()
         giveUp(true);
         return;
     }
+    haveErrors = true;
     gErrors.on();
     if (!gGate.start({"TegraNVENC", nullptr, gateOn, gateOff})) {
         IOLog("TegraNVENC: E2 FAIL no idle timer\n");
         giveUp(true);
         return;
     }
-    gUp = true;
+    haveGate = true;
+    __atomic_store_n(&gUp, true, __ATOMIC_RELEASE);
     tegra_host1x_set_sleep_client(engineSuspend, engineResume);
     if (!tegra_nvenc_engine_start())
         IOLog("TegraNVENC: E2 could not register as a memory engine; native pictures go through VIC\n");
@@ -607,7 +681,7 @@ void bringUp(void *, wait_result_t)  // NOLINT(misc-const-correctness): thread_c
 
 extern "C" bool tegra_nvenc_ready(void)
 {
-    return gUp;
+    return __atomic_load_n(&gUp, __ATOMIC_ACQUIRE);
 }
 
 extern "C" bool tegra_nvenc_wedged(void)
@@ -659,7 +733,7 @@ int run(const TegraNVENCSubmit *s, TegraNVENCResolve resolve, void *context, con
         const TegraNVENCOrder *order, const SwitchNVENCCompletion *completion, uint32_t *fence, const char **why)
 {
     *why = nullptr;
-    if (!gUp)
+    if (!__atomic_load_n(&gUp, __ATOMIC_ACQUIRE))
         return -19;
     TegraNVENCBlock blocks[TEGRA_NVENC_MAX_ENTRIES];
     TegraNVENCBlock cleanBlocks[TEGRA_NVENC_MAX_RANGES];
@@ -692,25 +766,70 @@ int run(const TegraNVENCSubmit *s, TegraNVENCResolve resolve, void *context, con
         words[n++] = offset / 4;
         words[n++] = value;
     };
-    if (const int error = gGate.use())
-        return error;
-    IOLockLock(gEngineLock);
     uint32_t job = 0;
-    if (const int error = gFlight.waitSlotLocked(&job)) {
+    for (;;) {
+        if (const int error = gGate.use())
+            return error;
+        IOLockLock(gEngineLock);
+        const int slotError = gFlight.waitSlotLocked(&job);
+        if (slotError == kSwitchNVENCRetrySuspend) {
+            IOLockUnlock(gEngineLock);
+            gGate.done();
+            IOLockLock(gEngineLock);
+            while (gSuspending)
+                gFlight.sleepLocked();
+            IOLockUnlock(gEngineLock);
+            continue;
+        }
+        if (slotError) {
+            IOLockUnlock(gEngineLock);
+            gGate.done();
+            return slotError;
+        }
+        if (gReserving) {
+            gFlight.sleepLocked();
+            IOLockUnlock(gEngineLock);
+            gGate.done();
+            continue;
+        }
+        gReserving = true;
+        const uint32_t seenEpoch = gFlight.epoch();
+        const uint32_t seenIssued = gIssued;
         IOLockUnlock(gEngineLock);
-        gGate.done();
-        return error;
-    }
-    if (const int error = switch_host1x_job_begin(TEGRA_HOST1X_CHANNEL_NVENC, kWords, &words)) {
-        IOLockUnlock(gEngineLock);
-        gGate.done();
-        return error;
+
+        if (const int error = switch_host1x_job_begin(TEGRA_HOST1X_CHANNEL_NVENC, kWords, &words)) {
+            IOLockLock(gEngineLock);
+            gReserving = false;
+            gFlight.wakeLocked();
+            IOLockUnlock(gEngineLock);
+            gGate.done();
+            return error;
+        }
+
+        IOLockLock(gEngineLock);
+        if (gSuspending || gSuspended || gFlight.cancelling() || __atomic_load_n(&gWedged, __ATOMIC_ACQUIRE) ||
+            seenEpoch != gFlight.epoch() || seenIssued != gIssued || gFlight.inFlight() >= kInFlight ||
+            !gFlight.slotAvailableLocked(job)) {
+            IOLockUnlock(gEngineLock);
+            switch_host1x_job_cancel(TEGRA_HOST1X_CHANNEL_NVENC);
+            IOLockLock(gEngineLock);
+            gReserving = false;
+            gFlight.wakeLocked();
+            IOLockUnlock(gEngineLock);
+            gGate.done();
+            continue;
+        }
+        break;
     }
     TegraNVENCAfter ordered[TEGRA_NVENC_ORDER_WAITS];
     uint32_t orderedCount = 0;
     if (order) {
         if (const int error = order->begin(order->context, gBase + job, ordered, &orderedCount)) {
+            IOLockUnlock(gEngineLock);
             switch_host1x_job_cancel(TEGRA_HOST1X_CHANNEL_NVENC);
+            IOLockLock(gEngineLock);
+            gReserving = false;
+            gFlight.wakeLocked();
             IOLockUnlock(gEngineLock);
             gGate.done();
             return error;
@@ -761,10 +880,11 @@ int run(const TegraNVENCSubmit *s, TegraNVENCResolve resolve, void *context, con
         first -= SWITCH_HOST1X_WAIT_WORDS;
         tegra_host1x_op_wait_syncpt(words + first, ordered[k].syncpt, ordered[k].threshold);
     }
-    SwitchNVENCCompletion unarmed = {};
-    uint32_t unarmedFence = 0;
-    const int ret =
-        switch_host1x_job_submit(TEGRA_HOST1X_CHANNEL_NVENC, words + first, n - first, gSyncpt, gBase + job);
+    void *abortedMap = nullptr;
+    switch_gpu_bridge *abortedBridge = nullptr;
+    int ret = switch_host1x_job_submit(TEGRA_HOST1X_CHANNEL_NVENC, words + first, n - first, gSyncpt, gBase + job);
+    gReserving = false;
+    gFlight.wakeLocked();
     if (!ret) {
         switch_gpu_backing_token producers[TegraNVENCInputs::kProducers];
         uint32_t count = 0;
@@ -778,18 +898,26 @@ int run(const TegraNVENCSubmit *s, TegraNVENCResolve resolve, void *context, con
         *fence = gBase + job;
         const SwitchNVENCCompletion cb = completion ? *completion : SwitchNVENCCompletion{};
         SwitchNVENCFlightSlot *flight = gFlight.armLocked(job, gBase + job, cb);
+        if (order) {
+            switch_gpu_bridge *directBridge = nullptr;
+            order->end(order->context, gBase + job, true, &flight->directMap, &directBridge);
+            flight->directBridge = directBridge;
+        }
         switch_host1x_fence_init(&flight->fence, gSyncpt, gBase + job, flightEnded);
         if (switch_host1x_fence_add(&flight->fence, kWaitBoundUs) != TEGRA_HOST1X_OK) {
+            abortedMap = flight->directMap;
+            abortedBridge = static_cast<switch_gpu_bridge *>(flight->directBridge);
             gFlight.cancelArmLocked(flight);
-            unarmed = cb;
-            unarmedFence = gBase + job;
+            // Hardware already received the stream; cancel and reset so DMA never runs unmonitored.
+            const int stallRet = stalled(gBase + job);
+            ret = stallRet < 0 ? stallRet : -5;
         }
+    } else if (order) {
+        order->end(order->context, gBase + job, false, nullptr, nullptr);
     }
-    if (order)
-        order->end(order->context, gBase + job, ret == 0);
     IOLockUnlock(gEngineLock);
-    if (unarmed.done)
-        unarmed.done(unarmed.context, unarmedFence, -19);
+    if (abortedMap || abortedBridge)
+        releaseDirectCleanup(abortedMap, abortedBridge);
     gGate.done();
     return ret;
 }
@@ -816,16 +944,26 @@ extern "C" uint32_t tegra_nvenc_syncpt(void)
 
 extern "C" int tegra_nvenc_wait(uint32_t fence)
 {
-    if (!gUp)
+    if (!__atomic_load_n(&gUp, __ATOMIC_ACQUIRE))
         return -19;
     // A fence no job will reach would never be reached: refused, so it cannot pass for an engine fault.
     if (static_cast<int32_t>(fence - __atomic_load_n(&gSubmitted, __ATOMIC_ACQUIRE)) > 0)
         return -22;
     int ret = boundedWait(fence);
     if (ret == TEGRA_HOST1X_ETIMEDOUT || ret == TEGRA_HOST1X_EFALCON) {
+        const bool held = holdGate();
         IOLockLock(gEngineLock);
-        ret = stalled(fence);
+        if (held)
+            ret = stalled(fence);
+        else if (failedFence(fence))
+            ret = -5;
+        else if (SwitchNVENCFlight<KernelFlight>::reached(tegra_host1x_syncpt_read(gSyncpt), fence))
+            ret = 0;
+        else
+            ret = -19;
         IOLockUnlock(gEngineLock);
+        if (held)
+            gGate.release();
     }
     if (drained())
         gGate.idle();
@@ -849,12 +987,14 @@ namespace {
 int gateOn(void *)
 {
     IOLockLock(gEngineLock);
+    bool attached = gAttached;
+    IOLockUnlock(gEngineLock);
     bool wasOn = false;
     bool answered = false;
     gLine[0] = 0;
-    if (!gAttached)
-        gAttached = !tegra_nvenc_memory_attach(gLine, sizeof(gLine));
-    if (gAttached && powerUp(&wasOn) && bootFalcon()) {
+    if (!attached)
+        attached = !tegra_nvenc_memory_attach(gLine, sizeof(gLine));
+    if (attached && powerUp(&wasOn) && bootFalcon()) {
         const uint32_t from = tegra_host1x_syncpt_read(gSyncpt);
         const char *stage = nullptr;
         const int ret = answer(gSyncpt, from, &stage);
@@ -863,14 +1003,13 @@ int gateOn(void *)
             snprintf(gLine, sizeof(gLine), "%s did not answer (%d, syncpoint %u %u->%u); %s", stage, ret, gSyncpt, from,
                      tegra_host1x_syncpt_read(gSyncpt), falconState());
     }
-    gWedged = !answered;
-    if (answered) {
-        gErrors.on();
-    } else {
+    if (!answered)
         park();
-        IOLog("TegraNVENC: power-on FAIL %s; this encode fails, the next one powers NVENC on again\n",
-              gLine[0] ? gLine : "E1");
-    }
+    IOLockLock(gEngineLock);
+    gAttached = attached;
+    __atomic_store_n(&gWedged, !answered, __ATOMIC_RELEASE);
+    if (answered)
+        gErrors.on();
     gBase = tegra_host1x_syncpt_read(gSyncpt);
     gIssued = 0;
     __atomic_store_n(&gSubmitted, gBase, __ATOMIC_RELEASE);
@@ -878,21 +1017,25 @@ int gateOn(void *)
     gSuspended = false;
     gFlight.wakeLocked();
     IOLockUnlock(gEngineLock);
+    if (!answered)
+        IOLog("TegraNVENC: power-on FAIL %s; this encode fails, the next one powers NVENC on again\n",
+              gLine[0] ? gLine : "E1");
     return answered ? 0 : -19;
 }
 
 int gateOff(void *, bool drain)
 {
     IOLockLock(gEngineLock);
-    if (!drain && (!drained() || gFlight.inFlight() || gFlight.cancelling())) {
+    if (!drain && (!drained() || gFlight.inFlight() || gFlight.cancelling() || gReserving)) {
         IOLockUnlock(gEngineLock);
         return SWITCH_ENGINE_GATE_BUSY;
     }
     gSuspended = true;
     if (drain) {
-        while (gFlight.cancelling())
+        gDraining = true;
+        while (gFlight.cancelling() || gReserving)
             gFlight.sleepLocked();
-        if (!gWedged && gIssued) {
+        if (!__atomic_load_n(&gWedged, __ATOMIC_ACQUIRE) && gIssued) {
             const uint32_t drainFence = gBase + gIssued;
             const uint32_t epoch = gFlight.epoch();
             IOLockUnlock(gEngineLock);
@@ -902,20 +1045,46 @@ int gateOff(void *, bool drain)
                 stalled(drainFence);
         }
         gFlight.drainOverdueAndWaitLocked(-5);
+        gDraining = false;
     }
     gErrors.off();
-    const bool off = switch_engine_power_down(kPower);
     IOLockUnlock(gEngineLock);
+    const bool off = switch_engine_power_down(kPower);
     return off ? SWITCH_ENGINE_GATE_OFF : -5;
 }
 
-// Sleep (SC7), through TegraHost1x's sleep clients. Suspend powers the engine off once its queued jobs are done (a
-// stall is cancelled as at any wait), before host1x saves its syncpoints, and detaches its address space; new jobs wait
-// for resume. Resume runs after host1x is back and attaches the address space again (SC7 resets the MC); the next job
-// powers NVENC on.
+// Sleep (SC7), through TegraHost1x's sleep clients. Suspend parks and drains queued jobs and the completion worker
+// before asking the gate to power the engine off, so stall cancellation can take its gate hold without deadlocking.
 void engineSuspend()
 {
-    gGate.suspend();
+    IOLockLock(gEngineLock);
+    gSuspending = true;
+    gSuspended = true;
+    gDraining = true;
+    gFlight.wakeLocked();
+    while (gFlight.cancelling() || gReserving)
+        gFlight.sleepLocked();
+    if (!__atomic_load_n(&gWedged, __ATOMIC_ACQUIRE) && gIssued) {
+        const uint32_t drainFence = gBase + gIssued;
+        const uint32_t epoch = gFlight.epoch();
+        IOLockUnlock(gEngineLock);
+        const int ret = boundedWait(drainFence);
+        if (ret == TEGRA_HOST1X_ETIMEDOUT || ret == TEGRA_HOST1X_EFALCON) {
+            const bool held = holdGate();
+            IOLockLock(gEngineLock);
+            if (held && epoch == gFlight.epoch())
+                (void)stalled(drainFence);
+            IOLockUnlock(gEngineLock);
+            if (held)
+                gGate.release();
+        }
+        IOLockLock(gEngineLock);
+    }
+    gFlight.drainOverdueAndWaitLocked(-5);
+    gDraining = false;
+    IOLockUnlock(gEngineLock);
+    switch_nvenc_completions_drain();
+    gGate.drainAndSuspend();
     IOLockLock(gEngineLock);
     tegra_nvenc_memory_detach();
     gAttached = false;
@@ -929,14 +1098,17 @@ void engineResume()
     IOLockLock(gEngineLock);
     gAttached = attached;
     if (!attached) {
-        gWedged = true;
+        __atomic_store_n(&gWedged, true, __ATOMIC_RELEASE);
         gSuspended = false;
-        gFlight.wakeLocked();
     }
     IOLockUnlock(gEngineLock);
     if (!attached)
         IOLog("TegraNVENC: resume FAIL %s; the next encode tries again\n", gLine);
     gGate.resume();
+    IOLockLock(gEngineLock);
+    gSuspending = false;
+    gFlight.wakeLocked();
+    IOLockUnlock(gEngineLock);
 }
 }  // namespace
 

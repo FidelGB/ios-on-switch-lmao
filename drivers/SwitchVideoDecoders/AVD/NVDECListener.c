@@ -151,9 +151,8 @@ NVDECListener *nvdec_listener_start(io_connect_t connection, uint32_t selector, 
         kr = IOConnectSetNotificationPort(connection, SWITCH_NVDEC_COMPLETION_PORT, port, 0);
     dispatch_source_t source =
         kr == KERN_SUCCESS ? dispatch_source_create(DISPATCH_SOURCE_TYPE_MACH_RECV, port, 0, queue) : NULL;
-    if (port != MACH_PORT_NULL)
-        l->port = port;
     if (source) {
+        l->port = port;
         l->source = source;
         retain(l);
         dispatch_set_context(source, l);
@@ -161,6 +160,10 @@ NVDECListener *nvdec_listener_start(io_connect_t connection, uint32_t selector, 
         dispatch_source_set_cancel_handler_f(source, cancelled);
         dispatch_resume(source);
     } else {
+        if (port != MACH_PORT_NULL)
+            mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_RECEIVE, -1);
+        if (kr == KERN_SUCCESS)
+            kr = kIOReturnNoMemory;
         switch_refusal("AVD", "TegraNVDEC's completion port refused",
                        "error %#x: each NVDEC job's Wait runs on the session's queue instead", kr);
     }

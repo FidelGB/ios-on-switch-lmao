@@ -189,16 +189,17 @@ TEST_F(CompletionFlipFilter, APassBetweenTheCompletionsStoresAndItsClaimEntersTh
 }
 
 // A kill dated back to the producer's job fails a frame its filter already flipped: its client's (GONE) leaves the
-// frame shown, with one line.
+// frame shown, with one line deferred off the foreign IRQ/completion context to the display gate pass.
 TEST_F(CompletionFlipFilter, AFilterFlipWhoseClientWentIsShownWithOneLine)
 {
     ASSERT_EQ(d.offer(kSlot), 0);
     d.gpuFilter();
     d.complete(TEGRA_SCANOUT_SOURCE_GONE);
     EXPECT_EQ(d.gpuStatus, 0);
+    EXPECT_TRUE(gLog.empty()) << "completion verdict defers IOLog off foreign IRQ context";
+    d.donePass();
     ASSERT_EQ(gLog.size(), 1u);
     EXPECT_NE(gLog[0].find("whose completion then failed (-3)"), std::string::npos) << gLog[0];
-    d.donePass();
     EXPECT_EQ(d.ring.pending, kSlot);
 }
 
@@ -309,7 +310,19 @@ TEST(CompletionFlipFilterSource, TheDisplayAsksWhereTheFiltersNeedIt)
                                "../SwitchCompletionFlipFilter.h", "../SwitchMediaCompletionFlipDisplay.h"})
         EXPECT_EQ(SourceText(header).find("IOSimpleLock"), std::string::npos) << header;
     const std::string vic = Between(SourceText("../SwitchVICScanoutDisplay.h"), "bool vicCopyWork()", "\n}\n");
-    EXPECT_LT(vic.find("switch_host1x_token_fence("), vic.find("armCompletionFlipWaiter(job.output.view.producer);"));
+    EXPECT_LT(vic.find("armCompletionFlipWaiter(producer, flipGen);"), vic.find("switch_host1x_token_fence("));
+    EXPECT_NE(vic.find("cancelCompletionFlipWaiter(flipGen);"), std::string::npos);
+}
+
+TEST_F(CompletionFlipFilter, SuspendCancelsArmedVicFilterWaiter)
+{
+    ASSERT_EQ(d.offerCopy(), 0);
+    d.armWaiter(19);
+    ASSERT_NE(gWaiterFn, nullptr);
+    d.suspend();
+    EXPECT_EQ(gWaiterFn, nullptr);
+    ASSERT_EQ(gCancelledHandles.size(), 1u);
+    EXPECT_EQ(gCancelledHandles[0], 19u);
 }
 
 // T-v4's panic: offerGpuCopy into the boot framebuffer (entry 0) armed its flip with surface 0's address read under

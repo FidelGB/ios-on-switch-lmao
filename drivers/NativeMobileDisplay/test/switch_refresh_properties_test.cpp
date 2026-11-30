@@ -18,7 +18,7 @@ namespace {
 TEST(RefreshProperties, TheHardwareStartPublishesThemForTheBuiltInPanel)
 {
     const CodeText start = Block(SourceText("../NativeLegacyDisplay.cpp"), "bool startHardware() override");
-    EXPECT_TRUE(start.before("primary = true;", "publishRefreshProperties();"));
+    EXPECT_TRUE(start.before("__atomic_store_n(&primary, true, __ATOMIC_RELEASE);", "publishRefreshProperties();"));
     EXPECT_TRUE(start.before("valid = native_legacy_gop_mapping_observed(", "publishRefreshProperties();"));
 }
 

@@ -28,10 +28,15 @@ extern "C" {
 
 #define TEGRA_PANEL_BRIGHTNESS_MAX 2047
 
+typedef void (*tegra_panel_callback)(void *ctx, int result);
+
 // Sets the panel brightness, 0..TEGRA_PANEL_BRIGHTNESS_MAX (clamped). The first call after start or wake also sends DCS
 // 0x53 (brightness control + dimming, 0x28), as hekate's and L4T's panel init do. Level 0 turns the emission off but
 // keeps the panel on.
 int tegra_panel_set_brightness(unsigned level);
+// Non-blocking brightness commit: returns 0 once queued and invokes `complete(ctx, 0 or -1)` off primary IRQ and off
+// TegraPanel's locks when committed; returns non-zero without invoking `complete` if busy or the display is not running.
+int tegra_panel_set_brightness_async(unsigned level, tegra_panel_callback complete, void *ctx);
 
 // Panel off, the switchroot L4T suspend sequence for this panel (panel-s-720p-7-0.dtsi nvidia,dsi-suspend-cmd), after
 // hekate's dimming wait: brightness 0, 100 ms, DCS SET_DISPLAY_OFF (0x28), 40 ms, ENTER_SLEEP_MODE (0x10), 120 ms. The

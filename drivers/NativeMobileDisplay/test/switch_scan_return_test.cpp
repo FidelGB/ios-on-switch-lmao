@@ -176,8 +176,12 @@ TEST(ScanReturnSource, AColourBlankSwapRetiresOnceItsBlackIsOnScreen)
     EXPECT_TRUE(Block(source, "void flipLatched()").has("colourBlankSwap.ended();"));
     const CodeText stopped = Block(source, "void settleStopped()");
     EXPECT_TRUE(stopped.before("colourBlankSwap.ended();", "retireThrough(seq, mach_absolute_time());"));
-    const CodeText suspend = Block(source, "void quiesceForSuspend()");
-    EXPECT_TRUE(suspend.before("colourBlankSwap.ended();", "retireSuspendShown(shown > blank ? shown : blank);"));
+    const CodeText beginSuspend =
+        Block(source, "bool beginQuiesceForSuspend(uint64_t &asked, uint64_t &deadline, uint64_t &retireSeq)");
+    EXPECT_TRUE(beginSuspend.before("colourBlankSwap.ended();", "retireSeq = shown > blank ? shown : blank;"));
+    const CodeText finishSuspend =
+        Block(source, "void finishQuiesceForSuspend(uint64_t asked, bool halted, bool waited, uint64_t retireSeq)");
+    EXPECT_TRUE(finishSuspend.has("retireSuspendShown(retireSeq);"));
     EXPECT_TRUE(kick.has("if (colourBlank && latchRetire && !scanoutStopped && !hwSuspended)"))
         << "a blank kicked with no frame end to come is on screen at once, as before";
     const std::string check = SourceText("../SwitchScanReturnDisplay.h");

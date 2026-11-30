@@ -329,7 +329,7 @@ TEST(SwitchSc7Source, LockedAudioAndRefcounted5vContracts)
     EXPECT_TRUE(apeDown.has("switch_pmc_partition_off(kPartitionAudId)"));
     const CodeText audioSleep(
         Block(SourceText("../../SwitchAudio/SwitchAudio.cpp"), "void SwitchAudio::systemSleep(bool entering)"));
-    EXPECT_TRUE(audioSleep.has("apeGate.suspend();"));
+    EXPECT_TRUE(audioSleep.has("apeGate.drainAndSuspend();"));
     EXPECT_TRUE(audioSleep.has("apeGate.resume();"));
 
     const std::string backlight = SourceText("../../SwitchBrightness/SwitchBacklight.cpp");

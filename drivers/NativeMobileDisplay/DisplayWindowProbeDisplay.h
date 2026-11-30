@@ -523,6 +523,12 @@ void windowProbeAbort(const char *reason)
         windowProbeRestoreWindows();
     windowProbeFinish();
 }
+
+void windowProbeCleanup()
+{
+    windowProbeAbort("the display stopped");
+    OSSafeReleaseNULL(windowProbe.buffer);
+}
 #else
 static bool windowProbeBusy()
 {
@@ -538,5 +544,8 @@ void windowProbeFrameEnd()
 {}
 
 void windowProbeAbort(const char *)
+{}
+
+void windowProbeCleanup()
 {}
 #endif

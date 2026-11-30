@@ -12,7 +12,7 @@
 #include "../../kits/SwitchDMA/SwitchDcache.h"
 
 // The periodic decode line: opt-in stats only; on-demand HW-Test probes stay in development/debug builds.
-#if defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
+#if ((defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
 #define TEGRA_NVJPG_STATS 1
 #else
 #define TEGRA_NVJPG_STATS 0
@@ -83,6 +83,7 @@ extern "C" {
 // Engine (TegraNVJPG.cpp).
 bool tegra_nvjpg_ready(void);
 const TegraNVJPGTraits *tegra_nvjpg_traits(void);
+void tegra_nvjpg_set_idle_reclaim(void (*reclaim)(void));
 void tegra_nvjpg_lock(void);  // from tegra_nvjpg_start to tegra_nvjpg_finish: sleep waits for the job on the engine
 void tegra_nvjpg_unlock(void);
 // `count` pages, then `sinkCount` entries of the kernel's sink page, at the lowest free IOVA of `window`; 0 when the

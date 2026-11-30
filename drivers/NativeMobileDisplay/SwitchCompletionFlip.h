@@ -32,6 +32,14 @@ inline void switch_flip_read_fence()
 #endif
 }
 
+struct SwitchDeferredFlipLog {
+    uint32_t pending = 0;
+    int entry = -1;
+    int status = 0;
+    int why = 0;
+    bool gpu = false;
+};
+
 // One flip's state word: kIdle .. kClaimed in the low byte, the arm's generation (never 0) above it.
 struct SwitchFlipWord {
     enum : uint8_t {
@@ -80,11 +88,13 @@ struct SwitchFlipWord {
         return earlyState(state());
     }
 
-    // The word once no claimer is between its claim and its stores.
+    static constexpr uint32_t kMaxSettledSpins = 1u << 24;
+
+    // The word once no claimer is between its claim and its stores (bounded to prevent infinite spin).
     uint32_t settled() const
     {
         uint32_t w = now();
-        while (stateOf(w) == kClaimed) {
+        for (uint32_t spins = 0; stateOf(w) == kClaimed && spins < kMaxSettledSpins; ++spins) {
             switch_flip_relax();
             w = now();
         }
@@ -166,7 +176,7 @@ struct SwitchFlipWord {
         for (;;) {
             uint32_t w = settled();
             const uint8_t state = stateOf(w);
-            if (state == kIdle || keep(state))
+            if (state == kIdle || state == kClaimed || keep(state))
                 return state;
             if (state == kWritten || state == kAdopted) {
                 __atomic_store_n(&bits, w & ~0xffu, __ATOMIC_RELEASE);

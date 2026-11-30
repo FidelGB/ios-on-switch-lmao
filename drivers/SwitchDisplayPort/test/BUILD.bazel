@@ -9,7 +9,7 @@
 #
 #   bazel test //drivers/SwitchDisplayPort/test:all
 load("//bazel/lint:defs.bzl", "lint_files")
-load("//bazel/testing:defs.bzl", "host_library", "host_test")
+load("//bazel/testing:defs.bzl", "host_library", "host_shims", "host_test")
 
 lint_files()
 
@@ -153,11 +153,15 @@ host_test(
     data = [
         "//drivers/SwitchDisplayPort:SwitchDPSession.cpp",
         "//drivers/SwitchDisplayPort:SwitchDisplayPort.cpp",
+        "//drivers/SwitchDisplayPort:SwitchDisplayPortService.h",
         "//drivers/SwitchDisplayPort:SwitchExternalConvert.cpp",
         "//drivers/SwitchDisplayPort:SwitchExternalPresent.cpp",
         "//drivers/SwitchDisplayPort:SwitchExternalScanout.cpp",
         "//drivers/SwitchDisplayPort:SwitchExternalScreen.cpp",
         "//drivers/SwitchDisplayPort:SwitchExternalScreen.h",
+        "//drivers/SwitchDisplayPort:SwitchPDAltMode.cpp",
+        "//drivers/SwitchDisplayPort:TegraDisplayB.cpp",
+        "//drivers/SwitchDisplayPort:TegraSor1.cpp",
     ],
 )
 
@@ -179,4 +183,46 @@ host_test(
         "//drivers/SwitchDisplayPort:SwitchDPProperties.h",
     ],
     defines = ["SWITCH_DP_PROPERTIES_TEST"],
+)
+
+host_shims(
+    name = "pd_alt_kernel",
+    headers = [
+        "IOKit/IOLib.h",
+        "IOKit/IOLocks.h",
+        "IOKit/IOService.h",
+        "IOKit/IOTimerEventSource.h",
+        "IOKit/IOWorkLoop.h",
+    ],
+    stubs = "pd_alt_mode_stubs.h",
+)
+
+host_library(
+    name = "pd_alt_mode",
+    srcs = ["//drivers/SwitchDisplayPort:SwitchPDAltMode.cpp"],
+    hdrs = [
+        "//drivers/SwitchDisplayPort:SwitchDisplayPort.h",
+        "//drivers/SwitchDisplayPort:SwitchPDAltMode.h",
+        "//drivers/SwitchDisplayPort:SwitchPDAltModeHook.h",
+        "//drivers/SwitchDisplayPort:SwitchPDAltModeSteps.h",
+        "//drivers/SwitchUSB:XusbLanes.h",
+        "//drivers/TegraI2C:TegraI2C.h",
+    ],
+    deps = [":pd_alt_kernel"],
+)
+
+host_test(
+    name = "pd_alt_mode_async_test",
+    srcs = [
+        "pd_alt_mode_async_test.cpp",
+        "//drivers/SwitchDisplayPort:SwitchDisplayPort.h",
+        "//drivers/SwitchDisplayPort:SwitchPDAltMode.h",
+        "//drivers/SwitchDisplayPort:SwitchPDAltModeHook.h",
+        "//drivers/SwitchUSB:XusbLanes.h",
+        "//drivers/TegraI2C:TegraI2C.h",
+    ],
+    deps = [
+        ":pd_alt_kernel",
+        ":pd_alt_mode",
+    ],
 )

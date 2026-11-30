@@ -18,11 +18,13 @@ host_shims(
     headers = [
         "IOKit/IOInterruptEventSource.h",
         "IOKit/IOLib.h",
+        "IOKit/IOLocks.h",
         "IOKit/IOReturn.h",
         "IOKit/IOService.h",
         "IOKit/IOTimerEventSource.h",
         "IOKit/IOWorkLoop.h",
         "kern/clock.h",
+        "kern/thread_call.h",
         "pexpert/pexpert.h",
     ],
     stubs = "switch_als_stubs.h",

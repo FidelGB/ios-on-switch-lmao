@@ -42,6 +42,7 @@ host_shims(
         "IOKit/IOLocks.h",
         "IOKit/IOUserClient.h",
         "kern/task.h",
+        "kern/thread_call.h",
     ],
     stubs = "switch_nvenc_completions_stubs.h",
 )

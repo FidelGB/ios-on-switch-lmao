@@ -9,6 +9,7 @@
 struct switch_dma_buffer;
 
 bool switch_host1x_channels_alloc(volatile uint8_t *host, volatile uint8_t *sync, IOLock *lock);
+void switch_host1x_channels_free();
 // Every channel's push buffer and arena, the only memory host1x fetches: up to `room` of them into `out`.
 uint32_t switch_host1x_channels_buffers(const switch_dma_buffer **out, uint32_t room);
 // After alloc, before the first program: host1x's command DMA through the SMMU (SwitchHost1xSmmu.cpp), reaching those

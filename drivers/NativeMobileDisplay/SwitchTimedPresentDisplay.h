@@ -83,6 +83,7 @@ bool presentNotDue(const OriginalLegacySwapRequest *request)
 #if SWITCH_FRAME_TIMELINE
 static constexpr unsigned kFrameInfoTimedOids = 4;
 static inline struct sysctl_oid frameInfoTimedOids[kFrameInfoTimedOids] = {};
+static inline bool frameInfoTimedRegistered = false;
 
 static int frameInfoTimedSysctl(struct sysctl_oid *, void *, int which, struct sysctl_req *req)
 {
@@ -100,19 +101,32 @@ static int frameInfoTimedSysctl(struct sysctl_oid *, void *, int which, struct s
 
 static void frameInfoTimedRegister()
 {
+    if (frameInfoTimedRegistered)
+        return;
     static const char *const names[kFrameInfoTimedOids] = {"switch_frame_info_shown", "switch_frame_info_unsent",
                                                            "switch_frame_info_early", "switch_frame_info_unphased"};
     for (unsigned i = 0; i < kFrameInfoTimedOids; ++i) {
-        if (frameInfoTimedOids[i].oid_name)
-            continue;
         switch_sysctl_oid(&frameInfoTimedOids[i], &sysctl__kern_children, names[i],
                           static_cast<int>(CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED), frameInfoTimedSysctl, "I",
                           "swaps since boot by how their requested presentation went");
         frameInfoTimedOids[i].oid_arg2 = static_cast<int>(i);
         sysctl_register_oid(&frameInfoTimedOids[i]);
     }
+    frameInfoTimedRegistered = true;
+}
+
+static void frameInfoTimedUnregister()
+{
+    if (!frameInfoTimedRegistered)
+        return;
+    for (unsigned i = 0; i < kFrameInfoTimedOids; ++i)
+        sysctl_unregister_oid(&frameInfoTimedOids[i]);
+    frameInfoTimedRegistered = false;
 }
 #else
 static void frameInfoTimedRegister()
+{}
+
+static void frameInfoTimedUnregister()
 {}
 #endif

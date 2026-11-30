@@ -179,6 +179,7 @@ struct FilterWaiter {
 };
 
 inline std::vector<FilterWaiter> gWaiters;
+inline std::vector<switch_host1x_filter_handle> gCancelledWaiters;
 inline int gWaitResult = 0, gProducerCertain = 1;
 inline std::set<uint64_t> gUncertain, gDoneAtArm;  // producers' fences: still running in the filter, done at the arm
 
@@ -431,6 +432,10 @@ struct Display : OSObject {
         mediaFlipRequestedSeq = 0;
         mediaHostStream = {};
         mediaHostGeneration = 0;
+        for (auto &offer : mediaHostOffers)
+            offer = {};
+        deferredMediaFlipLog = {};
+        gCancelledWaiters.clear();
         gTokensWhy = SWITCH_GPU_BACKING_WRITER_GONE;
         gHost = {};
         gHost.write = [this](uint32_t word, uint32_t value) {
@@ -900,6 +905,15 @@ extern "C" inline int switch_host1x_filter_wait(uint32_t, uint32_t threshold, vo
     if (!gWaitResult)
         gWaiters.push_back({fn, ctx, threshold});
     return gWaitResult;
+}
+
+extern "C" inline bool switch_host1x_filter_cancel(switch_host1x_filter_handle handle)
+{
+    using namespace media_flip_test;
+    if (!handle)
+        return false;
+    gCancelledWaiters.push_back(handle);
+    return true;
 }
 
 extern "C" inline int switch_gpu_backing_token_filter_status(const switch_gpu_backing_token *token)

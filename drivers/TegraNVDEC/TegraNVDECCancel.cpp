@@ -38,9 +38,9 @@ struct Stall {
 void cancel(thread_call_param_t, thread_call_param_t)
 {
     char host[200], engine[480], reason[288];
+    const bool powered = switch_nvdec_power_hold();
     IOLock *power = tegra_nvdec_power_lock();
     IOLockLock(power);
-    const bool powered = switch_nvdec_engine_powered();
     if (!powered || !switch_nvdec_engine_falcon_failed(reason, sizeof(reason)))
         snprintf(reason, sizeof(reason), "not reached in %llu ms (%d)", gStall.elapsedUs / 1000, gStall.error);
     const uint32_t syncpt = gStall.syncpt;
@@ -56,9 +56,6 @@ void cancel(thread_call_param_t, thread_call_param_t)
     const uint32_t through = switch_nvdec_jobs_cancel(tegra_host1x_syncpt_read(syncpt));
     const int released = tegra_host1x_syncpt_release_through(syncpt, through);
     tegra_host1x_channel_restart(TEGRA_HOST1X_CHANNEL_DEFAULT);
-    const bool reboot = powered && reset && !released;
-    if (reboot)
-        switch_nvdec_power_hold_locked();
     IOLockUnlock(power);
     const bool back = reset && !released && (!powered || switch_nvdec_engine_boot());
     const char *why = back ? "" : "its fences were not released";
@@ -67,7 +64,7 @@ void cancel(thread_call_param_t, thread_call_param_t)
         why = switch_nvdec_engine_wedge();
         IOLockUnlock(power);
     }
-    if (reboot)
+    if (powered)
         switch_nvdec_power_release();
     IOLog("TegraNVDEC: job fence %u %s (syncpoint %u at %u); %s; %s; cancelled through fence %u, memory client %s, "
           "engine reset: %s%s\n",
@@ -82,6 +79,15 @@ bool switch_nvdec_cancel_start(uint32_t syncpt)
     gStall.syncpt = syncpt;
     gCancel = thread_call_allocate_with_options(cancel, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
     return gCancel != nullptr;
+}
+
+void switch_nvdec_cancel_stop()
+{
+    if (gCancel) {
+        thread_call_cancel_wait(gCancel);
+        thread_call_free(gCancel);
+        gCancel = nullptr;
+    }
 }
 
 void switch_nvdec_job_stalled(uint32_t fence, int error, uint64_t elapsedUs)

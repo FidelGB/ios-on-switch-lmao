@@ -81,8 +81,10 @@ template <class Registers> struct Unit {
     // its illegal opcode unmasked again.
     void rearm(Registers &r, uint32_t channel)
     {
+        if (channel >= kChannels)
+            return;
         const uint32_t bit = 1u << channel;
-        if (channel >= kChannels || !(masked & bit))
+        if (!(masked & bit))
             return;
         masked &= ~bit;
         r.write(kHintStatusExt, bit);

@@ -98,8 +98,12 @@ enum RequestKind {
 const char *readSource(TegraVICSurface *src, uint64_t size, TegraNVJPGImage *img, Job *job, IOReturn *ret)
 {
     *ret = kIOReturnBadArgument;
-    if (size < 4 || size > src->desc.length)
+    if (!src->memory || size < 4 || size > src->desc.length)
         return "source size";
+    const uint64_t memLength = src->memory->getLength();
+    if (src->baseOffset > memLength || size > memLength - src->baseOffset)
+        return "source bounds";
+    const uint64_t baseOffset = src->baseOffset;
     uint64_t firstPage = 0;
     uint32_t count = 0;
     *ret = tegra_vic_surface_prepare(src, 1, &firstPage, 1, &count);
@@ -107,19 +111,52 @@ const char *readSource(TegraVICSurface *src, uint64_t size, TegraNVJPGImage *img
         *ret = kIOReturnUnsupported;  // never NotAligned: CMPhoto would copy and retry
     if (*ret)
         return "source not wired";
+    switch_gpu_backing *srcBacking = switch_vic_surface_backing(src);
+    uint64_t srcBackingBytes = 0;
+    if (srcBacking) {
+        switch_gpu_backing_info info = {};
+        switch_gpu_backing_describe(srcBacking, &info);
+        srcBackingBytes = static_cast<uint64_t>(info.page_count) << SWITCH_HW_PAGE_SHIFT;
+        if (srcBackingBytes &&
+            switch_gpu_backing_cpu_acquire(srcBacking, 0, srcBackingBytes, SWITCH_GPU_BACKING_READ)) {
+            switch_gpu_backing_release(srcBacking);
+            tegra_vic_surface_complete(src);
+            *ret = kIOReturnUnsupported;
+            return "source backing busy";
+        }
+    }
+    const auto finishSource = [&] {
+        if (srcBacking) {
+            if (srcBackingBytes)
+                (void)switch_gpu_backing_cpu_release(srcBacking, 0, srcBackingBytes, SWITCH_GPU_BACKING_READ);
+            switch_gpu_backing_release(srcBacking);
+            srcBacking = nullptr;
+        }
+        tegra_vic_surface_complete(src);
+    };
+    const auto fitScan = [&](uint64_t bytes) -> int {
+        if (bytes > job->scan->buffer.size)
+            trimScans(kSwitchNVJPGScanBudget, bytes - job->scan->buffer.size);
+        return switch_nvjpg_scan_fit(job->scan, bytes);
+    };
     const uint64_t initial = size < kHeaderChunk ? size : kHeaderChunk;
     const uint64_t want = size + 2 <= kScanMax ? size + 2 : kHeaderMax;
     if (!job->scan)
-        job->scan = takeScan(want);
-    int fit = switch_nvjpg_scan_fit(job->scan, want);
+        job->scan = takeScan(want, job->async);
+    if (!job->scan) {
+        finishSource();
+        *ret = kIOReturnNoResources;
+        return "scan slots busy";
+    }
+    int fit = fitScan(want);
     if (fit) {
-        tegra_vic_surface_complete(src);
+        finishSource();
         *ret = fit == -28 ? kIOReturnUnsupported : kIOReturnNoMemory;
         return fit == -28 ? "input window full" : "scan copy";
     }
     uint64_t have = initial;
-    if (src->memory->readBytes(0, job->scan->buffer.va, have) != have) {
-        tegra_vic_surface_complete(src);
+    if (src->memory->readBytes(baseOffset, job->scan->buffer.va, have) != have) {
+        finishSource();
         *ret = kIOReturnNoMemory;
         return "source read";
     }
@@ -127,15 +164,16 @@ const char *readSource(TegraVICSurface *src, uint64_t size, TegraNVJPGImage *img
     if (why && have < size && have < kHeaderMax) {
         const uint64_t nextHave = size < kHeaderMax ? size : kHeaderMax;
         if (nextHave <= job->scan->buffer.size) {
-            if (src->memory->readBytes(have, job->scan->buffer.va + have, nextHave - have) != nextHave - have) {
-                tegra_vic_surface_complete(src);
+            if (src->memory->readBytes(baseOffset + have, job->scan->buffer.va + have, nextHave - have) !=
+                nextHave - have) {
+                finishSource();
                 *ret = kIOReturnNoMemory;
                 return "source read";
             }
         } else {
-            fit = switch_nvjpg_scan_fit(job->scan, nextHave);
-            if (fit || src->memory->readBytes(0, job->scan->buffer.va, nextHave) != nextHave) {
-                tegra_vic_surface_complete(src);
+            fit = fitScan(nextHave);
+            if (fit || src->memory->readBytes(baseOffset, job->scan->buffer.va, nextHave) != nextHave) {
+                finishSource();
                 *ret = fit == -28 ? kIOReturnUnsupported : kIOReturnNoMemory;
                 return fit == -28 ? "input window full" : "source read";
             }
@@ -145,12 +183,12 @@ const char *readSource(TegraVICSurface *src, uint64_t size, TegraNVJPGImage *img
     }
     if (why) {
         *ret = kIOReturnUnsupported;
-        tegra_vic_surface_complete(src);
+        finishSource();
         return why;
     }
     const uint64_t scan = size - img->scanOffset;
     if (scan + 2 > kScanMax) {
-        tegra_vic_surface_complete(src);
+        finishSource();
         *ret = kIOReturnUnsupported;
         return "scan larger than 64 MiB";
     }
@@ -159,21 +197,21 @@ const char *readSource(TegraVICSurface *src, uint64_t size, TegraNVJPGImage *img
         const uint64_t already = have - img->scanOffset;
         if (already && img->scanOffset)
             memmove(bytes, bytes + img->scanOffset, already);
-        if (size > have && src->memory->readBytes(have, bytes + already, size - have) != size - have) {
-            tegra_vic_surface_complete(src);
+        if (size > have && src->memory->readBytes(baseOffset + have, bytes + already, size - have) != size - have) {
+            finishSource();
             *ret = kIOReturnNoMemory;
             return "scan copy";
         }
     } else {
-        fit = switch_nvjpg_scan_fit(job->scan, scan + 2);
-        if (fit || src->memory->readBytes(img->scanOffset, job->scan->buffer.va, scan) != scan) {
-            tegra_vic_surface_complete(src);
+        fit = fitScan(scan + 2);
+        if (fit || src->memory->readBytes(baseOffset + img->scanOffset, job->scan->buffer.va, scan) != scan) {
+            finishSource();
             *ret = fit == -28 ? kIOReturnUnsupported : kIOReturnNoMemory;
             return fit == -28 ? "input window full" : "scan copy";
         }
         bytes = job->scan->buffer.va;
     }
-    tegra_vic_surface_complete(src);
+    finishSource();
     TegraNVJPGImage scanned = *img;
     scanned.scanOffset = 0;
     why = tegra_nvjpg_scan_end(bytes, scan, &scanned);
@@ -211,7 +249,7 @@ class AppleJPEGDriverUserClient : public IOUserClient {
     mach_port_t port_ = MACH_PORT_NULL;
     uint32_t pending_ = 0;
     uint32_t closeWaiters_ = 0;
-    bool counted_ = false, powerEntitled_ = false;
+    bool counted_ = false, powerEntitled_ = false, closing_ = false;
 
     void leavePending();
     IOReturn decode(const void *in, uint32_t inSize, void *out, uint32_t *outSize, RequestKind kind);
@@ -282,6 +320,15 @@ IOReturn AppleJPEGDriverUserClient::decode(const void *in, uint32_t inSize, void
     const auto *extIn = static_cast<const TegraNVJPGDecodeRequestExt *>(in);
     const auto *v2024In = static_cast<const TegraNVJPGDecodeRequest2024 *>(in);
     const TegraNVJPGDecodeRequest r = *baseIn;
+    const bool async = r.callback != 0;
+    IOLockLock(lock_);
+    const bool closed = closing_;
+    const bool missingPort = async && port_ == MACH_PORT_NULL;
+    IOLockUnlock(lock_);
+    if (closed)
+        return kIOReturnNotOpen;
+    if (missingPort)
+        return kIOReturnBadArgument;
     IOReturn ret = kIOReturnSuccess;
     const char *why = nullptr;
     TegraVICSurface src = {}, dst = {};
@@ -329,12 +376,14 @@ IOReturn AppleJPEGDriverUserClient::decode(const void *in, uint32_t inSize, void
         return ret;
     }
     const uint64_t scanWant = size + 2 <= kScanMax ? size + 2 : kHeaderMax;
-    Job *job = allocJob(scanWant);
+    bool scanFull = false;
+    Job *job = allocJob(scanWant, async, &scanFull);
     if (!job) {
         tegra_vic_surface_release(&src);
         tegra_vic_surface_release(&dst);
-        return kIOReturnNoMemory;
+        return scanFull ? kIOReturnNoResources : kIOReturnNoMemory;
     }
+    job->async = async;
     job->request.base = r;
     job->dst = dst;
 #if TEGRA_NVJPG_PROBES
@@ -398,17 +447,31 @@ IOReturn AppleJPEGDriverUserClient::decode(const void *in, uint32_t inSize, void
     }
     job->cpuUs = switch_now_us() - began;
     job->pid = proc_selfpid();
-    job->async = r.callback != 0;
+    job->async = async;
     job->context = r.context;
     job->client = this;
-    __atomic_add_fetch(&pending_, 1, __ATOMIC_SEQ_CST);
-    if (job->async) {
-        IOLockLock(lock_);
-        const mach_port_t port = port_;
+    mach_port_t port = MACH_PORT_NULL;
+    IOLockLock(lock_);
+    if (closing_) {
         IOLockUnlock(lock_);
+        dropJob(job);
+        return kIOReturnNotOpen;
+    }
+    if (job->async) {
+        port = port_;
+        if (port == MACH_PORT_NULL) {
+            IOLockUnlock(lock_);
+            dropJob(job);
+            return kIOReturnBadArgument;
+        }
+    }
+    __atomic_add_fetch(&pending_, 1, __ATOMIC_SEQ_CST);
+    IOLockUnlock(lock_);
+    if (job->async) {
         IOUserClient::setAsyncReference64(job->ref, port, r.callback, r.refcon, task_);
         retain();  // the job holds the connection until its completion is sent
         queueJob(job);
+        *outSize = 0;
         return kIOReturnSuccess;  // the job is the engine thread's now
     }
     if (!runSyncJob(job)) {
@@ -446,6 +509,8 @@ IOReturn AppleJPEGDriverUserClient::externalMethod(uint32_t selector, IOExternal
                                                    void *reference)
 {
     (void)dispatch, (void)target, (void)reference;
+    if (isInactive())
+        return kIOReturnNotAttached;
     if (!a || a->structureInputDescriptor || a->structureOutputDescriptor || a->scalarInputCount ||
         a->scalarOutputCount)
         return kIOReturnBadArgument;
@@ -456,6 +521,11 @@ IOReturn AppleJPEGDriverUserClient::externalMethod(uint32_t selector, IOExternal
     if (a->structureInputSize != kSize[selector] ||
         (a->structureOutputSize != kSize[selector] && a->structureOutputSize != 0))
         return kIOReturnBadArgument;
+    IOLockLock(lock_);
+    const bool closed = closing_;
+    IOLockUnlock(lock_);
+    if (closed)
+        return kIOReturnNotOpen;
     switch (selector) {
     case 0:
     case 2:
@@ -483,7 +553,7 @@ IOReturn AppleJPEGDriverUserClient::externalMethod(uint32_t selector, IOExternal
         const RequestKind kind = selector == 1 ? kSelector1 : selector == 5 ? kSelector5 : kSelector7;
         const IOReturn ret =
             decode(a->structureInput, a->structureInputSize, outSize ? a->structureOutput : nullptr, &outSize, kind);
-        a->structureOutputSize = outSize;
+        a->structureOutputSize = ret ? 0 : outSize;
         return ret;
     }
     case 8:
@@ -498,7 +568,13 @@ IOReturn AppleJPEGDriverUserClient::externalMethod(uint32_t selector, IOExternal
 IOReturn AppleJPEGDriverUserClient::registerNotificationPort(mach_port_t port, UInt32 type, UInt32 refCon)
 {
     (void)type, (void)refCon;
+    if (isInactive())
+        return kIOReturnNotAttached;
     IOLockLock(lock_);
+    if (closing_) {
+        IOLockUnlock(lock_);
+        return kIOReturnNotOpen;
+    }
     const bool busy = port_ != MACH_PORT_NULL && port_ != port;
     const bool kept = port_ == port;
     if (!busy)
@@ -518,11 +594,16 @@ IOReturn AppleJPEGDriverUserClient::registerNotificationPort(mach_port_t port, U
 IOReturn AppleJPEGDriverUserClient::clientClose()
 {
     IOLockLock(lock_);
+    closing_ = true;
     __atomic_add_fetch(&closeWaiters_, 1, __ATOMIC_SEQ_CST);
     while (__atomic_load_n(&pending_, __ATOMIC_ACQUIRE))
         IOLockSleep(lock_, &pending_, THREAD_UNINT);
     __atomic_sub_fetch(&closeWaiters_, 1, __ATOMIC_RELAXED);
+    const mach_port_t oldPort = port_;
+    port_ = MACH_PORT_NULL;
     IOLockUnlock(lock_);
+    if (oldPort != MACH_PORT_NULL)
+        IOUserClient::releaseNotificationPort(oldPort);
     terminate();
     return kIOReturnSuccess;
 }
@@ -654,6 +735,7 @@ extern "C" int tegra_nvjpg_publish(void)
         return -12;
     }
     service->registerService();
+    tegra_nvjpg_set_idle_reclaim(idleReclaim);
     IOLog("TegraNVJPG: J3 ok AppleJPEGDriver published (user client AppleJPEGDriverUserClient; formats %#x, sampling "
           "%#x, scales %#x, interchange formats %u, writes %s)\n",
           t->formats, t->chroma, t->scales, rgb ? 1u : 0u, t->clipped ? "clipped" : "whole MCUs");

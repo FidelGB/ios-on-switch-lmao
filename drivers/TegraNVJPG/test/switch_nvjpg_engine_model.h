@@ -45,6 +45,7 @@ struct Engine {
     std::vector<std::string> events;
     bool stallDecodes = false, deadAfterReset = false;
     bool scrubNeverEnds = false;  // the falcon's IMEM/DMEM scrubbing never ends: no image loads, no proof is sent
+    bool powerLockInFalconLoad = false, powerLockInWait = false, powerLockInClockDisable = true;
     int boots = 0, partitionPowerOns = 0, teardowns = 0, restarts = 0;
     uint32_t syncpt = 369427729, lastBoundUs = 0;
     uint32_t fenceBoundUs = 0;  // the last job fence's bound
@@ -123,6 +124,9 @@ int tegra_host1x_syncpt_alloc_named(uint32_t *id, const char *)
     return 0;
 }
 
+void tegra_host1x_syncpt_free(uint32_t)
+{}
+
 uint32_t tegra_host1x_syncpt_read(uint32_t)
 {
     return gEngine.syncpt;
@@ -131,6 +135,8 @@ uint32_t tegra_host1x_syncpt_read(uint32_t)
 int tegra_host1x_syncpt_wait(uint32_t, uint32_t threshold, uint32_t boundUs)
 {
     gEngine.lastBoundUs = boundUs;
+    if (gNvdecPower.locked)
+        gEngine.powerLockInWait = true;
     return static_cast<int32_t>(gEngine.syncpt - threshold) >= 0 ? 0 : TEGRA_HOST1X_ETIMEDOUT;
 }
 
@@ -297,6 +303,8 @@ void switch_car_clock_disable(unsigned id)
 {
     gEngine.clocks[id] = false;
     if (id == kJpgClock) {
+        if (!gNvdecPower.locked)
+            gEngine.powerLockInClockDisable = false;
         gEngine.clockOn = false;
         gEngine.events.push_back("clock off");
     }
@@ -406,6 +414,8 @@ uint32_t switch_pmc_read(uint32_t offset)
 
 switch_falcon_result switch_falcon_load(volatile uint8_t *, uint64_t, const switch_falcon_image *)
 {
+    if (gNvdecPower.locked)
+        gEngine.powerLockInFalconLoad = true;
     return gEngine.reachable() && !gEngine.scrubNeverEnds ? SWITCH_FALCON_OK : SWITCH_FALCON_SCRUBBING;
 }
 
@@ -539,6 +549,9 @@ protected:
         gEngine.stallDecodes = false;
         gEngine.deadAfterReset = false;
         gEngine.scrubNeverEnds = false;
+        gEngine.powerLockInFalconLoad = false;
+        gEngine.powerLockInWait = false;
+        gEngine.powerLockInClockDisable = true;
         gEngine.armError = gEngine.releaseError = 0;
         gEngine.released.clear();
         switch_test_log().clear();

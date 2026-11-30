@@ -89,11 +89,15 @@ void TegraDpaux1::setDownspread(bool enabled)
     }
 }
 
-bool TegraDpaux1::powerUp(char *why, size_t size)
+bool TegraDpaux1::powerUpBegin(char *why, size_t size)
 {
-    if (base == nullptr) {
+    if (base == nullptr)
         base = switch_mmio_map(kDpaux1PA, 0x1000);
+    if (pinmux == nullptr)
         pinmux = switch_mmio_map(kPinmuxPA, 0x1000);
+    if (base == nullptr || pinmux == nullptr) {
+        snprintf(why, size, "cannot map DPAUX1 or pinmux registers");
+        return false;
     }
     if (!switch_pmc_partition_is_on(kPartitionSor) &&
         !switch_pmc_power_up(kPartitionSor, kClockDpaux1, kClockDpaux1, nullptr)) {
@@ -110,14 +114,31 @@ bool TegraDpaux1::powerUp(char *why, size_t size)
         snprintf(why, size, "DPAUX1 or SOR_SAFE clock did not enable");
         return false;
     }
-    IOSleep(2);
+    return true;
+}
+
+void TegraDpaux1::powerUpDeassert()
+{
     switch_car_reset_deassert(kClockDpaux1);
-    IOSleep(1);
+}
+
+void TegraDpaux1::powerUpFinish()
+{
     switch_mmio_rmw32(pinmux, kPinmuxHpd, kPinmuxClear, kPinmuxSet);
     write(SWITCH_DPAUX_HYBRID_PADCTL, switch_car_soc_t210b01() ? kPadAuxB01 : kPadAux);
     write(SWITCH_DPAUX_HYBRID_SPARE, read(SWITCH_DPAUX_HYBRID_SPARE) & ~1u);
     write(SWITCH_DPAUX_INTR_AUX, kAllInterrupts);
     write(SWITCH_DPAUX_INTR_EN_AUX, kAllInterrupts);
+}
+
+bool TegraDpaux1::powerUp(char *why, size_t size)
+{
+    if (!powerUpBegin(why, size))
+        return false;
+    IOSleep(2);
+    powerUpDeassert();
+    IOSleep(1);
+    powerUpFinish();
     return true;
 }
 

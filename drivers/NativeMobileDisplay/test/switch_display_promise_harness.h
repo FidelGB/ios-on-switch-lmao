@@ -101,10 +101,17 @@ struct IOInterruptEventSource {
     }
 };
 
+constexpr uint32_t kIOTimeOptionsWithLeeway = 0x00000020u;
+
 struct IOTimerEventSource {
     unsigned arms = 0, cancels = 0;
 
     void setTimeoutMS(unsigned)
+    {
+        ++arms;
+    }
+
+    void setTimeout(uint32_t, uint64_t, uint64_t)
     {
         ++arms;
     }
@@ -308,6 +315,9 @@ struct Display : OSObject {
     {
         completionFlip = {};
         completionFlipOwner = nullptr;
+        vicFilterWaiters[0] = {};
+        vicFilterWaiters[1] = {};
+        deferredWindowAFlipLog = {};
         flipDeadlineArmed = offerAged = false;
         flipDeadlineFrames = gpuOfferDeadline = 0;
         completionPassFolds = kickWaiting = false;
@@ -438,6 +448,16 @@ struct Display : OSObject {
         return static_cast<uint64_t>(kGpuCopyDeadlineMS) * 1000000ULL;
     }
 
+    uint64_t flipDeadlineTicks() const
+    {
+        return static_cast<uint64_t>(kFlipDeadlineMS) * 1000000ULL;
+    }
+
+    uint64_t flipDeadlineLeewayTicks() const
+    {
+        return static_cast<uint64_t>(kFlipDeadlineLeewayMS) * 1000000ULL;
+    }
+
     [[noreturn]] void gpuDeadlineCheck()
     {
         panic("SwitchDisplay: GPU present not completed in %u ms", kGpuCopyDeadlineMS);
@@ -508,6 +528,15 @@ struct Display : OSObject {
     {}
 
     static void mediaFlipTotalsRegister()
+    {}
+
+    static void mediaFlipTotalsUnregister()
+    {}
+
+    static void cancelAllMediaHostFlipWaiters()
+    {}
+
+    static void flushMediaFlipVerdictLog()
     {}
 
     static int mediaFlipVerdict(int status)
@@ -797,6 +826,11 @@ extern "C" inline int switch_host1x_filter_wait(uint32_t, uint32_t, void (*)(voi
                                                 switch_host1x_filter_handle *)
 {
     return -1;
+}
+
+extern "C" inline bool switch_host1x_filter_cancel(switch_host1x_filter_handle)
+{
+    return false;
 }
 
 extern "C" inline int switch_gpu_backing_token_filter_status(const switch_gpu_backing_token *)

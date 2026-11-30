@@ -319,13 +319,34 @@ bool validChannel(uint32_t channel)
     return channel < TEGRA_HOST1X_CHANNELS && gChannelLock && channelMade(gChannels[channel]);
 }
 
+void freeChannelMemory(Channel &c)
+{
+    __atomic_store_n(&c.made, false, __ATOMIC_RELEASE);
+    if (c.arenaMemory.va) {
+        switch_dma_free(&c.arenaMemory);
+        c.arenaMemory = {};
+    }
+    if (c.pushMemory.va) {
+        switch_dma_free(&c.pushMemory);
+        c.pushMemory = {};
+    }
+    if (c.lock) {
+        IOLockFree(c.lock);
+        c.lock = nullptr;
+    }
+}
+
 bool allocChannelMemory(Channel &c)
 {
     if (!c.lock && !(c.lock = IOLockAlloc()))
         return false;
-    return (c.pushMemory.va || switch_dma_alloc(&c.pushMemory, SwitchHost1xPush::kBytes + 4, kSwitchDMABelow4G,
-                                                kIOMapWriteCombineCache)) &&
-           (c.arenaMemory.va || switch_dma_alloc(&c.arenaMemory, SWITCH_HOST1X_ARENA_WORDS * 4));
+    if ((!c.pushMemory.va && !switch_dma_alloc(&c.pushMemory, SwitchHost1xPush::kBytes + 4, kSwitchDMABelow4G,
+                                               kIOMapWriteCombineCache)) ||
+        (!c.arenaMemory.va && !switch_dma_alloc(&c.arenaMemory, SWITCH_HOST1X_ARENA_WORDS * 4))) {
+        freeChannelMemory(c);
+        return false;
+    }
+    return true;
 }
 
 bool makeChannel(Channel &c)
@@ -384,12 +405,28 @@ bool switch_host1x_channels_alloc(volatile uint8_t *host, volatile uint8_t *sync
     if (!gStopLock && !(gStopLock = IOLockAlloc()))
         return false;
     for (uint32_t n = 0; n <= TEGRA_HOST1X_CHANNEL_DISPLAY; n++)
-        if (!makeChannel(gChannels[n]))
+        if (!makeChannel(gChannels[n])) {
+            switch_host1x_channels_free();
             return false;
+        }
     gChannelHost = host;
     gChannelSync = sync;
     gChannelLock = lock;
     return true;
+}
+
+void switch_host1x_channels_free()
+{
+    __atomic_store_n(&gRunning, false, __ATOMIC_RELEASE);
+    for (Channel &c : gChannels)
+        freeChannelMemory(c);
+    if (gStopLock) {
+        IOLockFree(gStopLock);
+        gStopLock = nullptr;
+    }
+    gChannelHost = nullptr;
+    gChannelSync = nullptr;
+    gChannelLock = nullptr;
 }
 
 uint32_t switch_host1x_channels_buffers(const switch_dma_buffer **out, uint32_t room)
@@ -434,8 +471,10 @@ extern "C" int switch_host1x_probe_channels_take(void)
     for (uint32_t n = TEGRA_HOST1X_CHANNEL_DISPLAY + 1; n < TEGRA_HOST1X_CHANNELS && !result; n++) {
         if (channelMade(gChannels[n]))
             continue;
-        if (!allocChannelMemory(gChannels[n]) ||
-            !switch_host1x_channels_confine_channel(&gChannels[n].pushMemory, &gChannels[n].arenaMemory)) {
+        if (!allocChannelMemory(gChannels[n])) {
+            result = TEGRA_HOST1X_ENOMEM;
+        } else if (!switch_host1x_channels_confine_channel(&gChannels[n].pushMemory, &gChannels[n].arenaMemory)) {
+            freeChannelMemory(gChannels[n]);
             result = TEGRA_HOST1X_ENOMEM;
         } else {
             IOLockLock(gChannels[n].lock);
@@ -459,10 +498,16 @@ void switch_host1x_channels_stop()
 {
     bool locked[TEGRA_HOST1X_CHANNELS];
     lockAllChannels(locked);
-    for (uint32_t n = 0; n < TEGRA_HOST1X_CHANNELS; n++)
-        if (locked[n])
-            channelWrite(n, CH_DMACTRL, DMACTRL_STOP);
     __atomic_store_n(&gRunning, false, __ATOMIC_RELEASE);
+    for (uint32_t n = 0; n < TEGRA_HOST1X_CHANNELS; n++) {
+        if (!locked[n])
+            continue;
+        Channel &c = gChannels[n];
+        channelWrite(n, CH_DMACTRL, DMACTRL_STOP);
+        if (c.roomArmed && switch_host1x_fence_remove(&c.room))
+            c.roomArmed = false;
+        wake(c);
+    }
     unlockAllChannels(locked);
 }
 
@@ -647,6 +692,10 @@ extern "C" void tegra_host1x_describe_channel(uint32_t channel, char *buffer, si
 {
     if (!gChannelHost || channel >= TEGRA_HOST1X_CHANNELS) {
         snprintf(buffer, size, "host1x not mapped");
+        return;
+    }
+    if (!__atomic_load_n(&gRunning, __ATOMIC_ACQUIRE)) {
+        snprintf(buffer, size, "host1x suspended");
         return;
     }
     const uint32_t cbstat = syncRead(SYNC_CBSTAT0 + 4 * channel);

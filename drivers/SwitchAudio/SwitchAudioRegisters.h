@@ -13,6 +13,7 @@
 #include <os/log.h>
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
+#include <kern/task.h>
 #include <pexpert/pexpert.h>
 #include "SwitchAudioAbi.h"
 #include "SwitchAudioAhub.h"

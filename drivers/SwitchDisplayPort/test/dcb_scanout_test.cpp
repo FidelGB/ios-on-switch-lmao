@@ -667,3 +667,27 @@ TEST(DisplayB, SteadyStateFlipsSkipEmcReservation)
     }
     EXPECT_EQ(plans.size(), 1u);
 }
+
+TEST(DisplayB, MaskInterruptsClearsAndReadsBackAndAsyncPowerDownYieldsOnMcFlush)
+{
+    Display d;
+    constexpr uintptr_t kIntStatus = dc + 4 * 0x37;
+    constexpr uintptr_t kIntMask = dc + 4 * 0x38;
+    constexpr uintptr_t kIntEnable = dc + 4 * 0x39;
+
+    d.clear();
+    const unsigned readsBefore = xusbModel().reads[kIntStatus];
+    d.dcb.maskInterrupts();
+    EXPECT_EQ(xusbWritesTo(kIntEnable), std::vector<uint32_t>{0u});
+    EXPECT_EQ(xusbWritesTo(kIntMask), std::vector<uint32_t>{0u});
+    EXPECT_EQ(xusbWritesTo(kIntStatus), std::vector<uint32_t>{~0u});
+    EXPECT_GT(xusbModel().reads[kIntStatus], readsBefore);
+
+    xusbModel().registers[0x60006010] |= 1u << 26;
+    mcCtrl = 0;
+    mcStatusReads = 0;
+    mcHotResetEvents.clear();
+    EXPECT_EQ(d.dcb.powerDownBegin(), TegraDisplayB::PollStatus::Done);
+    EXPECT_EQ(mcHotResetEvents, (std::vector<bool>{true}));
+    EXPECT_GE(mcStatusReads, 5u);
+}

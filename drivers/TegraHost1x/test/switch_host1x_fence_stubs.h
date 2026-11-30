@@ -75,6 +75,11 @@ inline IOSimpleLock *IOSimpleLockAlloc()
     return new IOSimpleLock{};
 }
 
+inline void IOSimpleLockFree(IOSimpleLock *lock)
+{
+    delete lock;
+}
+
 inline void IOSimpleLockLock(IOSimpleLock *lock)
 {
     if (lock->held)
@@ -113,6 +118,7 @@ inline void IOLockWakeup(IOLock *, void *, bool)
 
 inline void thread_wakeup(event_t)
 {
+    switch_test_may_block("thread_wakeup");
     ++switch_test_wakeups;
 }
 
@@ -198,7 +204,11 @@ inline void nanoseconds_to_absolutetime(uint64_t nanoseconds, uint64_t *out)
     *out = nanoseconds;
 }
 
-class OSObject {};
+class OSObject {
+public:
+    void release()
+    {}
+};
 
 class IOService : public OSObject {};
 
@@ -270,6 +280,11 @@ public:
     {
         return kIOReturnSuccess;
     }
+
+    IOReturn removeEventSource(IOInterruptEventSource *)
+    {
+        return kIOReturnSuccess;
+    }
 };
 
 using thread_call_param_t = void *;
@@ -294,9 +309,11 @@ inline thread_call_t thread_call_allocate_with_options(thread_call_func_t functi
 }
 
 inline uint32_t switch_test_bounds_cancels;
+inline uint32_t switch_test_bounds_cancel_waits;
 
 inline bool thread_call_enter_delayed(thread_call_t call, uint64_t deadline)
 {
+    switch_test_may_block("thread_call_enter_delayed");
     switch_test_bounds = call->fire;
     switch_test_bounds_at = deadline;
     return false;
@@ -304,13 +321,29 @@ inline bool thread_call_enter_delayed(thread_call_t call, uint64_t deadline)
 
 inline bool thread_call_cancel(thread_call_t)
 {
+    switch_test_may_block("thread_call_cancel");
     ++switch_test_bounds_cancels;
     switch_test_bounds_at = 0;
     return true;
 }
 
+inline bool thread_call_cancel_wait(thread_call_t)
+{
+    switch_test_may_block("thread_call_cancel_wait");
+    ++switch_test_bounds_cancel_waits;
+    switch_test_bounds_at = 0;
+    return true;
+}
+
+inline void thread_call_free(thread_call_t call)
+{
+    switch_test_may_block("thread_call_free");
+    delete call;
+}
+
 inline bool thread_call_enter(thread_call_t call)
 {
+    switch_test_may_block("thread_call_enter");
     ++call->entered;
     return false;
 }

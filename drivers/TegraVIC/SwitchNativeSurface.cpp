@@ -129,6 +129,8 @@ int invalidate(SwitchNativeSurface *native, switch_gpu_backing *logical, switch_
 int beginPrepare(SwitchNativeSurface *native, bool avoid)
 {
     IOLock *lock = switch_native_surface_prepare_lock();
+    if (!lock)
+        return -12;
     IOLockLock(lock);
     while (native->preparing && !avoid)
         IOLockSleep(lock, native, THREAD_UNINT);
@@ -142,6 +144,8 @@ int beginPrepare(SwitchNativeSurface *native, bool avoid)
 void endPrepare(SwitchNativeSurface *native)
 {
     IOLock *lock = switch_native_surface_prepare_lock();
+    if (!lock)
+        return;
     IOLockLock(lock);
     native->preparing = false;
     IOLockWakeup(lock, native, false);
@@ -311,6 +315,8 @@ static void fill(SwitchNativeSurface *object, Fields &fields)
 static bool claimPrepare(SwitchNativeSurface *native)
 {
     IOLock *lock = switch_native_surface_prepare_lock();
+    if (!lock)
+        return false;
     IOLockLock(lock);
     const bool claimed = !native->preparing;
     native->preparing = true;
@@ -766,11 +772,15 @@ extern "C" int switch_native_surface_gpu_admission(OSObject *object, uint32_t ac
         result = logical ? SWITCH_GPU_BACKING_STALE : -12;
     if (!result) {
         IOLock *lock = switch_native_surface_prepare_lock();
-        IOLockLock(lock);
-        const bool write =
-            (access & kWrite) || (active(native) && !__atomic_load_n(&native->pitchValid, __ATOMIC_ACQUIRE));
-        result = native->preparing ? 0 : switch_gpu_backing_conversion_ready(logical, write ? kWrite : kRead);
-        IOLockUnlock(lock);
+        if (!lock) {
+            result = -12;
+        } else {
+            IOLockLock(lock);
+            const bool write =
+                (access & kWrite) || (active(native) && !__atomic_load_n(&native->pitchValid, __ATOMIC_ACQUIRE));
+            result = native->preparing ? 0 : switch_gpu_backing_conversion_ready(logical, write ? kWrite : kRead);
+            IOLockUnlock(lock);
+        }
     }
     if (logical)
         switch_gpu_backing_release(logical);

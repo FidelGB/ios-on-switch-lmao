@@ -22,6 +22,7 @@ struct Host1xFlipState {
 static Host1xFlipState host1xFlip;
 static inline uint32_t host1xFlipsLatched = 0;
 static inline struct sysctl_oid host1xFlipOid = {}, host1xFlipsOid = {};
+static inline bool host1xFlipRegistered = false;
 static constexpr uint32_t kHost1xFlipChannel = TEGRA_HOST1X_CHANNEL_DISPLAY;
 
 static bool host1xFlipBusy()
@@ -56,7 +57,7 @@ static int host1xFlipsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req
 
 static void host1xFlipRegister()
 {
-    if (host1xFlipOid.oid_name)
+    if (host1xFlipRegistered)
         return;
     switch_sysctl_oid(&host1xFlipOid, &sysctl__debug_children, "switch_display_host1x_flip",
                       static_cast<int>(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED),
@@ -68,6 +69,7 @@ static void host1xFlipRegister()
                       static_cast<int>(CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED), host1xFlipsSysctl, "I",
                       "window A flips since boot that host1x wrote and window A latched as written");
     sysctl_register_oid(&host1xFlipsOid);
+    host1xFlipRegistered = true;
 }
 
 template <typename Body> void host1xFlipOnLoop(Body body)
@@ -430,6 +432,16 @@ void host1xFlipAbort(const char *reason)
     Host1xFlipIo io{this};
     host1xFlip.run.abort(io, reason);
 }
+
+void host1xFlipCleanup()
+{
+    host1xFlipAbort("the display stopped");
+    if (host1xFlipRegistered) {
+        sysctl_unregister_oid(&host1xFlipOid);
+        sysctl_unregister_oid(&host1xFlipsOid);
+        host1xFlipRegistered = false;
+    }
+}
 #else
 static bool host1xFlipBusy()
 {
@@ -443,5 +455,8 @@ void host1xFlipFrameEnd()
 {}
 
 void host1xFlipAbort(const char *)
+{}
+
+void host1xFlipCleanup()
 {}
 #endif

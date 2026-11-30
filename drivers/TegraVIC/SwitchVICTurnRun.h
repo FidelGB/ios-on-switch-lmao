@@ -7,7 +7,7 @@
 #include <stdint.h>
 #include "TegraVIC.h"
 
-#if TEGRA_VIC_STATS
+#if TEGRA_VIC_PROBES
 #include <IOKit/IOUserClient.h>
 #include "TegraVICRequest.h"
 #include "TegraVICSurface.h"

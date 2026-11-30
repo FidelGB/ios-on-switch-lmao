@@ -35,7 +35,9 @@ bool retryable(int error)
 
 void fenced(void *context, int status)
 {
-    static_cast<SwitchExternalScreen *>(context)->gpuComplete(status);
+    auto *screen = static_cast<SwitchExternalScreen *>(context);
+    screen->gpuComplete(status);
+    screen->release();
 }
 }  // namespace
 
@@ -106,17 +108,21 @@ void SwitchExternalScreen::fenceFrame()
             return;
         }
         if (media && count <= SWITCH_HOST1X_TOKEN_FENCE_MAX) {
+            retain();
             const int result = switch_host1x_token_fence(fenceTokens, count, fenced, this);
             if (!result)
                 return;
+            release();
             if (result != -16 && result != -22) {
                 failFence(result);
                 return;
             }
         }
+        retain();
         const int result = switch_gpu_bridge_fence(fenceTokens, count, fenced, this);
         if (!result)
             return;
+        release();
         if (result != -16) {
             failFence(result);
             return;
@@ -133,7 +139,7 @@ void SwitchExternalScreen::fenceWork()
         return;
     if (fenceConverts) {
         if (const int error = runConversions()) {
-            if (!retryable(error) && unshownErrors++ < 8u)
+            if (!retryable(error) && __atomic_fetch_add(&unshownErrors, 1u, __ATOMIC_ACQ_REL) < 8u)
                 IOLog("SwitchDisplayPort: VIC refused a layer's conversion (%d); the swap is not shown\n", error);
             gpuComplete(error);
             return;
@@ -145,9 +151,11 @@ void SwitchExternalScreen::fenceWork()
             return;
         }
         if (media && count <= SWITCH_HOST1X_TOKEN_FENCE_MAX) {
+            retain();
             const int result = switch_host1x_token_fence(fenceTokens, count, fenced, this);
             if (!result)
                 return;
+            release();
             if (result != -16 && result != -22) {
                 gpuComplete(result);
                 return;
@@ -158,7 +166,11 @@ void SwitchExternalScreen::fenceWork()
     for (;;) {
         if (__atomic_load_n(&fenceStopping, __ATOMIC_ACQUIRE))
             return;
+        retain();
         error = switch_gpu_bridge_fence(fenceTokens, fenceCount, fenced, this);
+        if (!error)
+            return;
+        release();
         if (error != -16)
             break;
         error = switch_gpu_bridge_wait_room();
@@ -171,8 +183,14 @@ void SwitchExternalScreen::fenceWork()
 
 void SwitchExternalScreen::gpuComplete(int status)
 {
-    __atomic_store_n(&gpuStatus, status, __ATOMIC_RELEASE);
-    completion->interruptOccurred(nullptr, nullptr, 0);
+    if (!callbackLock)
+        return;
+    IOLockLock(callbackLock);
+    if (!__atomic_load_n(&fenceStopping, __ATOMIC_ACQUIRE) && completion) {
+        __atomic_store_n(&gpuStatus, status, __ATOMIC_RELEASE);
+        completion->interruptOccurred(nullptr, nullptr, 0);
+    }
+    IOLockUnlock(callbackLock);
 }
 
 void SwitchExternalScreen::completionFired(OSObject *owner, IOInterruptEventSource *, int)
@@ -350,9 +368,9 @@ void SwitchExternalScreen::noteShape(uint32_t updated, const native_planes::Laye
 // surface has no record, otherwise the error mapping or converting it.
 void SwitchExternalScreen::noteUnshown(unsigned layer, int why)
 {
-    if (unshownErrors >= 8u)
+    if (__atomic_load_n(&unshownErrors, __ATOMIC_ACQUIRE) >= 8u ||
+        __atomic_fetch_add(&unshownErrors, 1u, __ATOMIC_ACQ_REL) >= 8u)
         return;
-    ++unshownErrors;
     if (why == -2) {
         IOLog("SwitchDisplayPort: swap not shown: layer %u's inherited surface has no record\n", layer);
         return;

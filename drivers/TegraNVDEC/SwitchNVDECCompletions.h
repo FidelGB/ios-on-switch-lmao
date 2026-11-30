@@ -16,6 +16,10 @@ struct SwitchNVDECCompletionPort {
     void (*refer)(OSAsyncReference64 reference, mach_port_t port, task_t task);
 };
 
+bool switch_nvdec_completions_start();
+void switch_nvdec_completions_drain();
+void switch_nvdec_completions_stop();
+
 SwitchNVDECCompletions *switch_nvdec_completions_create(const SwitchNVDECCompletionPort &port);
 void switch_nvdec_completions_release(SwitchNVDECCompletions *completions);  // the connection's reference
 // The registered port. It keeps one send right, the last registration's: a replaced port's right is released, and so

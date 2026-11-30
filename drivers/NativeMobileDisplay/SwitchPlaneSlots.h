@@ -261,6 +261,7 @@ void planeDropSlot(unsigned k)
         planeForgets.publish(k, 0);
     if (slot.iova) {
         probeDomain.unmap(slot.iova, static_cast<uint32_t>((slot.high - slot.low) / 4096));
+        cleanDomainGranules();
         planeSpace.release(slot.iova, slot.high - slot.low);
         if (slot.layout)
             tegra_gm20b_surface_unhold(slot.layout);
@@ -272,7 +273,6 @@ void planeDropSlot(unsigned k)
             switch_native_scanout_deliver(slot.native);
             switch_native_scanout_release(slot.native);
         }
-        cleanDomainGranules();
     }
     OSSafeReleaseNULL(slot.surface);
     auto *storage = slot.native;

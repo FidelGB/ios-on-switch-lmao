@@ -22,8 +22,10 @@ std::vector<uint32_t> publishedWords;
 uint32_t arena[SWITCH_HOST1X_ARENA_WORDS], reservedWords, submittedSyncpt, submittedThreshold;
 uint32_t arenaShort, arenaWaits, reservedCapacity;
 uint32_t begins, aborts, commits, retained, bridges, released, roomWaits, submits, powerUses, powerDones;
+uint32_t waitsReleased, waitsAborted, eventsBinds, semanticsBinds;
+uint64_t lastSemanticsPhysical;
 int bridgeError, bridgeFailed, submitError, retainError, statusError, powerError, semanticResult = 1, batchSettled = 1;
-switch_gpu_event_waits *preparedBatch;
+switch_gpu_event_waits *preparedBatch, *borrowedEventsBatch;
 std::vector<switch_host1x_fence *> fences;
 std::vector<uint32_t> fenceBounds, watchedBounds;
 std::map<std::pair<uint32_t, uint64_t>, int> producerPhysical;  // by engine and value; absent: ran
@@ -42,7 +44,7 @@ volatile uint64_t *changeGeneration;
 // engine, in order, and an idle gate whose power-on proof moves the syncpoint by two as V2 does.
 uint32_t hardware;
 std::vector<std::string> engineSteps;
-bool engineBoots = true;
+bool engineBoots = true, powerHeld = false;
 IOLock *powerLock;
 
 struct TestGatePlatform {
@@ -70,6 +72,12 @@ struct TestGatePlatform {
     {}
 
     void arm(uint32_t)
+    {}
+
+    void cancel()
+    {}
+
+    void stop()
     {}
 
     uint64_t nowUs()
@@ -455,9 +463,24 @@ IOLock *switch_vic_power_lock()
     return powerLock;
 }
 
+bool switch_vic_power_hold()
+{
+    EXPECT_FALSE(powerHeld);
+    EXPECT_FALSE(powerLock->locked);
+    powerHeld = true;
+    return true;
+}
+
+void switch_vic_power_release()
+{
+    EXPECT_TRUE(powerHeld);
+    EXPECT_FALSE(powerLock->locked);
+    powerHeld = false;
+}
+
 bool switch_vic_engine_powered()
 {
-    EXPECT_TRUE(powerLock->locked);
+    EXPECT_TRUE(powerHeld);
     return true;
 }
 
@@ -470,14 +493,15 @@ std::string falconError;  // what the engine's error line took since its boot
 
 bool switch_vic_engine_falcon_failed(char *text, size_t size)
 {
-    EXPECT_TRUE(powerLock->locked);
+    EXPECT_TRUE(powerHeld);
     snprintf(text, size, "%s", falconError.c_str());
     return !falconError.empty();
 }
 
 bool switch_vic_engine_reset(bool *drained)
 {
-    EXPECT_TRUE(powerLock->locked);
+    EXPECT_TRUE(powerHeld);
+    EXPECT_FALSE(powerLock->locked);
     *drained = true;
     engineSteps.emplace_back("reset");
     return true;
@@ -485,7 +509,8 @@ bool switch_vic_engine_reset(bool *drained)
 
 bool switch_vic_engine_boot()
 {
-    EXPECT_TRUE(powerLock->locked);
+    EXPECT_TRUE(powerHeld);
+    EXPECT_FALSE(powerLock->locked);
     engineSteps.emplace_back("boot");
     if (engineBoots)
         hardware += 2;
@@ -494,6 +519,7 @@ bool switch_vic_engine_boot()
 
 const char *switch_vic_engine_wedge()
 {
+    EXPECT_TRUE(powerLock->locked);
     engineSteps.emplace_back("wedge");
     return "falcon did not answer";
 }
@@ -511,6 +537,7 @@ bool switch_vic_semantics_pending()
 int switch_vic_semantics_bind(switch_gpu_event_waits *, const switch_gpu_backing_token *, uint32_t,
                               SwitchVICSemantic **out)
 {
+    ++semanticsBinds;
     *out = nullptr;
     return 0;
 }
@@ -518,12 +545,14 @@ int switch_vic_semantics_bind(switch_gpu_event_waits *, const switch_gpu_backing
 void switch_vic_semantics_commit(SwitchVICSemantic *)
 {}
 
-void switch_vic_semantics_physical(uint64_t)
-{}
-
-switch_gpu_event_waits *switch_vic_events_batch(SwitchVICEvents *)
+void switch_vic_semantics_physical(uint64_t completed)
 {
-    return nullptr;
+    lastSemanticsPhysical = completed;
+}
+
+switch_gpu_event_waits *switch_vic_events_batch(SwitchVICEvents *events)
+{
+    return events ? borrowedEventsBatch : nullptr;
 }
 
 uint32_t switch_vic_events_tokens(SwitchVICEvents *, const switch_gpu_backing_token **out)
@@ -534,6 +563,7 @@ uint32_t switch_vic_events_tokens(SwitchVICEvents *, const switch_gpu_backing_to
 
 int switch_vic_events_bind(SwitchVICEvents *, const switch_gpu_backing_token *)
 {
+    ++eventsBinds;
     return 0;
 }
 
@@ -544,14 +574,27 @@ extern "C" {
 void switch_gpu_event_waits_retain(switch_gpu_event_waits *)
 {}
 
-void switch_gpu_event_waits_release(switch_gpu_event_waits **)
-{}
+void switch_gpu_event_waits_release(switch_gpu_event_waits **batch)
+{
+    if (batch && *batch) {
+        ++waitsReleased;
+        *batch = nullptr;
+    }
+}
 
-void switch_gpu_event_waits_abort(switch_gpu_event_waits **)
-{}
+void switch_gpu_event_waits_abort(switch_gpu_event_waits **batch)
+{
+    if (batch && *batch) {
+        ++waitsAborted;
+        *batch = nullptr;
+    }
+}
 
-void switch_gpu_event_waits_commit(switch_gpu_event_waits **)
-{}
+void switch_gpu_event_waits_commit(switch_gpu_event_waits **batch)
+{
+    if (batch)
+        *batch = nullptr;
+}
 
 int switch_gpu_event_waits_cached_status(const switch_gpu_event_waits *)
 {
@@ -595,10 +638,13 @@ protected:
     void SetUp() override
     {
         begins = aborts = commits = retained = bridges = released = roomWaits = submits = powerUses = powerDones = 0;
+        waitsReleased = waitsAborted = eventsBinds = semanticsBinds = 0;
+        lastSemanticsPhysical = 0;
         reservedWords = submittedSyncpt = submittedThreshold = arenaShort = arenaWaits = reservedCapacity = 0;
         bridgeError = bridgeFailed = submitError = retainError = statusError = powerError = 0;
         semanticResult = batchSettled = 1;
-        preparedBatch = nullptr;
+        preparedBatch = borrowedEventsBatch = nullptr;
+        switch_test_on_sleep = nullptr;
         fences.clear();
         fenceBounds.clear();
         watchedBounds.clear();
@@ -614,11 +660,13 @@ protected:
         nextTestSequence += 4096;
         gQueue.submitted = gQueue.completed = nextTestSequence;
         gCompleted = nextTestSequence;
-        gFailed = gSuspended = gCancelling = gRecovered = gRecoveredReady = false;
+        gFailed = gSuspended = gSuspending = gCancelling = gRecovered = gRecoveredReady = false;
+        gSuspendWaiters = 0;
         hardware = static_cast<uint32_t>(nextTestSequence);
         engineSteps.clear();
         switch_test_log().clear();
         engineBoots = true;
+        powerHeld = false;
         testGate = nullptr;
         powerLock = IOLockAlloc();
         ASSERT_TRUE(switch_vic_cancel_start(161));
@@ -649,6 +697,22 @@ protected:
         }
         EXPECT_EQ(bridges, released);
         EXPECT_EQ(reservedWords, 0u) << "every reservation submitted or cancelled";
+        EXPECT_FALSE(powerHeld);
+        switch_test_on_sleep = nullptr;
+        if (gDoneWorker) {
+            thread_call_free(gDoneWorker);
+            gDoneWorker = nullptr;
+        }
+        if (gDoneDrainLock) {
+            IOLockFree(gDoneDrainLock);
+            gDoneDrainLock = nullptr;
+        }
+        if (gDoneLock) {
+            IOSimpleLockFree(gDoneLock);
+            gDoneLock = nullptr;
+        }
+        gDoneHead = gDoneTail = gDoneCount = gDoneDrainWaiters = 0;
+        gDoneRunning = false;
         IOLockFree(gLock);
         gLock = nullptr;
         switch_test_queue_lock = nullptr;
@@ -1612,4 +1676,78 @@ TEST_F(SwitchVICJobsTest, StagedSubmitUsesReservedConfigSlotDirectlyAndReleasesO
     interrupt(0);
     EXPECT_EQ(gQueue.count, 0u);
     EXPECT_EQ(gConfigBusy, 0u);
+}
+
+TEST_F(SwitchVICJobsTest, CompletionOffloadsToDoneWorkerWithoutTakingQueueLockOnHost1xLoop)
+{
+    gDoneLock = IOSimpleLockAlloc();
+    gDoneDrainLock = IOLockAlloc();
+    gDoneWorker =
+        thread_call_allocate_with_options(doneWorkerRun, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+    ASSERT_NE(gDoneWorker, nullptr);
+
+    int heardStatus = 1;
+    const auto heard = [](void *ctx, int status) { *static_cast<int *>(ctx) = status; };
+    ASSERT_EQ(submit(1, nullptr, heard, &heardStatus), 0);
+
+    // Pre-locking gLock proves interrupt(0) -> Retirement::ended does not touch gLock on Host1x's work loop.
+    IOLockLock(gLock);
+    interrupt(0);
+    IOLockUnlock(gLock);
+    EXPECT_EQ(heardStatus, 1);
+    EXPECT_EQ(gDoneCount, 1u);
+    EXPECT_EQ(gDoneWorker->entered, 1u);
+    EXPECT_EQ(gQueue.count, 1u);
+
+    gDoneWorker->entered = 0;
+    gDoneWorker->fire(gDoneWorker->param, nullptr);
+    EXPECT_EQ(heardStatus, 0);
+    EXPECT_EQ(gDoneCount, 0u);
+    EXPECT_EQ(gQueue.count, 0u);
+    switch_vic_jobs_drain_completions();
+}
+
+TEST_F(SwitchVICJobsTest, SuspendParksAndReleasesSubmitterPowerUseBeforeSleeping)
+{
+    ASSERT_TRUE(switch_vic_jobs_park(true));
+    EXPECT_TRUE(gSuspended);
+    EXPECT_TRUE(gSuspending);
+
+    const uint64_t base = gQueue.submitted;
+    bool sleptOnSuspending = false;
+    switch_test_on_sleep = [&](void *event) {
+        ASSERT_EQ(event, &gSuspending);
+        sleptOnSuspending = true;
+        EXPECT_EQ(powerUses, powerDones) << "submitter must drop SwitchVICPowerUse before sleeping on suspend";
+        switch_vic_jobs_unsuspend();
+        switch_vic_jobs_resume(true, static_cast<uint32_t>(base) + 2);
+    };
+
+    ASSERT_EQ(submit(), 0);
+    EXPECT_TRUE(sleptOnSuspending);
+    EXPECT_EQ(powerUses, 2u);
+    EXPECT_EQ(powerDones, 2u);
+    EXPECT_EQ(gQueue.submitted, base + 3);
+}
+
+TEST_F(SwitchVICJobsTest, SubmitFailureReleasesBorrowedEventsBatchWithoutAbortOrBindingSignals)
+{
+    auto *fakeEvents = reinterpret_cast<SwitchVICEvents *>(0x1000);
+    borrowedEventsBatch = reinterpret_cast<switch_gpu_event_waits *>(0x2000);
+    submitError = -5;
+
+    const SwitchVICOwnership ownership = {uses, 1, nullptr, 0, nullptr, 0};
+    EXPECT_EQ(switch_vic_submit_checked(jobs, 1, nullptr, ownership, nullptr, nullptr, nullptr, fakeEvents), -5);
+    EXPECT_EQ(waitsAborted, 0u) << "borrowed events->batch must not be aborted on submit failure";
+    EXPECT_EQ(waitsReleased, 1u);
+    EXPECT_EQ(eventsBinds, 0u) << "signals must not be bound before hardware submission succeeds";
+    EXPECT_EQ(semanticsBinds, 0u);
+}
+
+TEST_F(SwitchVICJobsTest, ResumePublishesRebasedCompletedToSemantics)
+{
+    const uint64_t base = gQueue.submitted;
+    ASSERT_TRUE(switch_vic_jobs_park(false));
+    switch_vic_jobs_resume(true, static_cast<uint32_t>(base) + 5);
+    EXPECT_EQ(lastSemanticsPhysical, base + 5);
 }

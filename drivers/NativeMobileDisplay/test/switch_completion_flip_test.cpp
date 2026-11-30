@@ -253,14 +253,16 @@ TEST_F(CompletionFlip, SuspendPutsAWrittenFlipInTheRingAndWithdrawsAnArmedOne)
     EXPECT_EQ(d.ring.front, kSlot + 1);
 }
 
-// quiesceForSuspend reads what SC7 will take as shown (a colour blank swap still waiting for its black too) before
-// planesQuiesce and ring.settle, and retires through it once hwSuspended holds any kick it makes for the resume.
+// SC7 quiesce reads what SC7 will take as shown (a colour blank swap still waiting for its black too) before
+// planesQuiesce and ring.settle, and retires through it once suspendIntMask() marks DC A suspended/unclocked.
 TEST(CompletionFlipSource, SuspendRetiresWhatItsSettlesTakeAsShown)
 {
-    const CodeText quiesce = Block(SourceText("../NativeLegacyDisplay.cpp"), "void quiesceForSuspend()");
-    EXPECT_TRUE(quiesce.before("const uint64_t shown = suspendShownSeq();", "planesQuiesce();"));
-    EXPECT_TRUE(quiesce.before("ring.settle();", "hwSuspended = true;"));
-    EXPECT_TRUE(quiesce.before("hwSuspended = true;", "retireSuspendShown(shown > blank ? shown : blank);"));
+    const std::string src = SourceText("../NativeLegacyDisplay.cpp");
+    const CodeText begin = Block(src, "bool beginQuiesceForSuspend(");
+    const CodeText finish = Block(src, "void finishQuiesceForSuspend(");
+    EXPECT_TRUE(begin.before("const uint64_t shown = suspendShownSeq();", "planesQuiesce();"));
+    EXPECT_TRUE(finish.before("ring.settle();", "suspendIntMask();"));
+    EXPECT_TRUE(finish.before("suspendIntMask();", "retireSuspendShown(retireSeq);"));
 }
 
 // SC7 takes window A's pending flip as shown: its swap completes at the settle, with nothing presented after the
@@ -308,9 +310,9 @@ TEST(CompletionFlipSource, TheDisplayCallsItWhereTheOrderingNeedsIt)
     const CodeText complete = Block(SourceText("../SwitchGpuDoneDisplay.h"), "void gpuComplete(int status)");
     EXPECT_TRUE(
         complete.before("__atomic_store_n(&gpuDonePending, true, __ATOMIC_RELEASE);", "writeCompletionFlip(status);"));
-    EXPECT_TRUE(complete.before("writeCompletionFlip(status);", "gpuDoneSource->interruptOccurred("));
+    EXPECT_TRUE(complete.before("writeCompletionFlip(status);", "source->interruptOccurred("));
     EXPECT_TRUE(Block(display, "void vblankTick()").startsWith("drainVerdicts(); takeCompletionFlip();"));
-    EXPECT_TRUE(Block(display, "void quiesceForSuspend()").startsWith("suspendCompletionFlip();"));
+    EXPECT_TRUE(Block(display, "bool beginQuiesceForSuspend(").startsWith("suspendCompletionFlip();"));
     EXPECT_TRUE(Block(display, "void stopRotation()").startsWith("withdrawCompletionFlip();"));
     EXPECT_FALSE(Block(display, "void settleStopped()").has("flipUnverifiedFromGate"));
     const CodeText check = Block(display, "void checkFlip(bool atFrameEnd)");
@@ -320,8 +322,8 @@ TEST(CompletionFlipSource, TheDisplayCallsItWhereTheOrderingNeedsIt)
     EXPECT_TRUE(Block(display, "bool offerDirect(").has("offerWithCompletionFlip(copy, entry)"));
     EXPECT_TRUE(Block(display, "bool offerGpuCopy(").has("offerWithCompletionFlip(copy, target)"));
     const CodeText vic = Block(SourceText("../SwitchVICScanoutDisplay.h"), "bool offerVicCopy(");
-    EXPECT_TRUE(vic.before("ring.claim(target);", "armCompletionFlip(target);"));
-    EXPECT_TRUE(vic.before("armCompletionFlip(target);", "copySource->interruptOccurred("));
+    EXPECT_TRUE(vic.before("ring.claim(target);", "armCompletionFlip(target)"));
+    EXPECT_TRUE(vic.before("armCompletionFlip(target)", "copySource->interruptOccurred("));
     const std::string start = SourceText("../SwitchScanoutStart.h");
     EXPECT_TRUE(Block(start, "void presentEntry(int i)").startsWith("if (presentedByCompletion(i))"));
     EXPECT_TRUE(Block(SourceText("../SwitchOverlayRegisters.h"), "void planeBlendA(").has("withdrawCompletionFlip();"));

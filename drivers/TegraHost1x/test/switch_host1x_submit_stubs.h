@@ -92,8 +92,12 @@ inline void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *lock, IOInterruptSta
     lock->mutex.unlock();
 }
 
+inline uint32_t switch_test_wakeups;
+
 inline void IOLockWakeup(IOLock *, void *, bool)
-{}
+{
+    ++switch_test_wakeups;
+}
 
 inline int IOLockSleepDeadline(IOLock *, void *, uint64_t, int)
 {
@@ -135,7 +139,11 @@ inline void clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64
     *deadline = uint64_t(interval) * scale;
 }
 
-class OSObject {};
+class OSObject {
+public:
+    void release()
+    {}
+};
 
 class IOService : public OSObject {};
 
@@ -152,6 +160,9 @@ public:
     }
 
     void enable()
+    {}
+
+    void disable()
     {}
 };
 
@@ -175,6 +186,11 @@ public:
     }
 
     IOReturn addEventSource(IOInterruptEventSource *)
+    {
+        return kIOReturnSuccess;
+    }
+
+    IOReturn removeEventSource(IOInterruptEventSource *)
     {
         return kIOReturnSuccess;
     }

@@ -93,7 +93,7 @@ TEST(ExternalOwnership, FrontReadLivesUntilReplacementAndGenerationChangesRefuse
     EXPECT_TRUE(Block(lifecycle, "void SwitchExternalScreen::modeFailed()").has("drainSwapQueue();"));
     const auto select = Block(lifecycle, "IOReturn SwitchExternalScreen::selectOutput(");
     EXPECT_TRUE(select.has("self->publishActiveGeometry();"));
-    EXPECT_TRUE(select.has("if (device != 2) self->drainSwapQueue();"));
+    EXPECT_TRUE(select.has("if (s.device != 2) self->drainSwapQueue();"));
     EXPECT_TRUE(Block(lifecycle, "void SwitchExternalScreen::linkUp(").has("mode.hactive != timing.hactive"));
 
     // Layer records outlive a link drop (a retrain mid-video keeps the inherited UI) and follow drained swaps too.
@@ -105,7 +105,8 @@ TEST(ExternalOwnership, FrontReadLivesUntilReplacementAndGenerationChangesRefuse
     // Unplugged, a drained swap's surfaces are not recorded: detach cleared the records and nothing would release them.
     EXPECT_TRUE(Block(lifecycle, "void SwitchExternalScreen::drainSwapQueue()")
                     .has("if (connected) recordLayers(reinterpret_cast<const uint8_t *>(request));"));
-    EXPECT_TRUE(Block(lifecycle, "void SwitchExternalScreen::linkUp(").has("unshownErrors = 0;"));
+    EXPECT_TRUE(Block(lifecycle, "void SwitchExternalScreen::linkUp(")
+                    .has("__atomic_store_n(&unshownErrors, 0u, __ATOMIC_RELEASE);"));
     EXPECT_TRUE(Block(source, "void SwitchExternalScreen::recordLayers(").has("surface->retain();"));
     EXPECT_TRUE(Block(source, "void SwitchExternalScreen::requestFrame()")
                     .before("(native_planes::wordAt(bytes, swapUpdated) & ~native_planes::wordAt(bytes, swapReady)) & "
@@ -213,7 +214,7 @@ TEST(ExternalOwnership, FrontReadLivesUntilReplacementAndGenerationChangesRefuse
     EXPECT_TRUE(detach.has("setDisplayWidth(0);"));
     EXPECT_TRUE(detach.has("setDisplayHeight(0);"));
     EXPECT_TRUE(Block(lifecycle, "void SwitchExternalScreen::linkUp(").has("dcb->frameInterrupt(true);"));
-    EXPECT_TRUE(select.before("self->device = device;", "self->transport->selectMode(index, device == 2)"));
+    EXPECT_TRUE(select.before("self->device = s.device;", "selection.port->selectMode(selection.index, selection.device == 2)"));
     EXPECT_TRUE(Block(source, "native_planes::Layer SwitchExternalScreen::layerOf(")
                     .has("l.transform = native_planes::wordAt(request, swapTransforms + 4u * layer) & 7u;"));
 
@@ -240,18 +241,25 @@ TEST(ExternalOwnership, FrontReadLivesUntilReplacementAndGenerationChangesRefuse
     EXPECT_FALSE(dcIrq.has("self->fail(\"DCB\""));
 
     const auto selectMode = Block(service, "IOReturn SwitchDisplayPort::selectMode(");
-    EXPECT_TRUE(selectMode.has("gate->runAction("));
-    EXPECT_TRUE(selectMode.has("}, &req);"));
-    EXPECT_FALSE(selectMode.has("this, &req"));
-    EXPECT_TRUE(selectMode.has("commandSleep(&self->trainingEvent, deadline, THREAD_UNINT)"));
-    EXPECT_TRUE(selectMode.has("self->stage == Stage::Running && self->wantedMode == r.index"));
+    EXPECT_TRUE(selectMode.has("loop->runAction("));
+    EXPECT_FALSE(selectMode.has("gate->"));
+    EXPECT_FALSE(selectMode.has("commandSleep("));
+    EXPECT_FALSE(selectMode.has("THREAD_UNINT"));
+    EXPECT_TRUE(selectMode.has("IOLockSleepDeadline(modeWaitLock, &trainingEvent, deadline, THREAD_ABORTSAFE)"));
+    EXPECT_TRUE(selectMode.has("modeWait.succeeded && modeWait.wantedMode == index"));
 
     const auto session = SourceText("../SwitchDPSession.cpp");
-    EXPECT_TRUE(Block(session, "void SwitchDisplayPort::trained()").has("wakeModeWaiters(false);"));
+    EXPECT_TRUE(Block(session, "void SwitchDisplayPort::trained()").has("advanceAttach();"));
+    EXPECT_TRUE(Block(session, "void SwitchDisplayPort::advanceAttach()").has("wakeModeWaiters(false);"));
 
-    const auto teardown = Block(service, "void SwitchDisplayPort::teardownLink()");
-    EXPECT_TRUE(teardown.before("dcb.powerDown();", "sor.powerDown();"));
-    EXPECT_TRUE(teardown.before("dcb.windowsOff();", "dcb.powerDown();"));
+    const auto teardown = Block(session, "void SwitchDisplayPort::beginTeardown(");
+    EXPECT_TRUE(teardown.before("dcSource->disable();", "dcb.maskInterrupts();"));
+    EXPECT_TRUE(teardown.before("dcb.maskInterrupts();", "setDcbClocked(false);"));
+    EXPECT_TRUE(teardown.before("setDcbClocked(false);", "dcb.windowsOff();"));
+    const auto teardownDcb = Block(session, "void SwitchDisplayPort::continueTeardownFromDcb()");
+    EXPECT_TRUE(teardownDcb.before("dcb.powerDownBegin()", "continueTeardownFromSor();"));
+    EXPECT_TRUE(
+        Block(session, "void SwitchDisplayPort::continueTeardownFromSor()").has("sor.powerDownHardwareBegin()"));
     const auto auxTimer = Block(service, "void SwitchDisplayPort::auxTimerFired(");
     EXPECT_FALSE(auxTimer.has("panic("));
     EXPECT_TRUE(auxTimer.has("self->aux.resetAux();"));
@@ -275,7 +283,8 @@ TEST(ExternalOwnership, FrontReadLivesUntilReplacementAndGenerationChangesRefuse
     EXPECT_FALSE(prepare.has("__atomic_thread_fence(__ATOMIC_SEQ_CST);"));
     EXPECT_TRUE(prepare.has("tegra_gm20b_surface_compressed(firstPage)"));
     EXPECT_TRUE(prepare.has("if (heldError == -16) return -16;"));
-    EXPECT_TRUE(Block(lifecycle, "bool SwitchExternalScreen::getRefreshAttributes(").has("if (!refreshPeriod)"));
+    EXPECT_TRUE(Block(lifecycle, "bool SwitchExternalScreen::getRefreshAttributes(").has("readRefresh(period, ticks);"));
+    EXPECT_TRUE(Block(lifecycle, "bool SwitchExternalScreen::getRefreshAttributes(").has("if (!period)"));
     EXPECT_TRUE(publish.before("native_legacy_set_display_refresh_properties(this)",
                                "IOMobileFramebufferLegacy::hotPlugNotify(1);"));
 }
@@ -312,6 +321,8 @@ TEST(DisplayPortSleep, NoAttachIntoSc7OrHaltAndTheWakeAppliesThePublishedLanes)
     const auto source = stripComments(SourceText("../SwitchDisplayPort.cpp"));
     const auto apply = Block(source, "void applyAltMode(thread_call_param_t, thread_call_param_t)");
     EXPECT_TRUE(apply.startsWith("if (stopped()) return;"));
+    EXPECT_TRUE(apply.has("SwitchDisplayPort *service = retainService();"));
+    EXPECT_TRUE(apply.has("service->release();"));
     EXPECT_TRUE(apply.between("runAction(", "setAltLanes(")
                     .startsWith("[](OSObject *owner, void *, void *, void *, "
                                 "void *) -> IOReturn { if (stopped()) return "
@@ -319,14 +330,18 @@ TEST(DisplayPortSleep, NoAttachIntoSc7OrHaltAndTheWakeAppliesThePublishedLanes)
     EXPECT_TRUE(Block(source, "bool stopped()")
                     .has("return __atomic_load_n(&gShuttingDown, __ATOMIC_SEQ_CST) || __atomic_load_n(&gSuspended, "
                          "__ATOMIC_SEQ_CST);"));
-    EXPECT_TRUE(Block(source, "extern \"C\" int switch_displayport_start(void)")
-                    .endsWith("__atomic_store_n(&gService, service, __ATOMIC_SEQ_CST); return 0;"));
+    const auto start = Block(source, "extern \"C\" int switch_displayport_start(void)");
+    EXPECT_TRUE(start.before("IOLockLock(startLock);", "__atomic_store_n(&gService, service, __ATOMIC_SEQ_CST);"));
+    EXPECT_TRUE(start.has("IOSimpleLockLockDisableInterrupt(serviceLock)"));
     const auto sleeping = Block(source, "void setSleeping(bool entering)");
-    EXPECT_TRUE(sleeping.startsWith("SwitchDisplayPort *service = __atomic_load_n(&gService, __ATOMIC_SEQ_CST);"));
-    EXPECT_TRUE(sleeping.before("if (entering == nullptr && __atomic_load_n(&gShuttingDown, __ATOMIC_SEQ_CST)) return "
+    EXPECT_TRUE(sleeping.startsWith("SwitchDisplayPort *service = retainService();"));
+    EXPECT_TRUE(sleeping.before("if (!a->entering && __atomic_load_n(&gShuttingDown, __ATOMIC_SEQ_CST)) return "
                                 "kIOReturnSuccess;",
-                                "->systemSleep(entering != nullptr);"));
-    EXPECT_TRUE(Block(source, "extern \"C\" void switch_displayport_alt_mode(").has("THREAD_CALL_OPTIONS_ONCE),"));
+                                "->beginSleep(a->entering);"));
+    EXPECT_TRUE(sleeping.has("service->waitForOff(kSleepWaitMs);"));
+    EXPECT_TRUE(sleeping.has("service->release();"));
+    EXPECT_TRUE(Block(source, "thread_call_t ensureApplyCall()").has("THREAD_CALL_OPTIONS_ONCE);"));
+    EXPECT_TRUE(Block(source, "thread_call_t ensureApplyCall()").has("__atomic_compare_exchange_n(&gApply,"));
 
     const auto suspend = Block(source, "extern \"C\" void switch_displayport_suspend(void)");
     EXPECT_TRUE(suspend.startsWith("if (!__atomic_exchange_n(&gSuspended, true, __ATOMIC_SEQ_CST) && publishedLanes()) "
@@ -335,7 +350,69 @@ TEST(DisplayPortSleep, NoAttachIntoSc7OrHaltAndTheWakeAppliesThePublishedLanes)
     EXPECT_TRUE(resume.startsWith("const bool wasSuspended = __atomic_exchange_n(&gSuspended, false, "
                                   "__ATOMIC_SEQ_CST); setSleeping(false);"));
     EXPECT_TRUE(resume.has("if (wasSuspended) switch_thermal_dock_changed();"));
-    EXPECT_TRUE(resume.endsWith("thread_call_enter(__atomic_load_n(&gApply, __ATOMIC_ACQUIRE));"));
-    EXPECT_TRUE(Block(source, "extern \"C\" void switch_displayport_shutdown(void)")
-                    .before("__atomic_store_n(&gShuttingDown, true, __ATOMIC_SEQ_CST);", "setSleeping(true);"));
+    EXPECT_TRUE(resume.endsWith("thread_call_enter(apply);"));
+    const auto shutdown = Block(source, "extern \"C\" void switch_displayport_shutdown(void)");
+    EXPECT_TRUE(shutdown.before("__atomic_store_n(&gShuttingDown, true, __ATOMIC_SEQ_CST);",
+                                "thread_call_cancel_wait(apply);"));
+    EXPECT_TRUE(shutdown.before("thread_call_cancel_wait(apply);", "setSleeping(true);"));
+}
+
+TEST(DisplayPortAudit, RetainedCallbacksClearedSingletonAndRaceFreeIrqAndTeardown)
+{
+    const auto service = stripComments(SourceText("../SwitchDisplayPort.cpp"));
+    const auto header = SourceText("../SwitchDisplayPortService.h");
+    const auto present = SourceText("../SwitchExternalPresent.cpp");
+    const auto screen = SourceText("../SwitchExternalScreen.cpp");
+    const auto dcb = SourceText("../TegraDisplayB.cpp");
+    const auto sor = SourceText("../TegraSor1.cpp");
+    const auto pdAlt = SourceText("../SwitchPDAltMode.cpp");
+
+    // Finding 1.1: retained GPU/Host1x/ready callbacks + cleared gService singleton.
+    EXPECT_TRUE(Block(present, "void SwitchExternalScreen::fenceFrame()")
+                    .before("retain();", "switch_host1x_token_fence("));
+    EXPECT_TRUE(Block(present, "void SwitchExternalScreen::fenceFrame()")
+                    .before("retain();", "switch_gpu_bridge_fence("));
+    EXPECT_TRUE(Block(present, "void fenced(void *context, int status)").has("screen->release();"));
+    EXPECT_TRUE(Block(screen, "void SwitchExternalScreen::retryWhenReady()")
+                    .before("retain();", "switch_gpu_ready_observe("));
+    EXPECT_TRUE(Block(screen, "void SwitchExternalScreen::readyComplete(void *context, int)").has("->release();"));
+    EXPECT_TRUE(Block(screen, "void SwitchExternalScreen::stop(IOService *provider)")
+                    .has("switch_gpu_ready_cancel(&self->ready);"));
+    EXPECT_TRUE(Block(screen, "void SwitchExternalScreen::free()").has("switch_gpu_ready_cancel(&ready);"));
+    EXPECT_TRUE(Block(service, "void SwitchDisplayPort::stop(IOService *provider)").has("clearService(this);"));
+    EXPECT_TRUE(Block(service, "void SwitchDisplayPort::free()").has("clearService(this);"));
+    EXPECT_TRUE(Block(service, "extern \"C\" bool switch_displayport_gpu_complete(void *display, int status)")
+                    .has("retainService();"));
+    EXPECT_TRUE(Block(service, "extern \"C\" bool switch_displayport_audio_format(").has("retainService();"));
+    EXPECT_TRUE(Block(service, "extern \"C\" void switch_displayport_audio_enable(").has("retainService();"));
+    EXPECT_TRUE(Block(service, "extern \"C\" void switch_displayport_audio_presence(").has("retainService();"));
+    EXPECT_TRUE(Block(service, "extern \"C\" bool switch_displayport_audio_prepare_presence(").has("retainService();"));
+
+    // Finding 1.2 & 1.3: no IOCommandGate/commandSleep, async LDO8 I2C5, async EMC worker, bounded fast-poll SOR steps.
+    EXPECT_EQ(header.find("IOCommandGate"), std::string::npos);
+    EXPECT_EQ(service.find("commandSleep"), std::string::npos);
+    EXPECT_TRUE(Block(service, "bool SwitchDisplayPort::startLdo8Write(").has("tegra_i2c_write_async("));
+    EXPECT_TRUE(dcb.find("THREAD_CALL_OPTIONS_ONCE") != std::string::npos);
+    EXPECT_EQ(switch_ios::test::Count(sor, "switch_mmio_wait32("), 1u);
+    EXPECT_TRUE(Block(sor, "TegraSor1::PollStatus TegraSor1::pollBits(")
+                    .has("switch_mmio_wait32(base, word * 4u, mask, value, kFastPollUs)"));
+
+    // Finding 1.4 & 1.6: dcFilter spinlock + dcbClocked + dcFeSeq seqlock + refreshSeq seqlock.
+    const auto filter = Block(service, "bool SwitchDisplayPort::dcFilter(");
+    EXPECT_TRUE(filter.before("IOSimpleLockLockDisableInterrupt(lock)", "dcbClocked"));
+    EXPECT_TRUE(filter.before("self->dcb.takeInterrupt()", "IOSimpleLockUnlockEnableInterrupt(lock, state)"));
+    EXPECT_TRUE(filter.has("dcFeSeq"));
+    EXPECT_TRUE(Block(service, "void SwitchDisplayPort::dcInterrupt(").has("dcFeSeq"));
+    EXPECT_TRUE(Block(screen, "void SwitchExternalScreen::publishRefresh(").has("refreshSeq"));
+    EXPECT_TRUE(Block(screen, "void SwitchExternalScreen::readRefresh(").has("refreshSeq"));
+
+    // Finding 1.7: platformNub unwind, SMMU detach, DMA free, async SwitchPDAltMode + stop().
+    EXPECT_TRUE(Block(screen, "void SwitchExternalScreen::detachSmmu()").has("tegra_smmu_detach("));
+    EXPECT_TRUE(Block(screen, "void SwitchExternalScreen::free()").has("switch_dma_free(&tables);"));
+    EXPECT_TRUE(Block(screen, "void SwitchExternalScreen::releaseEventSources()")
+                    .before("readySource->disable();", "loop->removeEventSource(readySource);"));
+    EXPECT_TRUE(Block(screen, "void SwitchExternalScreen::releaseEventSources()")
+                    .before("completion->disable();", "loop->removeEventSource(completion);"));
+    EXPECT_TRUE(pdAlt.find("tegra_i2c_submit_async(") != std::string::npos);
+    EXPECT_TRUE(pdAlt.find("void switch_pd_alt_stop()") != std::string::npos);
 }

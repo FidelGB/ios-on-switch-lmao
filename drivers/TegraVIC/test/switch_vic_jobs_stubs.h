@@ -4,16 +4,24 @@
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <string>
 #include <vector>
 #include <new>
 #include <stdexcept>
 
 inline bool switch_test_queue_locked = false;
+inline std::function<void(void *event)> switch_test_on_sleep;
 
 struct IOLock {
     bool locked = false;
 };
+
+struct IOSimpleLock {
+    bool locked = false;
+};
+
+using IOInterruptState = bool;
 
 inline IOLock *switch_test_queue_lock = nullptr;
 
@@ -43,8 +51,37 @@ inline void IOLockUnlock(IOLock *lock)
         switch_test_queue_locked = false;
 }
 
-inline void IOLockSleep(IOLock *, void *, int)
+inline IOSimpleLock *IOSimpleLockAlloc()
 {
+    return new IOSimpleLock;
+}
+
+inline void IOSimpleLockFree(IOSimpleLock *lock)
+{
+    delete lock;
+}
+
+inline IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *lock)
+{
+    EXPECT_FALSE(lock->locked);
+    lock->locked = true;
+    return true;
+}
+
+inline void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *lock, IOInterruptState)
+{
+    EXPECT_TRUE(lock->locked);
+    lock->locked = false;
+}
+
+inline void IOLockSleep(IOLock *lock, void *event, int)
+{
+    if (switch_test_on_sleep) {
+        IOLockUnlock(lock);
+        switch_test_on_sleep(event);
+        IOLockLock(lock);
+        return;
+    }
     throw std::runtime_error("unexpected CPU sleep");
 }
 
@@ -115,6 +152,16 @@ inline bool thread_call_enter(thread_call_t call)
 {
     ++call->entered;
     return true;
+}
+
+inline bool thread_call_cancel_wait(thread_call_t)
+{
+    return true;
+}
+
+inline void thread_call_free(thread_call_t call)
+{
+    delete call;
 }
 
 inline std::vector<std::string> &switch_test_log()

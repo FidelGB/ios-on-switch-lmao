@@ -13,10 +13,126 @@
 
 using IOReturn = int;
 using IOOptionBits = uint32_t;
+using IOInterruptState = int;
 constexpr IOReturn kIOReturnSuccess = 0;
 constexpr uint32_t kMicrosecondScale = 1000;
 constexpr uint32_t kIOTimerEventSourceOptionsPriorityKernel = 0;
 constexpr uint32_t kIOTimeOptionsWithLeeway = 1;
+constexpr int THREAD_UNINT = 0;
+
+struct IOLock {
+    bool held = false;
+};
+
+inline IOLock *IOLockAlloc()
+{
+    return new IOLock;
+}
+
+inline void IOLockFree(IOLock *lock)
+{
+    delete lock;
+}
+
+inline void IOLockLock(IOLock *lock)
+{
+    lock->held = true;
+}
+
+inline void IOLockUnlock(IOLock *lock)
+{
+    lock->held = false;
+}
+
+inline int IOLockSleep(IOLock *, void *, int)
+{
+    return 0;
+}
+
+inline void IOLockWakeup(IOLock *, void *, bool)
+{}
+
+struct IOSimpleLock {
+    bool held = false;
+};
+
+inline IOSimpleLock *IOSimpleLockAlloc()
+{
+    return new IOSimpleLock;
+}
+
+inline void IOSimpleLockFree(IOSimpleLock *lock)
+{
+    delete lock;
+}
+
+inline IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *lock)
+{
+    lock->held = true;
+    return 1;
+}
+
+inline void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *lock, IOInterruptState)
+{
+    lock->held = false;
+}
+
+using thread_call_param_t = void *;
+using thread_call_func_t = void (*)(thread_call_param_t, thread_call_param_t);
+constexpr int THREAD_CALL_PRIORITY_KERNEL = 0;
+constexpr int THREAD_CALL_OPTIONS_ONCE = 1;
+
+struct ThreadCallStub {
+    thread_call_func_t func = nullptr;
+    thread_call_param_t param0 = nullptr;
+    bool queued = false;
+};
+
+using thread_call_t = ThreadCallStub *;
+inline bool gDeferThreadCalls = false;
+inline std::vector<ThreadCallStub *> gPendingThreadCalls;
+
+inline thread_call_t thread_call_allocate_with_options(thread_call_func_t func, thread_call_param_t param0, int, int)
+{
+    auto *call = new ThreadCallStub;
+    call->func = func;
+    call->param0 = param0;
+    return call;
+}
+
+inline bool thread_call_enter(thread_call_t call)
+{
+    if (!call)
+        return false;
+    if (gDeferThreadCalls) {
+        if (call->queued)
+            return true;
+        call->queued = true;
+        gPendingThreadCalls.push_back(call);
+        return false;
+    }
+    call->func(call->param0, nullptr);
+    return false;
+}
+
+inline bool thread_call_cancel_wait(thread_call_t call)
+{
+    if (!call || !call->queued)
+        return false;
+    call->queued = false;
+    for (auto it = gPendingThreadCalls.begin(); it != gPendingThreadCalls.end(); ++it) {
+        if (*it == call) {
+            gPendingThreadCalls.erase(it);
+            break;
+        }
+    }
+    return true;
+}
+
+inline void thread_call_free(thread_call_t call)
+{
+    delete call;
+}
 
 inline uint64_t gNowNS = 1000000000ULL;
 
@@ -120,6 +236,9 @@ public:
     {
         return true;
     }
+
+    virtual void stop(IOService *)
+    {}
 
     bool attach(IOService *)
     {

@@ -137,6 +137,18 @@ inline bool thread_call_enter(thread_call_t call)
     return true;
 }
 
+inline bool thread_call_cancel_wait(thread_call_t call)
+{
+    const bool was = call->entered != 0;
+    call->entered = 0;
+    return was;
+}
+
+inline void thread_call_free(thread_call_t call)
+{
+    delete call;
+}
+
 inline std::vector<std::string> &switch_test_log()
 {
     static std::vector<std::string> lines;

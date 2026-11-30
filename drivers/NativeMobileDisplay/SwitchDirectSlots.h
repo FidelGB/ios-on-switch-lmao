@@ -78,11 +78,12 @@ int directSlotFor(OSObject *surface, IOMemoryDescriptor *memory, uint64_t stride
         return kNoBuffer;
     }
     const bool hadPages = slot.pages != 0;
-    dropSlotInternal(static_cast<unsigned>(victim), false);
+    EvictedDirectSlot evicted = detachSlot(static_cast<unsigned>(victim));
     const uint64_t iova = kProbeSlot + static_cast<uint64_t>(victim) * kSlotSpan;
     if (memory->prepare(kIODirectionOut) != kIOReturnSuccess) {
         if (hadPages)
             cleanDomain();
+        releaseEvictedDirectSlot(evicted);
         switch_native_scanout_release(&snapshot);
         return kNoBuffer;
     }
@@ -90,6 +91,7 @@ int directSlotFor(OSObject *surface, IOMemoryDescriptor *memory, uint64_t stride
     if (!ok) {
         probeDomain.unmap(iova, pages);
         cleanDomain();
+        releaseEvictedDirectSlot(evicted);
         memory->complete(kIODirectionOut);
         switch_native_scanout_release(&snapshot);
         return kNoBuffer;
@@ -113,14 +115,15 @@ int directSlotFor(OSObject *surface, IOMemoryDescriptor *memory, uint64_t stride
     *slot.read = snapshot;
     holdScanoutBacking(static_cast<unsigned>(victim));
     slot.tiled = holdLayout(slot, tiled);
-    if (surfaceCompressedPa(firstPa)) {
-        dropSlot(static_cast<unsigned>(victim));
-        return kNoBuffer;
-    }
     if (hadPages)
         cleanDomain();
     else
         cleanDomainFresh();
+    releaseEvictedDirectSlot(evicted);
+    if (surfaceCompressedPa(firstPa)) {
+        dropSlot(static_cast<unsigned>(victim));
+        return kNoBuffer;
+    }
     return kSlot0 + victim;
 }
 
@@ -192,26 +195,50 @@ static bool surfaceCompressed(IOMemoryDescriptor *memory)
     return surfaceCompressedPa(surfaceFirstPa(memory));
 }
 
-void dropSlotInternal(unsigned k, bool publish)
+struct EvictedDirectSlot {
+    IOMemoryDescriptor *memory = nullptr;
+    OSObject *surface = nullptr;
+    void *layout = nullptr;
+    SwitchNativeScanout read = {};
+};
+
+static void releaseEvictedDirectSlot(EvictedDirectSlot &evicted)
+{
+    if (evicted.layout)
+        tegra_gm20b_surface_unhold(evicted.layout);
+    if (evicted.memory) {
+        evicted.memory->complete(kIODirectionOut);
+        evicted.memory->release();
+    }
+    OSSafeReleaseNULL(evicted.surface);
+    switch_native_scanout_release(&evicted.read);
+    evicted = {};
+}
+
+EvictedDirectSlot detachSlot(unsigned k)
 {
     releaseScanoutBacking(k);
     DirectSlot &slot = slots[k];
     if (slot.pages)
         probeDomain.unmap(kProbeSlot + static_cast<uint64_t>(k) * kSlotSpan, slot.pages);
-    if (slot.layout)
-        tegra_gm20b_surface_unhold(slot.layout);
-    if (slot.memory) {
-        slot.memory->complete(kIODirectionOut);
-        slot.memory->release();
-    }
-    OSSafeReleaseNULL(slot.surface);
+    EvictedDirectSlot evicted = {slot.memory, slot.surface, slot.layout, {}};
     auto *storage = slot.read;
-    if (storage)
-        switch_native_scanout_release(storage);
+    if (storage) {
+        evicted.read = *storage;
+        *storage = {};
+    }
     slot = {};
     slot.read = storage;
-    if (publish)
+    return evicted;
+}
+
+void dropSlotInternal(unsigned k, bool publish)
+{
+    const bool hadPages = slots[k].pages != 0;
+    EvictedDirectSlot evicted = detachSlot(k);
+    if (publish && hadPages)
         cleanDomainGranules();
+    releaseEvictedDirectSlot(evicted);
 }
 
 // A slot's mapping and its surface given back (it is neither scanned nor asked for).

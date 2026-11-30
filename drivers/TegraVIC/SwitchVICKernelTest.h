@@ -7,7 +7,7 @@
 #pragma once
 #include "TegraVIC.h"
 
-#if TEGRA_VIC_STATS
+#if TEGRA_VIC_PROBES
 #include "SwitchVICBouncePool.h"
 
 struct SwitchVICProbeBuffers {

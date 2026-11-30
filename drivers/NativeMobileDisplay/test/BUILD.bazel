@@ -316,6 +316,11 @@ host_test(
         "//diagnostics/switch:SwitchDiag.c",
         "//diagnostics/switch:SwitchPanicSave.c",
         "//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp",
+        "//drivers/NativeMobileDisplay:NativeGOPPresenter.cpp",
+        "//drivers/NativeMobileDisplay:TegraDisplayColor.cpp",
+        "//drivers/NativeMobileDisplay:SwitchDcHost1xClassProbe.h",
+        "//drivers/NativeMobileDisplay:SwitchHeldHeadDisplay.h",
+        "//drivers/NativeMobileDisplay:SwitchPlaneSlots.h",
         "//drivers/NativeMobileDisplay:SwitchScanoutStart.h",
         "//drivers/NativeMobileDisplay:SwitchDisplayResume.h",
         "//drivers/NativeMobileDisplay:SwitchDirectSlots.h",
@@ -1656,4 +1661,24 @@ host_test(
         "//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp",
     ],
     deps = [":native_scanout_kernel"],
+)
+
+host_test(
+    name = "switch_display_bandwidth_async_test",
+    srcs = [
+        "switch_display_bandwidth_async_test.cpp",
+        "//drivers/NativeMobileDisplay:NativePlanes.h",
+        "//drivers/NativeMobileDisplay:NativePlanesTurn.h",
+        "//drivers/NativeMobileDisplay:SwitchDisplayBandwidthDisplay.h",
+        "//drivers/NativeMobileDisplay:SwitchDisplayComposition.h",
+        "//drivers/NativeMobileDisplay:SwitchDisplayMemoryEnvelope.h",
+        "//drivers/NativeMobileDisplay:SwitchLandscapeWindows.h",
+        "//drivers/NativeMobileDisplay:SwitchWindowCaps.h",
+        "//drivers/NativeMobileDisplay:SwitchWindowFormatImage.h",
+        "//drivers/SwitchPower:SwitchDisplayBandwidth.h",
+        "//drivers/SwitchPower:SwitchDisplayMemory.h",
+        "//drivers/TegraGM20B:TegraGM20BLayout.h",
+        "//drivers/TegraVIC:SwitchSurfaceColor.h",
+    ],
+    defines = ["SWITCH_DISPLAY_ASYNC_EMC=1"],
 )

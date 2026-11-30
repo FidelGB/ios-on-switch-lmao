@@ -33,10 +33,8 @@ struct Stall {
 
 void cancel(thread_call_param_t, thread_call_param_t)
 {
-    char host[200], engine[480], reason[288];
-    IOLock *power = switch_vic_power_lock();
-    IOLockLock(power);
-    const bool powered = switch_vic_engine_powered();
+    char host[200], engine[480], reason[288], whyBuf[256];
+    const bool powered = switch_vic_power_hold();
     if (!powered || !switch_vic_engine_falcon_failed(reason, sizeof(reason)))
         snprintf(reason, sizeof(reason), "not reached in %llu ms (%d, GPU producers %d)", gStall.elapsedUs / 1000,
                  gStall.error, gStall.producers);
@@ -54,8 +52,16 @@ void cancel(thread_call_param_t, thread_call_param_t)
     const int released = tegra_host1x_syncpt_release_through(syncpt, through);
     tegra_host1x_channel_restart(TEGRA_HOST1X_CHANNEL_VIC);
     const bool back = reset && !released && (!powered || switch_vic_engine_boot());
-    const char *why = back ? "" : released ? "its fences were not released" : switch_vic_engine_wedge();
-    IOLockUnlock(power);
+    const char *why = back ? "" : "its fences were not released";
+    if (!back && !released) {
+        IOLock *power = switch_vic_power_lock();
+        IOLockLock(power);
+        snprintf(whyBuf, sizeof(whyBuf), "%s", switch_vic_engine_wedge());
+        IOLockUnlock(power);
+        why = whyBuf;
+    }
+    if (powered)
+        switch_vic_power_release();
     IOLog("TegraVIC: job fence %llu %s (syncpoint %u at %u); %s; %s; cancelled through fence %u, memory client %s, "
           "engine reset: %s%s\n",
           gStall.fence, reason, syncpt, reached, engine, host, through, drained ? "drained" : "did not drain in 10 ms",
@@ -69,6 +75,15 @@ bool switch_vic_cancel_start(uint32_t syncpt)
     gStall.syncpt = syncpt;
     gCancel = thread_call_allocate_with_options(cancel, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
     return gCancel != nullptr;
+}
+
+void switch_vic_cancel_stop()
+{
+    if (gCancel) {
+        thread_call_cancel_wait(gCancel);
+        thread_call_free(gCancel);
+        gCancel = nullptr;
+    }
 }
 
 void switch_vic_job_stalled(uint64_t fence, int error, uint64_t elapsedUs, int producers)

@@ -462,3 +462,50 @@ TEST_F(NVJPGGate, AnUnmapTheWindowDoesNotHoldLeavesThePageEntries)
     tegra_nvjpg_pages_unmap(TEGRA_NVJPG_WINDOW_OUT, address, 3);
     EXPECT_EQ(gDomain.translate(address), UINT64_MAX);
 }
+
+TEST_F(NVJPGGate, SharedPowerLockDropsAcrossFalconBootAndProofAndGuardsEngineOff)
+{
+    idle();
+    TegraNVJPGJob job = decodeJob();
+    nvjpg_dec_status status = {};
+    ASSERT_EQ(runDecode(&job, &status), 0);
+    EXPECT_FALSE(gEngine.powerLockInFalconLoad) << "gateOn must not hold shared power lock during bootFalcon";
+    EXPECT_FALSE(gEngine.powerLockInWait) << "gateOn must not hold shared power lock during answer";
+    EXPECT_TRUE(gEngine.powerLockInClockDisable) << "gateOff must hold shared power lock across clock disable";
+
+    gEngine.stallDecodes = true;
+    gEngine.deadAfterReset = true;
+    EXPECT_EQ(runDecode(&job, &status), -5);
+    EXPECT_FALSE(gEngine.powerLockInFalconLoad) << "cancelled() must drop shared power lock across bootFalcon";
+    EXPECT_FALSE(gEngine.powerLockInWait) << "cancelled() must drop shared power lock across answer";
+    EXPECT_TRUE(gEngine.powerLockInClockDisable) << "cancelled() must hold shared power lock across engineOff()";
+    gEngine.stallDecodes = false;
+    gEngine.deadAfterReset = false;
+    EXPECT_EQ(runDecode(&job, &status), 0);
+}
+
+TEST_F(NVJPGGate, JobLockIsNotHeldAcrossFlightAndSuspendResumesCleanly)
+{
+    TegraNVJPGJob job = decodeJob();
+    nvjpg_dec_status status = {};
+    int ends = 0;
+    const TegraNVJPGSignal signal = {[](void *count) {
+                                         ++*static_cast<int *>(count);
+                                     },
+                                     &ends};
+    tegra_nvjpg_lock();
+    EXPECT_FALSE(gJobLock->locked) << "gJobLock must be released during flight ownership";
+    ASSERT_EQ(tegra_nvjpg_start(&job, &signal), 0);
+    EXPECT_FALSE(gJobLock->locked);
+    deliver();
+    EXPECT_EQ(ends, 1);
+    EXPECT_EQ(tegra_nvjpg_finish(&job, &status, nullptr), 0);
+    tegra_nvjpg_unlock();
+
+    engineSuspend();
+    EXPECT_FALSE(gGate.powered());
+    EXPECT_FALSE(gAttached);
+    engineResume();
+    EXPECT_TRUE(gAttached);
+    EXPECT_EQ(runDecode(&job, &status), 0);
+}

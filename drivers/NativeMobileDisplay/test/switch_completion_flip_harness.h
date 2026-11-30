@@ -87,6 +87,7 @@ inline void *gWaiterContext = nullptr;
 inline switch_gpu_backing_token gWaiterToken{};
 inline int gWaitResult = 0, gVicStatus = 1;
 inline unsigned gWaits = 0;
+inline std::vector<switch_host1x_filter_handle> gCancelledHandles;
 
 struct OriginalLegacySwapRequest {
     uint64_t seq;
@@ -247,11 +248,23 @@ struct IOFilterInterruptEventSource {
     }
 };
 
+constexpr uint32_t kIOTimeOptionsWithLeeway = 0x00000020u;
+
 struct IOTimerEventSource {
     unsigned arms = 0, cancels = 0;
+    uint32_t lastOptions = 0;
+    uint64_t lastInterval = 0, lastLeeway = 0;
 
     void setTimeoutMS(unsigned)
     {
+        ++arms;
+    }
+
+    void setTimeout(uint32_t options, uint64_t interval, uint64_t leeway)
+    {
+        lastOptions = options;
+        lastInterval = interval;
+        lastLeeway = leeway;
         ++arms;
     }
 
@@ -304,6 +317,8 @@ inline uint64_t mach_continuous_time()
 struct PanicRestore {
     bool armed = false;
     bool panicking = false;
+    bool hwClocked = true;
+    bool hwSuspended = false;
 };
 
 inline PanicRestore gPanicRestore;
@@ -498,7 +513,8 @@ struct Display : OSObject {
     // DC A's frame end (SwitchFrameEndDisplay.h) as NativeLegacyDisplay keeps it: INT_MASK, the filter's hand-off, its
     // dev counters, the colour unit the filter runs.
     static constexpr uint32_t kDcIntMask = 0x038, kVblankInt = 1u << 2, kFrameEndInt = 1u << 1;
-    IOLock *intMaskLock = IOLockAlloc();
+    IOSimpleLock intMaskLockStore;
+    IOSimpleLock *intMaskLock = &intMaskLockStore;
     bool intMaskLive = true, scanoutStopped = false, scanoutQuiescing = false, tapeAttached = false, vsyncArmed = false;
     uint32_t stFeFolded = 0, stVblanks = 0, stVsyncFolded = 0, fePeriodN = 0;
     uint64_t vblankTime = 0, vblankContinuous = 0, scanoutStopFrames = 0;
@@ -556,6 +572,16 @@ struct Display : OSObject {
         return 1000000;
     }
 
+    static uint64_t flipDeadlineTicks()
+    {
+        return static_cast<uint64_t>(kFlipDeadlineMS) * 1000000ULL;
+    }
+
+    static uint64_t flipDeadlineLeewayTicks()
+    {
+        return static_cast<uint64_t>(kFlipDeadlineLeewayMS) * 1000000ULL;
+    }
+
     [[noreturn]] void gpuDeadlineCheck()
     {
         throw std::runtime_error("an offer's completion looked for past its deadline");
@@ -596,9 +622,17 @@ struct Display : OSObject {
     Display()
     {
         gPreemptionOff = 0;
+        gPanicRestore = {false, false, true, false};
+        gCancelledHandles.clear();
         completionFlip = {};
         completionFlipOwner = nullptr;
+        vicFilterWaiters[0] = {};
+        vicFilterWaiters[1] = {};
+        deferredWindowAFlipLog = {};
+        intMaskState = {true, true, false, false, 0};
         frameEndUnmasked = false;
+        vblankSeq = 0;
+        feDropGen = feSeenDropGen = 0;
         intMaskTakes = feTaken = vblankTaken = feHandled = vblankHandled = 0;
         flipDeadlineArmed = offerAged = false;
         flipDeadlineFrames = gpuOfferDeadline = 0;
@@ -728,6 +762,15 @@ struct Display : OSObject {
     {}
 
     static void mediaFlipTotalsRegister()
+    {}
+
+    static void mediaFlipTotalsUnregister()
+    {}
+
+    static void cancelAllMediaHostFlipWaiters()
+    {}
+
+    static void flushMediaFlipVerdictLog()
     {}
 
     static int mediaFlipVerdict(int status)
@@ -879,7 +922,8 @@ struct Display : OSObject {
     // vicCopyWork once its job's fence is armed: the job's producer token is its syncpoint and fence.
     void armWaiter(uint32_t threshold)
     {
-        armCompletionFlipWaiter(switch_gpu_backing_token{threshold, 1, SWITCH_GPU_ENGINE_VIC, 161});
+        armCompletionFlipWaiter(switch_gpu_backing_token{threshold, 1, SWITCH_GPU_ENGINE_VIC, 161},
+                                completionFlip.generation());
     }
 
     // The GPU's nonstall filter with the watched producer complete and visible: interrupts off, its simple lock held.
@@ -1074,6 +1118,17 @@ extern "C" inline int switch_host1x_filter_wait(uint32_t, uint32_t threshold, vo
         gWaiterContext = ctx;
     }
     return gWaitResult;
+}
+
+extern "C" inline bool switch_host1x_filter_cancel(switch_host1x_filter_handle handle)
+{
+    using namespace completion_flip_test;
+    if (!handle)
+        return false;
+    gCancelledHandles.push_back(handle);
+    gWaiterFn = nullptr;
+    gWaiterContext = nullptr;
+    return true;
 }
 
 extern "C" inline int switch_gpu_backing_token_filter_status(const switch_gpu_backing_token *token)

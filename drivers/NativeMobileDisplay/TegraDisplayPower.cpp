@@ -9,6 +9,7 @@
 // CAR, PMC and APB_MISC offsets are bytes (hekate bdk/soc/clock.h, pmc_t210.h, t210.h, pinmux.h). Tables are hekate's
 // bdk/display/di.inl, T210B01 variants, in the same order.
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include "../TegraDisplayFlip/SwitchDisplayPriority.h"
 #include "TegraDisplayPower.h"
 #include "TegraMipiCal.h"
@@ -20,38 +21,26 @@
 #include "../../kits/SwitchMMIO/SwitchMMIOWords.h"
 
 namespace {
-constexpr vm_offset_t kCarPA = 0x60006000, kDisplayAPA = 0x54200000, kDsiPA = 0x54300000, kMipiCalPA = 0x700E3000;
-constexpr vm_offset_t kApbMiscPA = 0x70000000, kPmcPagePA = 0x7000E000;  // pinmux at +0x3000, PMC at +0x400 of its page
+constexpr vm_offset_t kDisplayAPA = 0x54200000, kDsiPA = 0x54300000, kMipiCalPA = 0x700E3000;
+constexpr vm_offset_t kApbMiscPA = 0x70000000;
 
 struct Reg {
     uint32_t index, value;
 };
 
-// Clock and reset controller (bytes). DISP1 is L27, HOST1X L28, DSI H16, MIPI_CAL H24, UART_FST_MIPI_CAL X17, DSIA_LP W19.
+// Clock and reset controller (bytes) and Linux Tegra210 clock/reset IDs (bank * 32 + bit over L, H, U, V, W, X, Y).
 enum : uint32_t {
-    RST_DEVICES_L = 0x004,
-    CLK_OUT_ENB_L = 0x010,
     PLLD_BASE = 0x0D0,
     PLLD_MISC1 = 0x0D8,
     PLLD_MISC = 0x0DC,
     CLK_SOURCE_DISP1 = 0x138,
     CLK_SOURCE_HOST1X = 0x180,
-    CLK_ENB_X_SET = 0x284,
-    RST_DEV_L_SET = 0x300,
-    RST_DEV_L_CLR = 0x304,
-    RST_DEV_H_SET = 0x308,
-    RST_DEV_H_CLR = 0x30C,
-    CLK_ENB_L_SET = 0x320,
-    CLK_ENB_L_CLR = 0x324,
-    CLK_ENB_H_SET = 0x328,
-    CLK_ENB_H_CLR = 0x32C,
-    CLK_ENB_W_SET = 0x448,
     CLK_SOURCE_DSIA_LP = 0x620,
     CLK_SOURCE_UART_FST_MIPI_CAL = 0x66C,
 };
 
-constexpr uint32_t kDisp1 = 1u << 27, kHost1x = 1u << 28, kDsi = 1u << 16, kMipiCal = 1u << 24;
-constexpr uint32_t kUartFstMipiCal = 1u << 17, kDsiaLp = 1u << 19;
+constexpr unsigned kClkDisp1 = 27, kClkHost1x = 28, kClkDsi = 32 + 16, kClkMipiCal = 32 + 24;
+constexpr unsigned kClkDsiaLp = 4 * 32 + 19, kClkUartFstMipiCal = 5 * 32 + 17;
 constexpr uint32_t kDiv6 = 10, kDiv2p5 = 3;  // CLK_SRC_DIV(6), CLK_SRC_DIV(2.5)
 constexpr uint32_t kPllEnable = 1u << 30, kPllLock = 1u << 27;
 
@@ -368,7 +357,10 @@ constexpr Reg kDcDisable[] = {
     {DC_CMD_INT_STATUS, 0xFFFFFFFF},
 };
 
-SwitchMMIOWords gCar, gDc, gDsi, gMipiCal, gApbMisc, gPmc;
+SwitchMMIOWords gDc, gDsi, gMipiCal, gApbMisc;
+volatile uint8_t *gDsiBase = nullptr;
+bool gMapped = false;
+IOLock *gMapLock = nullptr;
 
 template <size_t N> void write(SwitchMMIOWords base, const Reg (&table)[N])
 {
@@ -376,42 +368,69 @@ template <size_t N> void write(SwitchMMIOWords base, const Reg (&table)[N])
         base[reg.index] = reg.value;
 }
 
-SwitchMMIOWord car(uint32_t offset)
+IOLock *mapLock()
 {
-    return gCar[offset / 4];
-}
-
-SwitchMMIOWord pmc(uint32_t offset)
-{
-    return gPmc[(0x400 + offset) / 4];
+    IOLock *value = __atomic_load_n(&gMapLock, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(value != nullptr, 1))
+        return value;
+    IOLock *made = IOLockAlloc();
+    if (!made) {
+        value = __atomic_load_n(&gMapLock, __ATOMIC_ACQUIRE);
+        if (value)
+            return value;
+        panic("TegraDisplay: no memory for map lock");
+    }
+    if (__atomic_compare_exchange_n(&gMapLock, &value, made, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return made;
+    IOLockFree(made);
+    return value;
 }
 
 void map()
 {
-    if (gCar)
+    if (__atomic_load_n(&gMapped, __ATOMIC_ACQUIRE))
         return;
-    gCar = SwitchMMIOWords(switch_mmio_map(kCarPA, 0x1000));
-    gDc = SwitchMMIOWords(switch_mmio_map(kDisplayAPA, 0x4000));
-    gDsi = SwitchMMIOWords(switch_mmio_map(kDsiPA, 0x1000));
-    gMipiCal = SwitchMMIOWords(switch_mmio_map(kMipiCalPA, 0x1000));
-    gApbMisc = SwitchMMIOWords(switch_mmio_map(kApbMiscPA, 0x4000));
-    gPmc = SwitchMMIOWords(switch_mmio_map(kPmcPagePA, 0x1000));
-    if (!gCar || !gDc || !gDsi || !gMipiCal || !gApbMisc || !gPmc)
-        panic("TegraDisplay: cannot map the display registers");
+    IOLock *lock = mapLock();
+    IOLockLock(lock);
+    if (!__atomic_load_n(&gMapped, __ATOMIC_RELAXED)) {
+        gDc = SwitchMMIOWords(switch_mmio_map(kDisplayAPA, 0x4000));
+        gDsiBase = switch_mmio_map(kDsiPA, 0x1000);
+        gDsi = SwitchMMIOWords(gDsiBase);
+        gMipiCal = SwitchMMIOWords(switch_mmio_map(kMipiCalPA, 0x1000));
+        gApbMisc = SwitchMMIOWords(switch_mmio_map(kApbMiscPA, 0x4000));
+        if (!gDc || !gDsi || !gMipiCal || !gApbMisc)
+            panic("TegraDisplay: cannot map the display registers");
+        __atomic_store_n(&gMapped, true, __ATOMIC_RELEASE);
+    }
+    IOLockUnlock(lock);
 }
 
 // hekate clock_enable_plld (T210B01: no PLLD_MISC1 setup, SDM_DIN -1024): DISP1 from PLLD_OUT0, then wait up to 1 ms for lock.
 void setPlld(uint32_t divp, uint32_t divn)
 {
-    car(CLK_SOURCE_DISP1) = 2u << 29;
-    car(PLLD_BASE) = kPllEnable | kPllLock | (divp << 20) | (divn << 11) | 1;
-    car(PLLD_MISC1) = 0;
-    car(PLLD_MISC) = (1u << 21) | (1u << 19) | (1u << 18) | (1u << 16) | 0xFC00;
+    switch_car_write(CLK_SOURCE_DISP1, 2u << 29);
+    switch_car_write(PLLD_BASE, kPllEnable | kPllLock | (divp << 20) | (divn << 11) | 1);
+    switch_car_write(PLLD_MISC1, 0);
+    switch_car_write(PLLD_MISC, (1u << 21) | (1u << 19) | (1u << 18) | (1u << 16) | 0xFC00);
     if (!switch_car_wait(PLLD_BASE, kPllLock, kPllLock, 1000)) {
         panic("TegraDisplay: PLLD (P %u N %u) did not lock: BASE %#x MISC %#x", divp, divn,
-              static_cast<uint32_t>(car(PLLD_BASE)), static_cast<uint32_t>(car(PLLD_MISC)));
+              switch_car_read(PLLD_BASE), switch_car_read(PLLD_MISC));
     }
     IODelay(2);
+}
+
+bool waitLpTrigger()
+{
+    if (switch_mmio_wait32(gDsiBase, DSI_TRIGGER * 4, kDsiTriggerHost, 0, 200))
+        return true;
+    for (unsigned ms = 0; ms < 10; ++ms) {
+        IOSleep(1);
+        if (!(gDsi[DSI_TRIGGER] & kDsiTriggerHost))
+            return true;
+    }
+    IOLog("TegraDisplay: DSI LP host trigger did not clear (DSI_TRIGGER %#x DSI_INT_STATUS %#x)\n",
+          static_cast<uint32_t>(gDsi[DSI_TRIGGER]), static_cast<uint32_t>(gDsi[DSI_INT_STATUS]));
+    return false;
 }
 
 // hekate _display_dsi_send_cmd in LP mode: one packet word, host trigger, then the panel's settle time.
@@ -419,6 +438,7 @@ void sendLp(uint32_t word, unsigned ms = 0)
 {
     gDsi[DSI_WR_DATA] = word;
     gDsi[DSI_TRIGGER] = kDsiTriggerHost;
+    waitLpTrigger();
     if (ms)
         IOSleep(ms);
 }
@@ -428,13 +448,13 @@ void sendLp(const uint32_t *words, unsigned count)
     for (unsigned i = 0; i < count; ++i)
         gDsi[DSI_WR_DATA] = words[i];
     gDsi[DSI_TRIGGER] = kDsiTriggerHost;
+    waitLpTrigger();
 }
 }  // namespace
 
 extern "C" uint32_t tegra_display_panel_id(void)
 {
-    map();
-    return pmc(SECURE_SCRATCH113) & 0xFFFF;
+    return switch_pmc_read(SECURE_SCRATCH113) & 0xFFFF;
 }
 
 extern "C" void tegra_display_power_down(void)
@@ -450,10 +470,12 @@ extern "C" void tegra_display_power_down(void)
     tegra_gpio_output(kPanelReset, 0);
     IOSleep(10);
     switch_sleep_mark(SWITCH_STEP_DISPLAY_DSI_OFF);
-    car(RST_DEV_H_SET) = kMipiCal | kDsi;
-    car(CLK_ENB_H_CLR) = kMipiCal | kDsi;
-    car(RST_DEV_L_SET) = kDisp1;
-    car(CLK_ENB_L_CLR) = kDisp1;
+    switch_car_reset_assert(kClkMipiCal);
+    switch_car_reset_assert(kClkDsi);
+    switch_car_clock_disable(kClkMipiCal);
+    switch_car_clock_disable(kClkDsi);
+    switch_car_reset_assert(kClkDisp1);
+    switch_car_clock_disable(kClkDisp1);
     switch_sleep_mark(SWITCH_STEP_DISPLAY_CLOCKS_OFF);
 }
 
@@ -461,28 +483,31 @@ extern "C" void tegra_display_power_up(void)
 {
     map();
     // hekate hw_init enables HOST1X for every display module (the DC's vsync syncpoint goes to it); SC7 gated it.
-    if (!(car(CLK_OUT_ENB_L) & kHost1x) || (car(RST_DEVICES_L) & kHost1x)) {
-        car(RST_DEV_L_SET) = kHost1x;
-        car(CLK_ENB_L_CLR) = kHost1x;
-        car(CLK_SOURCE_HOST1X) = (4u << 29) | kDiv2p5;  // PLLP_OUT0 / 2.5 = 163.2 MHz
-        car(CLK_ENB_L_SET) = kHost1x;
+    // On dark-wake resume HOST1X is already live, so only reset and configure it when stopped.
+    if (!switch_car_clock_enabled(kClkHost1x) || switch_car_reset_asserted(kClkHost1x)) {
+        switch_car_reset_assert(kClkHost1x);
+        switch_car_clock_disable(kClkHost1x);
+        switch_car_write(CLK_SOURCE_HOST1X, (4u << 29) | kDiv2p5);  // PLLP_OUT0 / 2.5 = 163.2 MHz
+        switch_car_clock_enable(kClkHost1x);
         IODelay(2);
-        car(RST_DEV_L_CLR) = kHost1x;
-        (void)car(RST_DEV_L_SET);
+        switch_car_reset_deassert(kClkHost1x);
+        (void)switch_car_reset_asserted(kClkHost1x);
     }
     // display_init: DSI, MIPI-cal and DISP1 out of reset and clocked; MIPI-cal 17 MHz and DSIA LP 68 MHz from PLLP.
-    car(RST_DEV_H_CLR) = kMipiCal | kDsi;
-    car(CLK_ENB_H_SET) = kMipiCal | kDsi;
-    car(RST_DEV_L_CLR) = kDisp1;
-    car(CLK_ENB_L_SET) = kDisp1;
-    car(CLK_ENB_X_SET) = kUartFstMipiCal;
-    car(CLK_SOURCE_UART_FST_MIPI_CAL) = kDiv6;
-    car(CLK_ENB_W_SET) = kDsiaLp;
-    car(CLK_SOURCE_DSIA_LP) = kDiv6;
+    switch_car_reset_deassert(kClkMipiCal);
+    switch_car_reset_deassert(kClkDsi);
+    switch_car_clock_enable(kClkMipiCal);
+    switch_car_clock_enable(kClkDsi);
+    switch_car_reset_deassert(kClkDisp1);
+    switch_car_clock_enable(kClkDisp1);
+    switch_car_clock_enable(kClkUartFstMipiCal);
+    switch_car_write(CLK_SOURCE_UART_FST_MIPI_CAL, kDiv6);
+    switch_car_clock_enable(kClkDsiaLp);
+    switch_car_write(CLK_SOURCE_DSIA_LP, kDiv6);
     // The DSI A pads (DSI and DSIB, 4 lanes) out of deep power down; a bounded handshake, as Linux tegra_io_pad_power_enable.
     if (!switch_pmc_io_pad_on(kDpdDsiPad) || !switch_pmc_io_pad_on(kDpdDsibPad)) {
         panic("TegraDisplay: DSI pads stay in deep power down: DPD_STATUS %#x DPD2_STATUS %#x",
-              static_cast<uint32_t>(pmc(IO_DPD_STATUS)), static_cast<uint32_t>(pmc(IO_DPD2_STATUS)));
+              switch_pmc_read(IO_DPD_STATUS), switch_pmc_read(IO_DPD2_STATUS));
     }
     // Panel reset held (the OLED has no LCD AVDD/WLED pins), pad regulators up, T210B01 DSI pad control cleared.
     gApbMisc[kPinmuxLcdRst / 4] = kPinmuxPullDown;

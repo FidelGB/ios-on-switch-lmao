@@ -434,6 +434,9 @@ static void queueCompletion(NVENCClient *c, const TegraNVENCSubmit *s, uint32_t 
         .ucodeErrorStatus = stat.ucode_error_status,
         .totalBitCount = stat.total_bit_count,
     };
+    pthread_mutex_lock(&gHoldLock);
+    pthread_cond_broadcast(&gHoldCond);
+    pthread_mutex_unlock(&gHoldLock);
     dispatch_async_f(c->queue, fc, deliverFakeCompletion);
 }
 
@@ -1042,6 +1045,109 @@ static void offLockPropertyCheck(CFDictionaryRef spec)
 }
 
 typedef struct {
+    CMSampleBufferRef samples[AVE_TILE_SLOTS];
+    int count, errors;
+} PipelineOut;
+
+static void framePipelineOutput(void *refcon, void *sourceRefCon, OSStatus status, VTEncodeInfoFlags flags,
+                                CMSampleBufferRef sample)
+{
+    (void)sourceRefCon, (void)flags;
+    PipelineOut *o = refcon;
+    if (status || !sample || o->count >= AVE_TILE_SLOTS) {
+        o->errors++;
+        return;
+    }
+    o->samples[o->count++] = (CMSampleBufferRef)CFRetain(sample);
+}
+
+static void framePipelineCheck(CFDictionaryRef spec, CMVideoCodecType codec)
+{
+    const bool hevc = codec == kCMVideoCodecType_HEVC;
+    gLayout = TEGRA_NVENC_LAYOUT_TILED16;
+    gChroma = TEGRA_NVENC_CHROMA_OFFSET;
+    gSurfaceInput = true;
+    gRefuseSurfaces = 0;
+    gCompletionFeature = true;
+    gAsyncListen = true;
+    gHevcFrameCheck = hevc;
+    gHevcSubmitCount = 0;
+
+    const int submitsBefore = gSubmits;
+    const int waitsBefore = gWaits;
+    PipelineOut out = {0};
+    VTCompressionSessionRef session = NULL;
+    OSStatus status = VTCompressionSessionCreate(NULL, 320, 240, codec, spec, NULL, NULL, framePipelineOutput, &out,
+                                                 &session);
+    EXPECT(!status && session, "frame pipeline (%s): create session (%d)", hevc ? "HEVC" : "H.264", (int)status);
+    if (status || !session) {
+        gHevcFrameCheck = false;
+        return;
+    }
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+    if (!hevc)
+        VTSessionSetProperty(session, kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CAVLC);
+
+    pthread_mutex_lock(&gHoldLock);
+    gHoldCompletions = true;
+    gHeldCompletions = 0;
+    pthread_mutex_unlock(&gHoldLock);
+
+    int asyncFlags = 0, encodeErrors = 0;
+    for (int i = 0; i < AVE_TILE_SLOTS; i++) {
+        CVPixelBufferRef image = encode_check_frame(i);
+        VTEncodeInfoFlags flags = 0;
+        if (!image || VTCompressionSessionEncodeFrame(session, image, CMTimeMake(i, 30), CMTimeMake(1, 30), NULL,
+                                                      (void *)(intptr_t)i, &flags))
+            encodeErrors++;
+        if (flags & kVTEncodeInfo_Asynchronous)
+            asyncFlags++;
+        if (image)
+            CVPixelBufferRelease(image);
+    }
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += 5;
+    pthread_mutex_lock(&gHoldLock);
+    while (gHeldCompletions < 1 || gSubmits - submitsBefore < AVE_TILE_SLOTS) {
+        if (pthread_cond_timedwait(&gHoldCond, &gHoldLock, &deadline) == ETIMEDOUT)
+            break;
+    }
+    const int submittedBeforeRelease = gSubmits - submitsBefore;
+    const int emittedBeforeRelease = out.count;
+    pthread_mutex_unlock(&gHoldLock);
+
+    releaseHeldCompletions(NULL, submittedBeforeRelease);
+    VTCompressionSessionCompleteFrames(session, kCMTimeInvalid);
+    VTCompressionSessionInvalidate(session);
+    CFRelease(session);
+    gHevcFrameCheck = false;
+
+    int badOrder = 0;
+    for (int i = 0; i < out.count; i++) {
+        const CMTime pts = CMSampleBufferGetPresentationTimeStamp(out.samples[i]);
+        if (CMTimeCompare(pts, CMTimeMake(i, 30)) != 0)
+            badOrder++;
+        CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(out.samples[i], false);
+        CFDictionaryRef a = attachments && CFArrayGetCount(attachments) ? CFArrayGetValueAtIndex(attachments, 0) : NULL;
+        const bool notSync = a && CFDictionaryGetValue(a, kCMSampleAttachmentKey_NotSync) == kCFBooleanTrue;
+        if (notSync != (i > 0))
+            badOrder++;
+        CFRelease(out.samples[i]);
+    }
+    printf("frame pipeline (%s): async %d/%d submitted %d before release (emitted %d), drained %d/%d\n",
+           hevc ? "HEVC" : "H.264", asyncFlags, AVE_TILE_SLOTS, submittedBeforeRelease, emittedBeforeRelease, out.count,
+           AVE_TILE_SLOTS);
+    EXPECT(!encodeErrors && asyncFlags == AVE_TILE_SLOTS && submittedBeforeRelease == AVE_TILE_SLOTS &&
+               emittedBeforeRelease == 0 && out.count == AVE_TILE_SLOTS && !out.errors && !badOrder &&
+               gWaits == waitsBefore,
+           "async %s frame pipeline failed (encErr %d async %d sub %d preEmit %d out %d err %d order %d waits %d)",
+           hevc ? "HEVC" : "H.264", encodeErrors, asyncFlags, submittedBeforeRelease, emittedBeforeRelease, out.count,
+           out.errors, badOrder, gWaits - waitsBefore);
+}
+
+typedef struct {
     CMSampleBufferRef samples[4];
     int count, errors;
 } HevcOut;
@@ -1354,6 +1460,10 @@ int main(void)
     hevcFrameSessionCheck(spec, true);
     hevcFrameSessionCheck(spec, false);
     EXPECT(gWaits == 0, "HEVC frame session checks used %d nvenc_wait calls, expected 0", gWaits);
+
+    framePipelineCheck(spec, kCMVideoCodecType_H264);
+    framePipelineCheck(spec, kCMVideoCodecType_HEVC);
+    EXPECT(gWaits == 0, "async frame pipeline checks used %d nvenc_wait calls, expected 0", gWaits);
 
     // Async tile pipelining: all 4 tiles submit concurrently with kVTEncodeInfo_Asynchronous before any completes.
     gLayout = TEGRA_NVENC_LAYOUT_TILED16;

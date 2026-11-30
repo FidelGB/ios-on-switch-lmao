@@ -215,6 +215,15 @@ TEST(AVDHotPathWiring, DecoderUsesSingleOwnerGateAndZeroCopySubmitPacket)
     const std::string submit = Body(client, "int nvdec_submit(");
     EXPECT_THAT(submit, HasSubstr("&c->submitPacket.submit"));
     EXPECT_THAT(submit, HasSubstr("IOConnectCallStructMethod("));
+    EXPECT_THAT(submit, HasSubstr("size != sizeof(*reply)"));
+    EXPECT_THAT(Body(client, "kern_return_t nvdec_tunnel("), HasSubstr("size != outSize"));
+    EXPECT_THAT(Body(client, "NVDECClient *nvdec_open("), HasSubstr("static _Atomic uint32_t admitted"));
+
+    const std::string listener = SourceText("../../AVD/NVDECListener.c");
+    const std::string start = Body(listener, "NVDECListener *nvdec_listener_start(");
+    const auto elseBranch = start.find("} else {");
+    ASSERT_NE(elseBranch, std::string::npos);
+    EXPECT_THAT(start.substr(elseBranch), HasSubstr("mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_RECEIVE, -1)"));
 }
 
 TEST(AVDDecoderGate, UncontendedFastPathTakesNoMutexAndContendedSerializesCleanly)

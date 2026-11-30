@@ -14,7 +14,7 @@ extern os_log_t gLog;
 
 enum {
     kCompletedRing = 16,
-    kTilePool = 16,
+    kItemPool = 16,
 };
 
 typedef struct {
@@ -23,18 +23,22 @@ typedef struct {
     AVEJobStatus status;
 } CompletedJob;
 
-typedef struct PendingTile {
-    struct PendingTile *next;
+typedef struct PendingItem {
+    struct PendingItem *next;
     VTEncoderTile tile;
+    VTVideoEncoderFrame frame;
     CVPixelBufferRef source;
+    CMTime pts, duration;
     uint64_t sequence;
     uint64_t began, copied;
     uint32_t fence;
     int slotIndex;  // -1: no NVENC job (immediate error)
     bool done;
+    bool key, reference, depended, forceKey, hadSubmitError;
     OSStatus immediateError;
+    AVEFrameState preState;
     AVEJobStatus jobStatus;
-} PendingTile;
+} PendingItem;
 
 struct AVEEmitter {
     pthread_mutex_t lock;
@@ -42,46 +46,50 @@ struct AVEEmitter {
     dispatch_queue_t queue;
     uint32_t references;  // under lock: the encoder's plus any active drain
     bool closed;
+    bool frameMode;
+    bool recoveryNeeded;
     CompletedJob completed[kCompletedRing];
     uint32_t completedCursor;
     VTTileEncoderSession tileSession;
+    VTVideoEncoderSession frameSession;
     CMVideoFormatDescriptionRef format;
     AVETileSlot slots[AVE_TILE_SLOTS];
     bool slotBusy[AVE_TILE_SLOTS];
     uint32_t slotCount, bitstreamBytes;
     uint8_t *avcc;
     size_t avccCap;
-    AVETileStats stats;
+    AVETileStats tileStats;
+    AVEFrameStats frameStats;
     void *statsContext;
-    PendingTile *head, *tail;
-    PendingTile tilePool[kTilePool];
-    PendingTile *freeTiles;
+    PendingItem *head, *tail;
+    PendingItem itemPool[kItemPool];
+    PendingItem *freeItems;
     uint64_t pushed, emittedThrough;
     pthread_t drainer;
     uint32_t draining;
 };
 
-static bool isPooledTile(const AVEEmitter *e, const PendingTile *t)
+static bool isPooledItem(const AVEEmitter *e, const PendingItem *t)
 {
-    return t >= &e->tilePool[0] && t < &e->tilePool[kTilePool];
+    return t >= &e->itemPool[0] && t < &e->itemPool[kItemPool];
 }
 
-static PendingTile *allocTileLocked(AVEEmitter *e)
+static PendingItem *allocItemLocked(AVEEmitter *e)
 {
-    PendingTile *t = e->freeTiles;
+    PendingItem *t = e->freeItems;
     if (t) {
-        e->freeTiles = t->next;
+        e->freeItems = t->next;
         memset(t, 0, sizeof(*t));
         return t;
     }
     return calloc(1, sizeof(*t));
 }
 
-static void freeTileLocked(AVEEmitter *e, PendingTile *t)
+static void freeItemLocked(AVEEmitter *e, PendingItem *t)
 {
-    if (isPooledTile(e, t)) {
-        t->next = e->freeTiles;
-        e->freeTiles = t;
+    if (isPooledItem(e, t)) {
+        t->next = e->freeItems;
+        e->freeItems = t;
         return;
     }
     free(t);
@@ -103,6 +111,15 @@ static void recordCompletedLocked(AVEEmitter *e, uint32_t fence, AVEJobStatus st
     *slot = (CompletedJob){.fence = fence, .valid = true, .status = status};
 }
 
+static bool allItemsDoneLocked(const AVEEmitter *e)
+{
+    for (const PendingItem *t = e->head; t; t = t->next) {
+        if (!t->done)
+            return false;
+    }
+    return true;
+}
+
 static void dropUnlocked(AVEEmitter *e)
 {
     pthread_mutex_lock(&e->lock);
@@ -111,11 +128,11 @@ static void dropUnlocked(AVEEmitter *e)
     if (!last)
         return;
     while (e->head) {
-        PendingTile *t = e->head;
+        PendingItem *t = e->head;
         e->head = t->next;
         if (t->source)
             CVPixelBufferRelease(t->source);
-        if (!isPooledTile(e, t))
+        if (!isPooledItem(e, t))
             free(t);
     }
     free(e->avcc);
@@ -127,7 +144,7 @@ static void dropUnlocked(AVEEmitter *e)
     free(e);
 }
 
-static OSStatus buildTileSample(const AVEEmitter *e, const PendingTile *t, size_t *outSize, CMSampleBufferRef *out)
+static OSStatus buildTileSample(const AVEEmitter *e, const PendingItem *t, size_t *outSize, CMSampleBufferRef *out)
 {
     *outSize = 0;
     *out = NULL;
@@ -162,52 +179,168 @@ static OSStatus buildTileSample(const AVEEmitter *e, const PendingTile *t, size_
     return status;
 }
 
+static OSStatus buildFrameSample(const AVEEmitter *e, const PendingItem *t, size_t size, CMSampleBufferRef *out)
+{
+    *out = NULL;
+    CMBlockBufferRef block = NULL;
+    OSStatus status = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL, size, kCFAllocatorDefault, NULL, 0,
+                                                         size, kCMBlockBufferAssureMemoryNowFlag, &block);
+    if (!status)
+        status = CMBlockBufferReplaceDataBytes(e->avcc, block, 0, size);
+    CMSampleBufferRef sample = NULL;
+    const CMSampleTimingInfo timing = {t->duration, t->pts, t->pts};
+    if (!status)
+        status = CMSampleBufferCreateReady(kCFAllocatorDefault, block, e->format, 1, 1, &timing, 1, &size, &sample);
+    if (block)
+        CFRelease(block);
+    if (status)
+        return status;
+    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample, true);
+    if (attachments && CFArrayGetCount(attachments)) {
+        CFMutableDictionaryRef a = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
+        CFDictionarySetValue(a, kCMSampleAttachmentKey_NotSync, t->key ? kCFBooleanFalse : kCFBooleanTrue);
+        CFDictionarySetValue(a, kCMSampleAttachmentKey_DependsOnOthers, t->key ? kCFBooleanFalse : kCFBooleanTrue);
+        CFDictionarySetValue(a, kCMSampleAttachmentKey_IsDependedOnByOthers,
+                             t->depended ? kCFBooleanTrue : kCFBooleanFalse);
+    }
+    *out = sample;
+    return noErr;
+}
+
+static void popAndReleaseSlotLocked(AVEEmitter *e, PendingItem *t)
+{
+    e->head = t->next;
+    if (!e->head)
+        e->tail = NULL;
+    if (t->slotIndex >= 0 && (uint32_t)t->slotIndex < e->slotCount)
+        e->slotBusy[t->slotIndex] = false;
+    if (t->sequence > e->emittedThrough)
+        e->emittedThrough = t->sequence;
+    pthread_cond_broadcast(&e->cond);
+    freeItemLocked(e, t);
+}
+
 // Called with e->lock held; returns with e->lock released.
-static void drainTilesLocked(AVEEmitter *e)
+static void drainItemsLocked(AVEEmitter *e)
 {
     const pthread_t self = pthread_self();
-    if ((e->draining && !pthread_equal(e->drainer, self)) || !e->head || !e->head->done) {
+    if ((e->draining && !pthread_equal(e->drainer, self)) || !e->head || !e->head->done || e->recoveryNeeded) {
         pthread_mutex_unlock(&e->lock);
         return;
     }
     e->draining++;
     e->drainer = self;
     e->references++;
-    while (e->head && e->head->done) {
-        PendingTile *t = e->head;
+    while (e->head && e->head->done && !e->recoveryNeeded) {
+        PendingItem *t = e->head;
+        if (!e->frameMode) {
+            e->head = t->next;
+            if (!e->head)
+                e->tail = NULL;
+            const VTTileEncoderSession session = e->closed ? NULL : e->tileSession;
+            const AVETileStats stats = e->tileStats;
+            void *statsContext = e->statsContext;
+            pthread_mutex_unlock(&e->lock);
+
+            CMSampleBufferRef sample = NULL;
+            size_t size = 0;
+            const OSStatus status = session ? buildTileSample(e, t, &size, &sample) : t->immediateError;
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+            const uint64_t finished = mach_absolute_time();
+            if (stats && t->slotIndex >= 0)
+                stats(statsContext, status, size, t->copied - t->began, finished - t->copied);
+#else
+            if (stats && t->slotIndex >= 0)
+                stats(statsContext, status, size, 0, 0);
+#endif
+            if (session)
+                VTEncoderSessionEmitEncodedTile(session, t->tile, status, status ? kVTEncodeInfo_FrameDropped : 0,
+                                                sample);
+            if (sample)
+                CFRelease(sample);
+            if (t->source)
+                CVPixelBufferRelease(t->source);
+
+            pthread_mutex_lock(&e->lock);
+            if (t->slotIndex >= 0 && (uint32_t)t->slotIndex < e->slotCount)
+                e->slotBusy[t->slotIndex] = false;
+            if (t->sequence > e->emittedThrough)
+                e->emittedThrough = t->sequence;
+            pthread_cond_broadcast(&e->cond);
+            freeItemLocked(e, t);
+            continue;
+        }
+
+        const VTVideoEncoderSession session = e->closed ? NULL : e->frameSession;
+        const AVEFrameStats stats = e->frameStats;
+        void *statsContext = e->statsContext;
+        if (t->slotIndex >= 0 && session) {
+            const AVEJobStatus *s = &t->jobStatus;
+            const uint32_t produced = (s->total_bit_count + 7) / 8;
+            if (s->result || s->ucode_error_status || !produced || produced > e->bitstreamBytes) {
+                e->recoveryNeeded = true;
+                pthread_cond_broadcast(&e->cond);
+                break;
+            }
+            pthread_mutex_unlock(&e->lock);
+            const uint8_t *bs = e->slots[t->slotIndex].bitstreamVA;
+            const size_t size = h264enc_annexb_to_avcc(bs, produced, e->avcc, e->avccCap);
+            if (!size) {
+                pthread_mutex_lock(&e->lock);
+                if (!e->closed) {
+                    e->recoveryNeeded = true;
+                    pthread_cond_broadcast(&e->cond);
+                    break;
+                }
+                CVPixelBufferRef src = t->source;
+                t->source = NULL;
+                popAndReleaseSlotLocked(e, t);
+                pthread_mutex_unlock(&e->lock);
+                if (src)
+                    CVPixelBufferRelease(src);
+                pthread_mutex_lock(&e->lock);
+                continue;
+            }
+            CMSampleBufferRef sample = NULL;
+            const OSStatus status = buildFrameSample(e, t, size, &sample);
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+            const uint64_t finished = mach_absolute_time();
+            if (stats)
+                stats(statsContext, status, t->key, status ? 0 : size, t->copied - t->began, finished - t->copied);
+#else
+            if (stats)
+                stats(statsContext, status, t->key, status ? 0 : size, 0, 0);
+#endif
+            VTEncoderSessionEmitEncodedFrame(session, t->frame, status, status ? kVTEncodeInfo_FrameDropped : 0,
+                                             sample);
+            if (sample)
+                CFRelease(sample);
+            if (t->source) {
+                CVPixelBufferRelease(t->source);
+                t->source = NULL;
+            }
+            pthread_mutex_lock(&e->lock);
+            popAndReleaseSlotLocked(e, t);
+            continue;
+        }
+
         e->head = t->next;
         if (!e->head)
             e->tail = NULL;
-        const VTTileEncoderSession session = e->closed ? NULL : e->tileSession;
-        const AVETileStats stats = e->stats;
-        void *statsContext = e->statsContext;
+        CVPixelBufferRef src = t->source;
+        t->source = NULL;
         pthread_mutex_unlock(&e->lock);
-
-        CMSampleBufferRef sample = NULL;
-        size_t size = 0;
-        const OSStatus status = session ? buildTileSample(e, t, &size, &sample) : t->immediateError;
-#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
-        const uint64_t finished = mach_absolute_time();
-        if (stats && t->slotIndex >= 0)
-            stats(statsContext, status, size, t->copied - t->began, finished - t->copied);
-#else
-        if (stats && t->slotIndex >= 0)
-            stats(statsContext, status, size, 0, 0);
-#endif
         if (session)
-            VTEncoderSessionEmitEncodedTile(session, t->tile, status, status ? kVTEncodeInfo_FrameDropped : 0, sample);
-        if (sample)
-            CFRelease(sample);
-        if (t->source)
-            CVPixelBufferRelease(t->source);
-
+            VTEncoderSessionEmitEncodedFrame(session, t->frame, t->immediateError, kVTEncodeInfo_FrameDropped, NULL);
+        if (src)
+            CVPixelBufferRelease(src);
         pthread_mutex_lock(&e->lock);
         if (t->slotIndex >= 0 && (uint32_t)t->slotIndex < e->slotCount)
             e->slotBusy[t->slotIndex] = false;
         if (t->sequence > e->emittedThrough)
             e->emittedThrough = t->sequence;
         pthread_cond_broadcast(&e->cond);
-        freeTileLocked(e, t);
+        freeItemLocked(e, t);
     }
     e->draining--;
     pthread_cond_broadcast(&e->cond);
@@ -228,9 +361,9 @@ AVEEmitter *ave_emitter_create(void)
     pthread_mutex_init(&e->lock, NULL);
     pthread_cond_init(&e->cond, NULL);
     e->references = 1;
-    for (uint32_t i = 0; i < kTilePool; i++) {
-        e->tilePool[i].next = e->freeTiles;
-        e->freeTiles = &e->tilePool[i];
+    for (uint32_t i = 0; i < kItemPool; i++) {
+        e->itemPool[i].next = e->freeItems;
+        e->freeItems = &e->itemPool[i];
     }
     return e;
 }
@@ -243,6 +376,7 @@ void ave_emitter_close(AVEEmitter *e)
     pthread_mutex_lock(&e->lock);
     e->closed = true;
     e->tileSession = NULL;
+    e->frameSession = NULL;
     pthread_cond_broadcast(&e->cond);
     while (e->draining && !pthread_equal(e->drainer, self))
         pthread_cond_wait(&e->cond, &e->lock);
@@ -267,21 +401,21 @@ void ave_emitter_completed(void *emitter, uint32_t fence, int result, uint32_t e
 {
     AVEEmitter *e = emitter;
     const AVEJobStatus status = {result, error_status, ucode_error_status, total_bit_count};
-    bool matchedTile = false;
+    bool matched = false;
     pthread_mutex_lock(&e->lock);
-    for (PendingTile *t = e->head; t; t = t->next) {
+    for (PendingItem *t = e->head; t; t = t->next) {
         if (t->slotIndex >= 0 && t->fence == fence && !t->done) {
             t->done = true;
             t->jobStatus = status;
-            matchedTile = true;
+            matched = true;
             break;
         }
     }
-    if (!matchedTile)
+    if (!matched)
         recordCompletedLocked(e, fence, status);
     pthread_cond_broadcast(&e->cond);
-    if (matchedTile) {
-        drainTilesLocked(e);
+    if (matched && !e->recoveryNeeded) {
+        drainItemsLocked(e);
         return;
     }
     pthread_mutex_unlock(&e->lock);
@@ -303,9 +437,10 @@ bool ave_emitter_await(AVEEmitter *e, uint32_t fence, AVEJobStatus *out)
     return true;
 }
 
-bool ave_emitter_configure_tiles(AVEEmitter *e, VTTileEncoderSession session, CMVideoFormatDescriptionRef format,
-                                 const AVETileSlot *slots, uint32_t slotCount, uint32_t bitstreamBytes,
-                                 AVETileStats stats, void *statsContext)
+static bool configureCommon(AVEEmitter *e, CMVideoFormatDescriptionRef format, const AVETileSlot *slots,
+                            uint32_t slotCount, uint32_t bitstreamBytes, bool frameMode,
+                            VTTileEncoderSession tileSession, VTVideoEncoderSession frameSession,
+                            AVETileStats tileStats, AVEFrameStats frameStats, void *statsContext)
 {
     if (!e || !slotCount || slotCount > AVE_TILE_SLOTS)
         return false;
@@ -317,7 +452,10 @@ bool ave_emitter_configure_tiles(AVEEmitter *e, VTTileEncoderSession session, CM
     free(e->avcc);
     e->avcc = avcc;
     e->avccCap = cap;
-    e->tileSession = session;
+    e->frameMode = frameMode;
+    e->recoveryNeeded = false;
+    e->tileSession = tileSession;
+    e->frameSession = frameSession;
     if (format)
         CFRetain(format);
     if (e->format)
@@ -327,19 +465,39 @@ bool ave_emitter_configure_tiles(AVEEmitter *e, VTTileEncoderSession session, CM
     memset(e->slotBusy, 0, sizeof(e->slotBusy));
     e->slotCount = slotCount;
     e->bitstreamBytes = bitstreamBytes;
-    e->stats = stats;
+    e->tileStats = tileStats;
+    e->frameStats = frameStats;
     e->statsContext = statsContext;
     pthread_mutex_unlock(&e->lock);
     return true;
 }
 
-int ave_emitter_acquire_tile_slot(AVEEmitter *e)
+bool ave_emitter_configure_tiles(AVEEmitter *e, VTTileEncoderSession session, CMVideoFormatDescriptionRef format,
+                                 const AVETileSlot *slots, uint32_t slotCount, uint32_t bitstreamBytes,
+                                 AVETileStats stats, void *statsContext)
+{
+    return configureCommon(e, format, slots, slotCount, bitstreamBytes, false, session, NULL, stats, NULL,
+                           statsContext);
+}
+
+bool ave_emitter_configure_frames(AVEEmitter *e, VTVideoEncoderSession session, CMVideoFormatDescriptionRef format,
+                                  const AVETileSlot *slots, uint32_t slotCount, uint32_t bitstreamBytes,
+                                  AVEFrameStats stats, void *statsContext)
+{
+    return configureCommon(e, format, slots, slotCount, bitstreamBytes, true, NULL, session, NULL, stats, statsContext);
+}
+
+static int acquireSlot(AVEEmitter *e, bool checkRecovery)
 {
     pthread_mutex_lock(&e->lock);
     for (;;) {
         if (e->closed) {
             pthread_mutex_unlock(&e->lock);
             return -1;
+        }
+        if (checkRecovery && e->recoveryNeeded) {
+            pthread_mutex_unlock(&e->lock);
+            return AVE_SLOT_RECOVERY;
         }
         for (uint32_t i = 0; i < e->slotCount; i++) {
             if (!e->slotBusy[i]) {
@@ -352,7 +510,7 @@ int ave_emitter_acquire_tile_slot(AVEEmitter *e)
     }
 }
 
-void ave_emitter_release_tile_slot(AVEEmitter *e, int slotIndex)
+static void releaseSlot(AVEEmitter *e, int slotIndex)
 {
     if (!e || slotIndex < 0)
         return;
@@ -363,11 +521,55 @@ void ave_emitter_release_tile_slot(AVEEmitter *e, int slotIndex)
     pthread_mutex_unlock(&e->lock);
 }
 
+int ave_emitter_acquire_tile_slot(AVEEmitter *e)
+{
+    return acquireSlot(e, false);
+}
+
+void ave_emitter_release_tile_slot(AVEEmitter *e, int slotIndex)
+{
+    releaseSlot(e, slotIndex);
+}
+
+int ave_emitter_acquire_frame_slot(AVEEmitter *e)
+{
+    return acquireSlot(e, true);
+}
+
+void ave_emitter_release_frame_slot(AVEEmitter *e, int slotIndex)
+{
+    releaseSlot(e, slotIndex);
+}
+
+static void enqueueItemLocked(AVEEmitter *e, PendingItem *t)
+{
+    t->done = t->slotIndex < 0;
+    t->sequence = ++e->pushed;
+    if (!t->done) {
+        CompletedJob *early = findCompletedLocked(e, t->fence);
+        if (early) {
+            t->done = true;
+            t->jobStatus = early->status;
+            early->valid = false;
+        }
+    }
+    if (e->tail)
+        e->tail->next = t;
+    else
+        e->head = t;
+    e->tail = t;
+    if (!e->recoveryNeeded && e->head->done) {
+        drainItemsLocked(e);
+        return;
+    }
+    pthread_mutex_unlock(&e->lock);
+}
+
 void ave_emitter_push_tile(AVEEmitter *e, VTEncoderTile tile, CVPixelBufferRef source, int slotIndex, uint32_t fence,
                            uint64_t began, uint64_t copied, OSStatus immediateError)
 {
     pthread_mutex_lock(&e->lock);
-    PendingTile *t = allocTileLocked(e);
+    PendingItem *t = e->closed ? NULL : allocItemLocked(e);
     if (!t) {
         if (slotIndex >= 0 && (uint32_t)slotIndex < e->slotCount) {
             e->slotBusy[slotIndex] = false;
@@ -385,26 +587,39 @@ void ave_emitter_push_tile(AVEEmitter *e, VTEncoderTile tile, CVPixelBufferRef s
     t->fence = fence;
     t->slotIndex = slotIndex;
     t->immediateError = immediateError;
-    t->done = slotIndex < 0;
-    t->sequence = ++e->pushed;
-    if (!t->done) {
-        CompletedJob *early = findCompletedLocked(e, fence);
-        if (early) {
-            t->done = true;
-            t->jobStatus = early->status;
-            early->valid = false;
+    enqueueItemLocked(e, t);
+}
+
+void ave_emitter_push_frame(AVEEmitter *e, const AVEFrameWork *work)
+{
+    pthread_mutex_lock(&e->lock);
+    PendingItem *t = e->closed ? NULL : allocItemLocked(e);
+    if (!t) {
+        if (work->slotIndex >= 0 && (uint32_t)work->slotIndex < e->slotCount) {
+            e->slotBusy[work->slotIndex] = false;
+            pthread_cond_broadcast(&e->cond);
         }
-    }
-    if (e->tail)
-        e->tail->next = t;
-    else
-        e->head = t;
-    e->tail = t;
-    if (e->head->done) {
-        drainTilesLocked(e);
+        pthread_mutex_unlock(&e->lock);
+        if (work->source)
+            CVPixelBufferRelease(work->source);
         return;
     }
-    pthread_mutex_unlock(&e->lock);
+    t->frame = work->frame;
+    t->source = work->source;
+    t->pts = work->pts;
+    t->duration = work->duration;
+    t->began = work->began;
+    t->copied = work->copied;
+    t->fence = work->fence;
+    t->slotIndex = work->slotIndex;
+    t->immediateError = work->immediateError;
+    t->key = work->key;
+    t->reference = work->reference;
+    t->depended = work->depended;
+    t->forceKey = work->forceKey;
+    t->hadSubmitError = work->hadSubmitError;
+    t->preState = work->preState;
+    enqueueItemLocked(e, t);
 }
 
 void ave_emitter_flush_tiles(AVEEmitter *e)
@@ -416,11 +631,87 @@ void ave_emitter_flush_tiles(AVEEmitter *e)
     const uint64_t target = e->pushed;
     while (!e->closed && e->emittedThrough < target) {
         if (e->head && e->head->done && (!e->draining || pthread_equal(e->drainer, self))) {
-            drainTilesLocked(e);
+            drainItemsLocked(e);
             pthread_mutex_lock(&e->lock);
             continue;
         }
         pthread_cond_wait(&e->cond, &e->lock);
     }
     pthread_mutex_unlock(&e->lock);
+}
+
+bool ave_emitter_flush_frames(AVEEmitter *e)
+{
+    if (!e)
+        return false;
+    const pthread_t self = pthread_self();
+    pthread_mutex_lock(&e->lock);
+    const uint64_t target = e->pushed;
+    while (!e->closed && !e->recoveryNeeded && e->emittedThrough < target) {
+        if (e->head && e->head->done && (!e->draining || pthread_equal(e->drainer, self))) {
+            drainItemsLocked(e);
+            pthread_mutex_lock(&e->lock);
+            continue;
+        }
+        pthread_cond_wait(&e->cond, &e->lock);
+    }
+    const bool needsRecovery = !e->closed && e->recoveryNeeded;
+    pthread_mutex_unlock(&e->lock);
+    return needsRecovery;
+}
+
+uint32_t ave_emitter_take_recovery_frames(AVEEmitter *e, AVEFrameWork **out)
+{
+    *out = NULL;
+    if (!e)
+        return 0;
+    pthread_mutex_lock(&e->lock);
+    while (!e->closed && (e->draining || !allItemsDoneLocked(e)))
+        pthread_cond_wait(&e->cond, &e->lock);
+    if (e->closed) {
+        pthread_mutex_unlock(&e->lock);
+        return 0;
+    }
+    uint32_t count = 0;
+    for (const PendingItem *t = e->head; t; t = t->next)
+        count++;
+    AVEFrameWork *items = count ? calloc(count, sizeof(*items)) : NULL;
+    uint32_t taken = 0;
+    while (e->head) {
+        PendingItem *t = e->head;
+        e->head = t->next;
+        if (items) {
+            items[taken++] = (AVEFrameWork){
+                .frame = t->frame,
+                .source = t->source,
+                .pts = t->pts,
+                .duration = t->duration,
+                .began = t->began,
+                .copied = t->copied,
+                .fence = t->fence,
+                .slotIndex = t->slotIndex,
+                .immediateError = t->immediateError,
+                .key = t->key,
+                .reference = t->reference,
+                .depended = t->depended,
+                .forceKey = t->forceKey,
+                .hadSubmitError = t->hadSubmitError,
+                .preState = t->preState,
+                .jobStatus = t->jobStatus,
+            };
+            t->source = NULL;
+        } else if (t->source) {
+            CVPixelBufferRelease(t->source);
+            t->source = NULL;
+        }
+        freeItemLocked(e, t);
+    }
+    e->tail = NULL;
+    memset(e->slotBusy, 0, sizeof(e->slotBusy));
+    e->recoveryNeeded = false;
+    e->emittedThrough = e->pushed;
+    pthread_cond_broadcast(&e->cond);
+    pthread_mutex_unlock(&e->lock);
+    *out = items;
+    return taken;
 }

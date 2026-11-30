@@ -1599,7 +1599,7 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
             switch_dcache_sync();
         }
         const uint64_t t = first + count;
-        if (t > __atomic_load_n(&ctrl->out_written, __ATOMIC_RELAXED))
+        if (t > __atomic_load_n(&ctrl->out_written, __ATOMIC_ACQUIRE))
             __atomic_store_n(&ctrl->out_written, t, __ATOMIC_RELEASE);
 #if SWITCH_DEBUG
         ctrl->io_cycles = ctrl->io_cycles + 1;

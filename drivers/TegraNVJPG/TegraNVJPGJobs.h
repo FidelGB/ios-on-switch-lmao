@@ -41,6 +41,7 @@ struct Job {
     } phase;
     bool woken, engineEnded, repacked;
     void *hold;                         // the destination's layout, held until the decode has ended (routeJob)
+    switch_gpu_cpu_lease *directLease;  // exclusive destination write lease for direct decodes
     const SwitchNVJPGMapping *mapping;  // a direct decode's destination pages, as NVJPG writes them
     TegraNVJPGRepackRun repack;
     int engineResult;
@@ -64,9 +65,11 @@ extern IOLock *gQueueLock;
 // TEGRA_NVJPG_OUT_COUNT.
 void refused(const char *why, uint32_t format);
 TegraNVJPGSurface surfaceDesc(const TegraVICSurfaceDesc &v);
-Job *allocJob(uint64_t scanBytes = 0);
-// A free scan slot for a scan of `bytes`, waited for when every slot holds a queued decode
-SwitchNVJPGScan *takeScan(uint64_t bytes);
+Job *allocJob(uint64_t scanBytes = 0, bool nonBlocking = false, bool *scanFull = nullptr);
+// A free scan slot for a scan of `bytes`; returns nullptr immediately when `nonBlocking` and all slots are busy.
+SwitchNVJPGScan *takeScan(uint64_t bytes, bool nonBlocking = false);
+void trimScans(uint64_t budgetBytes, uint64_t reserveBytes = 0);
+void idleReclaim();
 void dropJob(Job *job);
 void queueJob(Job *job);
 // Returns true if completed inline; false if queued for engineThread (caller waits on job->done).

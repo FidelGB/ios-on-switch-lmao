@@ -36,6 +36,7 @@ std::vector<uint32_t> publishedWords;
 uint32_t arena[SWITCH_HOST1X_ARENA_WORDS], reservedWords, submittedSyncpt, submittedThreshold;
 uint32_t arenaShort, arenaWaits, cancels, reservedCapacity;
 uint32_t begins, aborts, commits, retained, bridges, released, roomWaits, submits, powerUses, powerDones;
+uint32_t settledStatusCalls;
 int bridgeError, bridgeFailed, submitError, retainError, statusError, powerError, semanticResult = 1, batchSettled = 1;
 std::vector<switch_host1x_fence *> fences;
 std::vector<uint32_t> fenceBounds, watchedBounds;
@@ -95,6 +96,12 @@ struct TestGatePlatform {
     {
         ++armed;
     }
+
+    void cancel()
+    {}
+
+    void stop()
+    {}
 
     uint64_t nowUs()
     {
@@ -536,11 +543,16 @@ void switch_nvdec_power_lost()
         testGate->lost();
 }
 
-void switch_nvdec_power_hold_locked()
-{}
+bool switch_nvdec_power_hold()
+{
+    EXPECT_FALSE(powerLock->locked);
+    return enginePowered;
+}
 
 void switch_nvdec_power_release()
-{}
+{
+    EXPECT_FALSE(powerLock->locked);
+}
 
 bool switch_nvdec_semantics_start(uint32_t, void (*)(uint32_t, switch_gpu_event_waits *))
 {
@@ -592,6 +604,7 @@ int switch_gpu_event_waits_cached_status(const switch_gpu_event_waits *)
 
 int switch_gpu_event_waits_settled_status(const switch_gpu_event_waits *)
 {
+    ++settledStatusCalls;
     return batchSettled;
 }
 
@@ -635,7 +648,7 @@ protected:
     {
         begins = aborts = commits = retained = bridges = released = roomWaits = submits = preparedBatches = 0;
         reservedWords = submittedSyncpt = submittedThreshold = arenaShort = arenaWaits = cancels = reservedCapacity = 0;
-        powerUses = powerDones = 0;
+        powerUses = powerDones = settledStatusCalls = 0;
         dcacheOps = dcacheBarriers = dcacheUnderQueueLock = 0;
         cpuAcquires = cpuPublishes = cpuReleases = 0;
         switch_test_queue_locks = switch_test_ionew_zero_calls = 0;
@@ -655,6 +668,7 @@ protected:
         publishedWords.clear();
         gQueue = {};
         gQueueWaiters = 0;
+        gSuspendWaiters = 0;
         gSetupInUse = 0;
         gSubmissionInUse = 0;
         for (uint32_t &slot : gSlotSetup)
@@ -662,7 +676,7 @@ protected:
         nextTestSequence += 4096;
         gQueue.submitted = gQueue.completed = nextTestSequence;
         gCompleted = nextTestSequence;
-        gFailed = gSuspended = gCancelling = gRecovered = gRecoveredReady = false;
+        gFailed = gSuspended = gSuspending = gCancelling = gRecovered = gRecoveredReady = false;
         hardware = static_cast<uint32_t>(nextTestSequence);
         engineSteps.clear();
         switch_test_log().clear();
@@ -1031,18 +1045,34 @@ TEST_F(SwitchNVDECSubmitTest, TheFilterStatusIsCertainOnlyOnceTheSyncpointIsAtTh
     ASSERT_EQ(submit(), 0);
     auto plain = lastToken();
     EXPECT_NE(gQueue.jobs[gQueue.head].semantics, nullptr);
+    const uint32_t settledCallsAfterSubmit = settledStatusCalls;
     EXPECT_EQ(switch_nvdec_token_filter_status(&plain), 0) << "its syncpoint short of its fence";
     hardware = static_cast<uint32_t>(plain.value);
     EXPECT_EQ(switch_nvdec_token_filter_status(&plain), 1) << "a batch with no waits, before its retirement";
-    batchSettled = 0;
-    EXPECT_EQ(switch_nvdec_token_filter_status(&plain), 0) << "a batch with waits still out";
-    batchSettled = 1;
+    EXPECT_EQ(settledStatusCalls, settledCallsAfterSubmit) << "filter must never dereference job.semantics";
+    auto zero = plain;
+    zero.value = 0;
+    EXPECT_EQ(switch_nvdec_token_filter_status(&zero), 0);
     auto other = plain;
     other.queue = gSyncpt + 1;
     EXPECT_EQ(switch_nvdec_token_filter_status(&other), 0);
     interrupt(0);
     semantic(plain.value);
     EXPECT_EQ(switch_nvdec_token_filter_status(&plain), 0) << "retired: its slot is no longer the job's";
+
+    // A batch with waits still out at submit stays pending until semanticRetired updates the scalar slot state.
+    batchSettled = 0;
+    ASSERT_EQ(submit(), 0);
+    batchSettled = 1;
+    auto pending = lastToken();
+    hardware = static_cast<uint32_t>(pending.value);
+    const uint32_t settledCallsBeforePendingFilter = settledStatusCalls;
+    EXPECT_EQ(switch_nvdec_token_filter_status(&pending), 0) << "a batch with waits still out";
+    semantic(pending.value);
+    EXPECT_EQ(switch_nvdec_token_filter_status(&pending), 1) << "settled OK via atomic scalar state";
+    EXPECT_EQ(settledStatusCalls, settledCallsBeforePendingFilter) << "filter never dereferences job.semantics";
+    interrupt(1);
+    EXPECT_EQ(switch_nvdec_token_filter_status(&pending), 0) << "retired";
 
     gpu();
     ASSERT_EQ(submit(), 0);
@@ -1051,8 +1081,34 @@ TEST_F(SwitchNVDECSubmitTest, TheFilterStatusIsCertainOnlyOnceTheSyncpointIsAtTh
     EXPECT_EQ(switch_nvdec_token_filter_status(&bridgedDecode), 0) << "its GPU producer's bridge still out";
     bridged(0, -5);
     EXPECT_EQ(switch_nvdec_token_filter_status(&bridgedDecode), 0);
-    interrupt(1);
+    interrupt(2);
     semantic(bridgedDecode.value);
+}
+
+TEST_F(SwitchNVDECSubmitTest, DrainParkAllowsCancelAndSuspendRetryWithoutHoldingPowerLock)
+{
+    ASSERT_EQ(submit(), 0);
+    const uint64_t stalled = gQueue.submitted;
+    ASSERT_EQ(submit(), 0);
+    const uint64_t behind = gQueue.submitted;
+    semantic(stalled);
+    semantic(behind);
+    outlived(0);
+    switch_test_while_asleep = [] {
+        EXPECT_FALSE(powerLock->locked);
+        runCancellation();
+        reachedInterrupts();
+    };
+    ASSERT_TRUE(switch_nvdec_jobs_park(true));
+    EXPECT_EQ(gQueue.count, 0u);
+    EXPECT_TRUE(gSuspended);
+    EXPECT_TRUE(gSuspending);
+    EXPECT_EQ(submit(), kRetryAfterSuspend) << "publish backs out so run() drops gGate before suspend";
+    switch_nvdec_jobs_unsuspend();
+    EXPECT_FALSE(gSuspending);
+    switch_nvdec_jobs_resume(true, hardware);
+    EXPECT_FALSE(gSuspended);
+    ASSERT_EQ(submit(), 0);
 }
 
 TEST_F(SwitchNVDECSubmitTest, CompletedHardwareWithFailedProducerRetiresOnlyItsOwnJob)

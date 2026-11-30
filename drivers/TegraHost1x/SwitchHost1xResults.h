@@ -6,6 +6,25 @@
 #include "../TegraGM20B/SwitchGpuBacking.h"
 
 struct switch_gpu_bridge;
+struct switch_gpu_event_waits;
+
+struct SwitchHost1xSemanticNode {
+    switch_gpu_backing_token token;
+    switch_gpu_event_waits *batch;
+    uint32_t slot;
+};
+
+struct SwitchHost1xSemanticState {
+    static constexpr uint32_t kMaxSlots = 32;
+    IOLock *lock = nullptr;
+    SwitchHost1xSemanticNode nodes[kMaxSlots] = {};
+    uint32_t syncpoint = 0, pending = 0;
+    void (*retired)(uint32_t slot, switch_gpu_event_waits *batch) = nullptr;
+};
+
+// Kernel C++ does not coalesce template inline variables across translation units.
+extern SwitchHost1xSemanticState switch_vic_semantic_state;
+extern SwitchHost1xSemanticState switch_nvdec_semantic_state;
 
 struct SwitchHost1xResult {
     SwitchHost1xResult *next = nullptr;

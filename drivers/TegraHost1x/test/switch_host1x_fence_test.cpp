@@ -191,6 +191,12 @@ bool switch_dma_alloc(switch_dma_buffer *out, size_t size, uint64_t, IOOptionBit
     return true;
 }
 
+void switch_dma_free(switch_dma_buffer *buffer)
+{
+    if (buffer)
+        *buffer = {};
+}
+
 IOService *switch_interrupt_nub(uint32_t, bool)
 {
     static IOService nub;
@@ -223,10 +229,10 @@ struct Host1xFence : testing::Test {
                 value(id) = 0;
         }
         switch_test_sleep = nullptr;
-        switch_test_kicks = switch_test_wakeups = switch_test_bounds_cancels = 0;
+        switch_test_kicks = switch_test_wakeups = switch_test_bounds_cancels = switch_test_bounds_cancel_waits = 0;
         switch_test_now = 1000;
         switch_test_bounds_at = 0;
-        gBoundsAt = 0;
+        gBoundsDesired = gBoundsGen = gBoundsArmedAt = gBoundsAppliedGen = 0;
         gSignals.assign(8, {});
         gOrder.clear();
         switch_test_preemption_off = 0;
@@ -589,10 +595,12 @@ TEST_F(Host1xFence, FilterHandlesPureWaitersWithoutWakingWorkLoopAndCancelsBound
     reg(0xe80 + 4 * (186 / 32)) = 1u << (186 % 32);
     EXPECT_TRUE(switch_host1x_intr_filter()) << "callback fence queues hand-off and wakes work loop";
     reg(0xe80 + 4 * (186 / 32)) = 0;
-    EXPECT_EQ(switch_test_bounds_cancels, cancelsBefore + 1u)
-        << "idle bounds timer cancelled when last bounded fence retires";
-    EXPECT_EQ(switch_test_bounds_at, 0u);
+    EXPECT_EQ(switch_test_bounds_cancels, cancelsBefore)
+        << "primary IRQ filter defers thread_call_cancel to host1x work loop";
     switch_host1x_intr_handle();
+    EXPECT_EQ(switch_test_bounds_cancels, cancelsBefore + 1u)
+        << "idle bounds timer cancelled on work loop when last bounded fence retires";
+    EXPECT_EQ(switch_test_bounds_at, 0u);
     EXPECT_EQ(gSignals[3].calls, 1);
 }
 }  // namespace
@@ -832,4 +840,54 @@ TEST_F(Host1xFence, AWaitOrBoundThatStartsAfterTheStopFailsAtOnceUntilTheRestart
     ASSERT_EQ(switch_host1x_fence_add(&again, 2000000), TEGRA_HOST1X_OK);
     EXPECT_EQ(again.state, SWITCH_HOST1X_FENCE_QUEUED) << "restarted: bounds run their course again";
     EXPECT_TRUE(switch_host1x_fence_remove(&again));
+}
+
+TEST_F(Host1xFence, SuspendDisablesSyncptIrqMasksStatusAndCancelWaitsBounds)
+{
+    value(187) = 42;
+    switch_host1x_fence fence;
+    switch_host1x_fence_init(&fence, 187, 45, signaled);
+    ASSERT_EQ(switch_host1x_fence_add(&fence, 2000), TEGRA_HOST1X_OK);
+    ASSERT_NE(switch_test_bounds_at, 0u);
+    ASSERT_TRUE(gIrq->enabled);
+    disabled(187) = 0;
+
+    const uint32_t cancelWaitsBefore = switch_test_bounds_cancel_waits;
+    tegra_host1x_suspend();
+    EXPECT_FALSE(gIrq->enabled) << "SPI 65 disabled across suspend";
+    EXPECT_EQ(disabled(187), 0xffffffffu) << "all threshold interrupts masked";
+    EXPECT_EQ(switch_test_bounds_at, 0u);
+    EXPECT_EQ(switch_test_bounds_cancel_waits, cancelWaitsBefore + 1u) << "bounds callout cancelled synchronously";
+
+    // Suspended reads/teardown must not touch MMIO, and suspended fence_remove must unlink without MMIO or re-arm.
+    value(187) = 99;
+    EXPECT_EQ(tegra_host1x_syncpt_read(187), 0u);
+    reg(SYNC_MOD_TEARDOWN) = 0;
+    tegra_host1x_module_teardown(TEGRA_HOST1X_MODULE_VIC);
+    EXPECT_EQ(reg(SYNC_MOD_TEARDOWN), 0u);
+    disabled(187) = 0;
+    EXPECT_TRUE(switch_host1x_fence_remove(&fence));
+    EXPECT_EQ(fence.state, SWITCH_HOST1X_FENCE_IDLE);
+    EXPECT_EQ(disabled(187), 0u) << "suspended remove does not touch MMIO";
+    EXPECT_EQ(switch_test_bounds_at, 0u);
+
+    // A late bounds() invocation while suspended must not re-arm gBounds.
+    switch_test_bounds(nullptr, nullptr);
+    EXPECT_EQ(switch_test_bounds_at, 0u);
+
+    tegra_host1x_resume();
+    EXPECT_TRUE(gIrq->enabled);
+    EXPECT_EQ(tegra_host1x_syncpt_read(187), 42u);
+}
+
+TEST_F(Host1xFence, SuspendedSyncptWaitExitsEnodevAndUnlinksStackFence)
+{
+    value(188) = 0;
+    switch_test_sleep = [](uint64_t) {
+        tegra_host1x_suspend();
+        return THREAD_AWAKENED;
+    };
+    EXPECT_EQ(tegra_host1x_syncpt_wait(188, 5, 1000000), TEGRA_HOST1X_ENODEV);
+    EXPECT_FALSE(switch_host1x_fence_names(188)) << "stack waiter unlinked cleanly while suspended";
+    tegra_host1x_resume();
 }

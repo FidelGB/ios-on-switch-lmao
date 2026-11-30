@@ -268,7 +268,7 @@ void stopPlanes()
     mediaFlipFromGate();
     if (planeProbe.active()) {
         PlaneProbeIo io = {this};
-        planeProbe.perform(planeProbe.fail("the display stopped"), io);
+        planeProbe.abortImmediate("the display stopped", io);
     }
     if (dc && planesAttached && !hwSuspended)
         landscapeLeaveNow("the display stopped");
@@ -306,7 +306,7 @@ void planesQuiesce()
 {
     if (planeProbe.active()) {
         PlaneProbeIo io = {this};
-        planeProbe.perform(planeProbe.fail("the display suspended (SC7)"), io);
+        planeProbe.abortImmediate("the display suspended (SC7)", io);
         planeProbeFinish();
     }
     planeLatch.settle();

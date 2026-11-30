@@ -46,6 +46,8 @@ struct Flight {
 
 Flight gFlight;
 IOLock *gFlightLock;
+bool gJobOwned, gJobSuspending;
+uint32_t gJobWaiters;
 
 // A job past its bound: the engine stopped making progress on it (a lost interrupt panics in TegraHost1x instead).
 // As L4T's nvhost does on a channel timeout, the job is cancelled, not the engine: channel 3 is torn down so nothing of
@@ -94,6 +96,7 @@ int cancelled(const TegraNVJPGJob *job, uint32_t fence, uint64_t us)
     switch_car_reset_assert(kClock);
     IODelay(10);
     const bool reset = powerUp(&wasOn);
+    IOLockUnlock(power);
     if (gFlight.follow.cancelled)
         gFlight.follow.cancelled(gFlight.follow.context);
     const int released = tegra_host1x_syncpt_release_through(gSyncpt, fence);
@@ -101,15 +104,17 @@ int cancelled(const TegraNVJPGJob *job, uint32_t fence, uint64_t us)
     const uint32_t from = tegra_host1x_syncpt_read(gSyncpt);
     const char *stage = nullptr;
     const bool back = reset && !released && bootFalcon() && !answer(gSyncpt, from, &stage);
-    if (back)
+    if (back) {
         gErrors.on();
-    IOLockUnlock(power);
+    } else {
+        IOLockLock(power);
+        engineOff();
+        IOLockUnlock(power);
+    }
     gNext = tegra_host1x_syncpt_read(gSyncpt);
     __atomic_store_n(&gWedged, !back, __ATOMIC_RELEASE);
-    if (!back) {
-        engineOff();
+    if (!back)
         gGate.lost();
-    }
     IOLog("TegraNVJPG: job fence %u %s (syncpoint %u at %u; powered on by the idle gate %u times, "
           "the last %llu ms ago); job %s; %s; MC errors %u, latest INTSTATUS %#x ERR_STATUS %#x ERR_ADR %#x; %s; job "
           "cancelled, memory "
@@ -151,10 +156,21 @@ using namespace tegra_nvjpg_engine;
 extern "C" void tegra_nvjpg_lock(void)
 {
     IOLockLock(gJobLock);
+    while (gJobOwned || gJobSuspending) {
+        ++gJobWaiters;
+        IOLockSleep(gJobLock, &gJobOwned, THREAD_UNINT);
+        --gJobWaiters;
+    }
+    gJobOwned = true;
+    IOLockUnlock(gJobLock);
 }
 
 extern "C" void tegra_nvjpg_unlock(void)
 {
+    IOLockLock(gJobLock);
+    gJobOwned = false;
+    if (gJobWaiters)
+        IOLockWakeup(gJobLock, &gJobOwned, false);
     IOLockUnlock(gJobLock);
 }
 
@@ -178,7 +194,7 @@ uint64_t tegra_nvjpg_cancellations(void)
 extern "C" int tegra_nvjpg_start(const TegraNVJPGJob *job, const TegraNVJPGSignal *signal,
                                  const TegraNVJPGFollow *follow)
 {
-    if (!gUp || !job->planes || job->planes > 3)
+    if (!__atomic_load_n(&gUp, __ATOMIC_ACQUIRE) || !job->planes || job->planes > 3)
         return -19;
     if ((job->bitstream & 0xff) || (job->plane[0] & 0xff) || (job->planes > 1 && (job->plane[1] & 0xff)) ||
         (job->planes > 2 && (job->plane[2] & 0xff)))

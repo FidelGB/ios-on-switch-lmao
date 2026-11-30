@@ -201,10 +201,9 @@ void tegra_nvjpg_note_route(uint32_t route, bool held, uint32_t rowBytes, uint32
 {
     static uint32_t noted;
     static const char *const kRoutes[] = {"rows", "copy engine into rows", "copy engine into blocks", "tile probe"};
-    const uint32_t bit = 1u << (route & 31);
-    if (!held && (noted & bit))
+    const uint32_t bit = 1u << (((route & 15) << 1) | (held ? 1u : 0u));
+    if (__atomic_fetch_or(&noted, bit, __ATOMIC_RELAXED) & bit)
         return;
-    noted |= bit;
     char line[280];
     snprintf(line, sizeof(line),
              "TegraNVJPG: decode by %s: %ux%u into a destination GM20B %s (row bytes %u, y_log2 %u), %u backing pages; "

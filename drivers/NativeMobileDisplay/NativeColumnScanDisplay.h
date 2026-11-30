@@ -22,6 +22,7 @@ struct ColumnScanState {
 
 static ColumnScanState columnScan;
 static struct sysctl_oid columnScanOid;
+static inline bool columnScanRegistered = false;
 static constexpr uint32_t kWinc = 0x500, kWinbufStartAddrU = 0x800 + native_planes::kStartAddrU,
                           kWinbufStartAddrHiU = 0x800 + native_planes::kStartAddrHiU;
 
@@ -45,12 +46,13 @@ static int columnScanSysctl(struct sysctl_oid *, void *, int, struct sysctl_req 
 
 static void columnScanRegister()
 {
-    if (columnScanOid.oid_name)
+    if (columnScanRegistered)
         return;
     switch_sysctl_oid(&columnScanOid, &sysctl__debug_children, "switch_display_column_scan",
                       CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, columnScanSysctl, "I",
                       "window A column-scans a 4K NV12 test frame for 30 frames: its block height, log2 GOBs");
     sysctl_register_oid(&columnScanOid);
+    columnScanRegistered = true;
 }
 
 template <typename Body> void columnScanOnLoop(Body body)
@@ -434,6 +436,19 @@ void columnScanAbort(const char *reason)
         columnScanRestoreWindow();
     columnScanFinish();
 }
+
+void columnScanCleanup()
+{
+    columnScanAbort("the display stopped");
+    if (columnScanRegistered) {
+        sysctl_unregister_oid(&columnScanOid);
+        columnScanRegistered = false;
+    }
+    OSSafeReleaseNULL(columnScan.surface);
+    OSSafeReleaseNULL(columnScan.reference);
+    columnScan.surfaceFilled = false;
+    columnScan.referenceFilled = false;
+}
 #else
 static bool columnScanBusy()
 {
@@ -447,5 +462,8 @@ void columnScanFrameEnd()
 {}
 
 void columnScanAbort(const char *)
+{}
+
+void columnScanCleanup()
 {}
 #endif

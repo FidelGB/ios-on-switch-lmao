@@ -121,7 +121,8 @@ struct Display {
     uint32_t dropped = 0, underflowRun = 3;
     uint64_t frameEnds = 100, rotationRequested = 0;
     bool hwSuspended = true, directAttached = true, directOn = true, planesAttached = true;
-    unsigned planesStopped = 0;
+    unsigned planesStopped = 0, directSlotsDropped = 0, asyncResumes = 0, intMaskResumes = 0;
+    uint32_t resumedIntMask = 0;
     bool scanoutStopped = true, rotated = true, rotationLatched = true, resumeLit = true;
     bool presentDeferred = true, gpuPresentDeferred = true, kickDeferred = true;
     bool timingValid = true, planesRestored = false;
@@ -148,6 +149,25 @@ struct Display {
     void stopPlanes()
     {
         ++planesStopped;
+    }
+
+    void dropDirectSlots()
+    {
+        ++directSlotsDropped;
+    }
+
+    void resumeIntMask(uint32_t mask)
+    {
+        EXPECT_TRUE(planesRestored);
+        EXPECT_FALSE(source.enabled);
+        resumedIntMask = mask;
+        ++intMaskResumes;
+        hwSuspended = false;
+    }
+
+    void resumeAsyncAfterResume()
+    {
+        ++asyncResumes;
     }
 
     bool captureDisplayMemory(switch_display::TimingBank bank)
@@ -234,6 +254,10 @@ TEST(DisplayResume, RestoresCompleteImageBeforeAnyDeferredPresentationOrStart)
     EXPECT_EQ(d.order, (std::vector<int>{2, 3, 4, 4, 4, 4}));
     EXPECT_TRUE(d.directAttached && d.planesAttached && gPanicRestore.armed);
     EXPECT_EQ(d.underflowClears, 1u);
+    EXPECT_EQ(d.intMaskResumes, 1u);
+    EXPECT_EQ(d.resumedIntMask, d.savedIntMask);
+    EXPECT_EQ(d.asyncResumes, 1u);
+    EXPECT_EQ(d.directSlotsDropped, 0u);
 }
 
 TEST(DisplayResume, DomainThatDoesNotComeBackPutsWindowABackOnItsScanBuffers)
@@ -243,6 +267,7 @@ TEST(DisplayResume, DomainThatDoesNotComeBackPutsWindowABackOnItsScanBuffers)
     EXPECT_TRUE(d.finishResume());
     EXPECT_FALSE(d.directAttached || d.directOn || d.planesAttached);
     EXPECT_EQ(d.planesStopped, 1u);
+    EXPECT_EQ(d.directSlotsDropped, 1u);
     EXPECT_EQ(d.ring.resets, 1u);
     EXPECT_EQ(d.dc[Display::kWinStart], 0xf5a00000u);
     EXPECT_EQ(d.dc[Display::kWinKind], Display::kBlockSurfaceKind);

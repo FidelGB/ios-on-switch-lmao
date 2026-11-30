@@ -58,6 +58,7 @@ host_test(
     srcs = ["tegra_nvjpg_layout_source_test.cpp"],
     data = [
         "//drivers/TegraNVJPG:TegraNVJPG.cpp",
+        "//drivers/TegraNVJPG:TegraNVJPG.h",
         "//drivers/TegraNVJPG:TegraNVJPGFlight.cpp",
         "//drivers/TegraNVJPG:TegraNVJPGJobs.cpp",
         "//drivers/TegraNVJPG:TegraNVJPGRepack.cpp",
@@ -240,6 +241,9 @@ host_test(
         "//drivers/TegraNVJPG:TegraNVJPGRepack.cpp",
         "//drivers/TegraNVJPG:TegraNVJPGUserClient.cpp",
     ],
-    defines = ["SWITCH_STATS_IO=1"],
+    defines = [
+        "DEVELOPMENT=1",
+        "SWITCH_STATS_IO=1",
+    ],
     deps = [":user_client_kernel"],
 )

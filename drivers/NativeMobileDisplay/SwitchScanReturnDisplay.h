@@ -12,6 +12,7 @@
 static constexpr unsigned kScanTotals = 3, kScanOverlapLines = 16;
 static inline uint32_t scanTotals[kScanTotals] = {};  // checks, handed back, overlaps
 static inline struct sysctl_oid scanTotalOids[kScanTotals] = {};
+static inline bool scanTotalsRegistered = false;
 static inline switch_display::ScanReturn scanReturn;
 static inline const OriginalLegacySwapRequest *scanKicked = nullptr;
 static inline const void *scanKickedPage = nullptr;
@@ -127,10 +128,10 @@ static int scanTotalSysctl(struct sysctl_oid *, void *, int which, struct sysctl
 
 static void scanTotalsRegister()
 {
+    if (scanTotalsRegistered)
+        return;
     static const char *const names[kScanTotals] = {"switch_scan_checks", "switch_scan_handed", "switch_scan_overlaps"};
     for (unsigned i = 0; i < kScanTotals; ++i) {
-        if (scanTotalOids[i].oid_name)
-            continue;
         switch_sysctl_oid(&scanTotalOids[i], &sysctl__kern_children, names[i],
                           CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, scanTotalSysctl, "I",
                           "window A since boot: checks that it cannot scan a page Core Animation has back, pages "
@@ -138,6 +139,16 @@ static void scanTotalsRegister()
         scanTotalOids[i].oid_arg2 = static_cast<int>(i);
         sysctl_register_oid(&scanTotalOids[i]);
     }
+    scanTotalsRegistered = true;
+}
+
+static void scanTotalsUnregister()
+{
+    if (!scanTotalsRegistered)
+        return;
+    for (unsigned i = 0; i < kScanTotals; ++i)
+        sysctl_unregister_oid(&scanTotalOids[i]);
+    scanTotalsRegistered = false;
 }
 #else
 void scanReturnKick(const OriginalLegacySwapRequest *, const void *)
@@ -156,5 +167,8 @@ void scanReturnFrameEnd()
 {}
 
 static void scanTotalsRegister()
+{}
+
+static void scanTotalsUnregister()
 {}
 #endif

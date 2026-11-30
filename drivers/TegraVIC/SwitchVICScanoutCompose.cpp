@@ -3,6 +3,7 @@
 #include "SwitchVICScanoutCompose.h"
 #include "SwitchVICMapping.h"
 #include "SwitchVICJobs.h"
+#include "SwitchVICSlotPool.h"
 
 namespace {
 struct Composite {
@@ -11,13 +12,15 @@ struct Composite {
     TegraVICJob job;
 };
 
+SwitchVICSlotPool<Composite, 8> gComposePool;
+
 void release(Composite *work)
 {
     if (__atomic_sub_fetch(&work->references, 1, __ATOMIC_ACQ_REL))
         return;
     for (auto *mapping : work->mapping)
         switch_vic_mapping_release(mapping);
-    IODelete(work, Composite, 1);
+    gComposePool.release(work);
 }
 
 void completed(void *context, int)
@@ -74,7 +77,7 @@ int switch_vic_scanout_compose(const SwitchVICComposeSource *sources, uint32_t c
     switch_gpu_backing_describe(destination, &info);
     if (layout.span[0] > (uint64_t(info.page_count) << 12))
         return -22;
-    auto *work = IONewZero(Composite, 1);
+    auto *work = gComposePool.acquire();
     if (!work)
         return -12;
     work->references = 1;

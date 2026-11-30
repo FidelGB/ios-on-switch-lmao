@@ -560,6 +560,73 @@ TEST_F(SorRegisters, PacksTheConfiguredCrossbarDriveBytes)
     sor.drive(train, out);
     EXPECT_EQ(r.at(kTpg), 0x50505050u);
 }
+
+TEST_F(SorRegisters, DpauxNonBlockingPowerUpStepsMatchSyncSequence)
+{
+    auto &r = xusbModel().registers;
+    r[kPmc + 0x038] = 0;
+    xusbModel().log.clear();
+    TegraDpaux1 aux;
+    ASSERT_TRUE(aux.powerUpBegin(why, sizeof(why))) << why;
+    aux.powerUpDeassert();
+    aux.powerUpFinish();
+    EXPECT_NE(r[kPmc + 0x038] & (1u << 17), 0u);
+    const long resetAssert = firstMaskedWrite(kCar + 0x2a8, 1u << 15, 1u << 15);
+    const long clkEnable = firstMaskedWrite(kCar + 0x29c, 1u << 15, 1u << 15, resetAssert);
+    const long resetDeassert = firstMaskedWrite(kCar + 0x2ac, 1u << 15, 1u << 15, clkEnable);
+    const long padConfig = xusbFirstWrite(kDpauxPadctl);
+    ASSERT_GE(resetAssert, 0);
+    ASSERT_GE(clkEnable, 0);
+    ASSERT_GE(resetDeassert, 0);
+    ASSERT_GE(padConfig, 0);
+    EXPECT_LT(resetAssert, clkEnable);
+    EXPECT_LT(clkEnable, resetDeassert);
+    EXPECT_LT(resetDeassert, padConfig);
+}
+
+TEST_F(SorRegisters, AsyncStepStateMachinesYieldPendingUntilHardwareClears)
+{
+    auto &r = xusbModel().registers;
+    ASSERT_TRUE(sor.powerUpHardwareBegin(why, sizeof(why))) << why;
+    sor.powerUpHardwareFinish();
+    ASSERT_TRUE(sor.pixelClock(74250, why, sizeof(why))) << why;
+
+    // Hold lane sequencer busy across the first poll, then release it.
+    r[kLaneSeq] = 1u << 28;
+    const switch_dp_link link{SWITCH_DP_RATE_HBR, 2};
+    ASSERT_TRUE(sor.startLinkSetup(link, true, why, sizeof(why))) << why;
+    EXPECT_EQ(sor.startLinkStep(why, sizeof(why)), TegraSor1::PollStatus::Pending);
+    r[kLaneSeq] = 0;
+    EXPECT_EQ(sor.startLinkStep(why, sizeof(why)), TegraSor1::PollStatus::Done);
+
+    switch_dp_mode mode{};
+    ASSERT_TRUE(switch_dp_cta_vic(4, &mode));
+    switch_dp_tu tu{};
+    ASSERT_TRUE(switch_dp_tu_config(mode.pixel_khz, mode.hactive, switch_dp_mode_htotal(&mode), SWITCH_DP_RATE_HBR, 2,
+                                    true, &tu));
+    sor.enableLink(tu);
+
+    // Hold SOR_PWR busy for one poll during attachStep, then clear it.
+    const auto origAfterWrite = xusbModel().afterWrite;
+    xusbModel().afterWrite = [prev = origAfterWrite](uintptr_t addr, uint32_t value) {
+        if (addr == kSor + 0x054)
+            return;
+        if (prev)
+            prev(addr, value);
+    };
+    sor.attachBegin(mode, tu);
+    EXPECT_EQ(sor.attachStep(why, sizeof(why)), TegraSor1::PollStatus::Pending);
+    r[kSor + 0x054] &= ~(1u << 31);
+    EXPECT_EQ(sor.attachStep(why, sizeof(why)), TegraSor1::PollStatus::Done);
+    xusbModel().afterWrite = origAfterWrite;
+
+    sor.wakeBegin();
+    EXPECT_EQ(sor.wakeStep(why, sizeof(why)), TegraSor1::PollStatus::Done);
+    EXPECT_EQ(sor.detachHeadBegin(), TegraSor1::PollStatus::Pending);
+    r[kSor + 0x054] |= 1u << 28;
+    EXPECT_EQ(sor.detachHeadStep(), TegraSor1::PollStatus::Done);
+    EXPECT_EQ(sor.powerDownHardwareBegin(), TegraSor1::PollStatus::Done);
+}
 }
 
 extern "C" int tegra_i2c_write(unsigned, uint8_t, uint8_t, const void *, size_t)

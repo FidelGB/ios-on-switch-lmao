@@ -537,3 +537,19 @@ host_test(
         "//drivers/TegraHost1x:TegraHost1x.h",
     ],
 )
+
+host_test(
+    name = "switch_host1x_stages_test",
+    srcs = [
+        "switch_host1x_stages_test.cpp",
+        "//drivers/TegraGM20B:SwitchGpuBacking.h",
+        "//drivers/TegraGM20B:SwitchGpuBridge.h",
+        "//drivers/TegraHost1x:SwitchHost1xFence.h",
+        "//drivers/TegraHost1x:SwitchHost1xStages.h",
+        "//drivers/TegraHost1x:TegraHost1x.h",
+    ],
+    data = [
+        "//drivers/TegraHost1x:SwitchHost1xSemantics.h",
+        "//drivers/TegraHost1x:SwitchHost1xStages.h",
+    ],
+)

@@ -21,6 +21,8 @@ bool switch_pd_alt_partner_is_usb_host();
 // Shut Down or Restart, on the same loop: the step timer off, so nothing reaches COMMAND after SwitchPD has put the
 // controller back.
 void switch_pd_alt_leave();
+// Detach the engine's timers from SwitchPD's work loop during SwitchPD teardown.
+void switch_pd_alt_stop();
 // A wake that lit the panel (SwitchPD's dockWake): the dock's DP sleep/wake pair, now or at the first ALERT that finds
 // SwitchPD at rest. SC7 entry (switch_pd_alt_sleep) drops one still pending, so a dark wake never sends it; the next
 // lit wake asks again.

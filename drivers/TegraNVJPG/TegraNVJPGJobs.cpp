@@ -40,6 +40,7 @@ IOLock *gQueueLock;
 SwitchNVJPGScan gScans[kQueueMax];
 uint32_t gScansFree = (1u << kQueueMax) - 1;  // bit n: gScans[n]; gQueueLock
 uint32_t gScanWaiters;                        // gQueueLock
+uint64_t gScanClock;                          // gQueueLock
 Job gJobPool[kQueueMax];
 uint32_t gJobsFree = (1u << kQueueMax) - 1;  // bit n: gJobPool[n]; gQueueLock
 bool gEngineBusy;                            // gQueueLock: single engine owner (engineThread or direct sync caller)
@@ -77,13 +78,65 @@ void refused(const char *why, uint32_t format)
 
 Job *gHead, *gTail;
 
-Job *allocJob(uint64_t scanBytes)
+uint32_t collectEvictedScansLocked(uint64_t budgetBytes, uint64_t reserveBytes, SwitchNVJPGScan *victims)
 {
+    const uint64_t target = budgetBytes > reserveBytes ? budgetBytes - reserveBytes : 0;
+    uint32_t count = 0;
+    for (;;) {
+        const uint32_t victim = switch_nvjpg_scan_evict_pick(gScans, kQueueMax, gScansFree, target);
+        if (victim >= kQueueMax)
+            break;
+        victims[count++] = gScans[victim];
+        gScans[victim] = {};
+    }
+    return count;
+}
+
+void trimScans(uint64_t budgetBytes, uint64_t reserveBytes)
+{
+    SwitchNVJPGScan victims[kQueueMax];
+    IOLockLock(gQueueLock);
+    const uint32_t count = collectEvictedScansLocked(budgetBytes, reserveBytes, victims);
+    IOLockUnlock(gQueueLock);
+    for (uint32_t i = 0; i < count; ++i)
+        switch_nvjpg_scan_release(&victims[i]);
+}
+
+void idleReclaim()
+{
+    trimScans(kSwitchNVJPGScanIdleKeep, 0);
+    bool reclaimRepack = false;
+    IOLockLock(gQueueLock);
+    if (!gEngineBusy && !gHead) {
+        gEngineBusy = true;
+        reclaimRepack = true;
+    }
+    IOLockUnlock(gQueueLock);
+    if (!reclaimRepack)
+        return;
+    tegra_nvjpg_repack_reclaim();
+    IOLockLock(gQueueLock);
+    gEngineBusy = false;
+    if (gHead && gEngineSleeping)
+        IOLockWakeup(gQueueLock, &gHead, false);
+    IOLockUnlock(gQueueLock);
+}
+
+Job *allocJob(uint64_t scanBytes, bool nonBlocking, bool *scanFull)
+{
+    if (scanFull)
+        *scanFull = false;
     SwitchNVJPGScan *scan = nullptr;
     Job *job = nullptr;
     IOLockLock(gQueueLock);
     if (scanBytes) {
         if (!gScansFree) {
+            if (nonBlocking) {
+                if (scanFull)
+                    *scanFull = true;
+                IOLockUnlock(gQueueLock);
+                return nullptr;
+            }
             ++gScanWaiters;
             while (!gScansFree)
                 IOLockSleep(gQueueLock, &gScansFree, THREAD_UNINT);
@@ -91,6 +144,7 @@ Job *allocJob(uint64_t scanBytes)
         }
         const uint32_t scanSlot = switch_nvjpg_scan_pick(gScans, gScansFree, scanBytes);
         gScansFree &= ~(1u << scanSlot);
+        gScans[scanSlot].lastUsed = ++gScanClock;
         scan = &gScans[scanSlot];
     }
     if (gJobsFree) {
@@ -121,6 +175,7 @@ Job *allocJob(uint64_t scanBytes)
         job->engineEnded = false;
         job->repacked = false;
         job->hold = nullptr;
+        job->directLease = nullptr;
         job->mapping = nullptr;
         job->repack = {};
         job->engineResult = 0;
@@ -154,10 +209,14 @@ Job *allocJob(uint64_t scanBytes)
     return nullptr;
 }
 
-SwitchNVJPGScan *takeScan(uint64_t bytes)
+SwitchNVJPGScan *takeScan(uint64_t bytes, bool nonBlocking)
 {
     IOLockLock(gQueueLock);
     if (!gScansFree) {
+        if (nonBlocking) {
+            IOLockUnlock(gQueueLock);
+            return nullptr;
+        }
         ++gScanWaiters;
         while (!gScansFree)
             IOLockSleep(gQueueLock, &gScansFree, THREAD_UNINT);
@@ -165,6 +224,7 @@ SwitchNVJPGScan *takeScan(uint64_t bytes)
     }
     const uint32_t slot = switch_nvjpg_scan_pick(gScans, gScansFree, bytes);
     gScansFree &= ~(1u << slot);
+    gScans[slot].lastUsed = ++gScanClock;
     IOLockUnlock(gQueueLock);
     return &gScans[slot];
 }
@@ -173,36 +233,37 @@ void giveScanLocked(Job *job)
 {
     if (!job->scan)
         return;
+    job->scan->lastUsed = ++gScanClock;
     gScansFree |= 1u << (job->scan - gScans);
     if (gScanWaiters)
         IOLockWakeup(gQueueLock, &gScansFree, false);
     job->scan = nullptr;
 }
 
-void giveScan(Job *job)
-{
-    if (!job->scan)
-        return;
-    IOLockLock(gQueueLock);
-    giveScanLocked(job);
-    IOLockUnlock(gQueueLock);
-}
-
 void dropJob(Job *job)
 {
+    if (job->directLease)
+        (void)switch_gpu_backing_cpu_release_owned(&job->directLease, 0);
     if (job->backing) {
         switch_gpu_backing_release(job->backing);
         job->backing = nullptr;
     }
     tegra_vic_surface_release(&job->dst);
     const bool pooled = job->pooled;
+    SwitchNVJPGScan victims[kQueueMax];
+    uint32_t evicted = 0;
     if (job->scan || pooled) {
         IOLockLock(gQueueLock);
+        const bool hadScan = job->scan != nullptr;
         giveScanLocked(job);
+        if (hadScan)
+            evicted = collectEvictedScansLocked(kSwitchNVJPGScanBudget, 0, victims);
         if (pooled)
             gJobsFree |= 1u << (job - gJobPool);
         IOLockUnlock(gQueueLock);
     }
+    for (uint32_t i = 0; i < evicted; ++i)
+        switch_nvjpg_scan_release(&victims[i]);
     if (!pooled)
         IODelete(job, Job, 1);
 }
@@ -409,7 +470,13 @@ IOReturn completeDirect(Job *job)
     const nvjpg_dec_status &status = job->engineStatus;
     if (!job->engineResult && p.fillChroma && !status.error_status && status.bytes_offset)
         fillChroma(p, job->mapping->pages, job->mapping->count);
-    return ended(job, job->engineResult, status, job->engineBusy);
+    const IOReturn ret = ended(job, job->engineResult, status, job->engineBusy);
+    if (job->directLease) {
+        if (ret == kIOReturnSuccess && job->backing)
+            (void)switch_gpu_backing_cpu_publish(job->backing, 0, 1);
+        (void)switch_gpu_backing_cpu_release_owned(&job->directLease, ret == kIOReturnSuccess ? 1 : 0);
+    }
+    return ret;
 }
 
 // Engine owner: NVJPG straight into the destination's pages, started. True: in flight; false: ended (job->status).
@@ -423,11 +490,22 @@ bool beginDirect(Job *job, const SwitchNVJPGBacking &target, uint32_t extent)
         job->status = kIOReturnUnsupported;
         return false;
     }
+    if (job->backing) {
+        const uint64_t leaseBytes = static_cast<uint64_t>(target.count) * SWITCH_HW_PAGE_SIZE;
+        if (switch_gpu_backing_cpu_acquire_owned(
+                job->backing, 0, leaseBytes, SWITCH_GPU_BACKING_WRITE | SWITCH_GPU_BACKING_CPU_NO_CACHE,
+                &job->directLease)) {
+            refused("destination backing busy", p.target.format);
+            job->status = kIOReturnUnsupported;
+            return false;
+        }
+    }
     bool needPreClean = true;
     if (job->backing) {
         switch_gpu_backing_info info = {};
         switch_gpu_backing_describe(job->backing, &info);
-        needPreClean = (info.dirty & SWITCH_GPU_BACKING_CPU_DIRTY) != 0 || info.cpu_locks != 0;
+        needPreClean =
+            (info.dirty & SWITCH_GPU_BACKING_CPU_DIRTY) != 0 || info.cpu_locks > (job->directLease ? 1u : 0u);
     }
     if (needPreClean) {
         uint32_t firstPage = 0, pageCount = 0;
@@ -540,10 +618,14 @@ void conclude(Job *job)
 {
     giveHold(job);
     noteConcluded(job);
+    SwitchNVJPGScan victims[kQueueMax];
     IOLockLock(gQueueLock);
     giveScanLocked(job);
+    const uint32_t evicted = collectEvictedScansLocked(kSwitchNVJPGScanBudget, 0, victims);
     gEngineBusy = false;
     IOLockUnlock(gQueueLock);
+    for (uint32_t i = 0; i < evicted; ++i)
+        switch_nvjpg_scan_release(&victims[i]);
     finish(job);
 }
 
@@ -622,12 +704,16 @@ bool runSyncJob(Job *job)
     }
     giveHold(job);
     noteConcluded(job);
+    SwitchNVJPGScan victims[kQueueMax];
     IOLockLock(gQueueLock);
     giveScanLocked(job);
+    const uint32_t evicted = collectEvictedScansLocked(kSwitchNVJPGScanBudget, 0, victims);
     gEngineBusy = false;
     if (gHead && gEngineSleeping)
         IOLockWakeup(gQueueLock, &gHead, false);
     IOLockUnlock(gQueueLock);
+    for (uint32_t i = 0; i < evicted; ++i)
+        switch_nvjpg_scan_release(&victims[i]);
     return true;
 }
 

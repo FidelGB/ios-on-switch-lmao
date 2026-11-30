@@ -92,4 +92,27 @@ TEST(NVJPGLayoutWiring, TheRepackWaitsOnTheHardwareAndNoThreadWaitsOnAnEngine)
     const std::string thread = Body(SourceText("../TegraNVJPGJobs.cpp"), "void engineThread(void *, wait_result_t)\n{");
     EXPECT_THAT(thread, HasSubstr("IOLockSleep(gQueueLock, &gHead, THREAD_UNINT);"));
 }
+
+TEST(NVJPGLayoutWiring, SuspendDrainsWithoutHoldingJobLockAndCancelledHoldsPowerLockAcrossEngineOff)
+{
+    const std::string engine = SourceText("../TegraNVJPG.cpp");
+    const std::string suspend = Body(engine, "void engineSuspend()\n{");
+    const auto jobUnlock = suspend.find("IOLockUnlock(gJobLock);");
+    const auto drain = suspend.find("gGate.drainAndSuspend();");
+    ASSERT_NE(jobUnlock, std::string::npos);
+    ASSERT_NE(drain, std::string::npos);
+    EXPECT_LT(jobUnlock, drain);
+
+    const std::string flight = SourceText("../TegraNVJPGFlight.cpp");
+    const std::string lockFn = Body(flight, "extern \"C\" void tegra_nvjpg_lock(void)\n{");
+    EXPECT_THAT(lockFn, HasSubstr("IOLockUnlock(gJobLock);"));
+    const std::string cancelled = Body(flight, "int cancelled(const TegraNVJPGJob *job, uint32_t fence, uint64_t us)\n{");
+    EXPECT_THAT(cancelled, HasSubstr("IOLockLock(power);\n        engineOff();\n        IOLockUnlock(power);"));
+
+    const std::string header = SourceText("../TegraNVJPG.h");
+    EXPECT_THAT(
+        header,
+        HasSubstr("((defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)) && defined(SWITCH_STATS_IO) && "
+                  "SWITCH_STATS_IO"));
+}
 }  // namespace

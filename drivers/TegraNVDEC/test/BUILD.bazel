@@ -93,6 +93,7 @@ host_test(
         "//drivers/TegraNVDEC:SwitchNVDECOutput.cpp",
         "//drivers/TegraNVDEC:SwitchNVDECPark.cpp",
     ],
+    defines = ["DEVELOPMENT=1"],
     deps = [":output_kernel"],
 )
 
@@ -103,6 +104,7 @@ host_shims(
         "IOKit/IOLib.h",
         "IOKit/IOLocks.h",
         "IOKit/IOBufferMemoryDescriptor.h",
+        "kern/thread_call.h",
     ],
     stubs = "switch_nvdec_completions_stubs.h",
 )

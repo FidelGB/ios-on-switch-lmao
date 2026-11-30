@@ -242,6 +242,7 @@ host_test(
     data = [
         "//drivers/SwitchVideoEncoders:AVE/AVEEncoder.c",
         "//drivers/SwitchVideoEncoders:AVE/NVENCClient.c",
+        "//drivers/SwitchVideoEncoders:AVE/NVENCListener.c",
         "//drivers/TegraNVENC:TegraNVENC.cpp",
     ],
 )

@@ -114,6 +114,12 @@ bool switch_dma_alloc(switch_dma_buffer *out, size_t size, uint64_t, IOOptionBit
     return true;
 }
 
+void switch_dma_free(switch_dma_buffer *buffer)
+{
+    if (buffer)
+        *buffer = {};
+}
+
 IOService *switch_interrupt_nub(uint32_t, bool)
 {
     static IOService nub;

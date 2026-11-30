@@ -287,6 +287,12 @@ bool switch_dma_alloc(switch_dma_buffer *out, size_t size, uint64_t, IOOptionBit
     return true;
 }
 
+void switch_dma_free(switch_dma_buffer *buffer)
+{
+    if (buffer)
+        *buffer = {};
+}
+
 IOService *switch_interrupt_nub(uint32_t, bool)
 {
     static IOService nub;
@@ -302,6 +308,9 @@ bool switch_host1x_intr_init(IOWorkLoop *, volatile uint8_t *, uint32_t)
 {
     return true;
 }
+
+void switch_host1x_intr_teardown(IOWorkLoop *)
+{}
 
 void switch_host1x_intr_start()
 {}
@@ -362,15 +371,18 @@ extern "C" void switch_host1x_fence_init(switch_host1x_fence *fence, uint32_t sy
     fence->signaled = signaled;
 }
 
+std::function<int(switch_host1x_fence *)> gOnFenceAdd;
+bool gFenceRemoveResult = true;
+
 extern "C" int switch_host1x_fence_add(switch_host1x_fence *fence, uint32_t)
 {
     gFencesAdded.push_back(fence);
-    return TEGRA_HOST1X_OK;
+    return gOnFenceAdd ? gOnFenceAdd(fence) : TEGRA_HOST1X_OK;
 }
 
 extern "C" bool switch_host1x_fence_remove(switch_host1x_fence *)
 {
-    return true;
+    return gFenceRemoveResult;
 }
 
 extern "C" void switch_emc_gpu_submit(void)
@@ -406,6 +418,9 @@ struct Host1xSubmit : testing::Test {
             gGateCloses.clear();
         }
         gOnGateClose = nullptr;
+        gOnFenceAdd = nullptr;
+        gFenceRemoveResult = true;
+        switch_test_wakeups = 0;
         switch_test_sleep = nullptr;
     }
 

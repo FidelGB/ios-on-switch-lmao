@@ -2,6 +2,8 @@
 #include <gtest/gtest.h>
 #include <array>
 #include <new>
+#include <string>
+#include <vector>
 #include "../../TegraVIC/SwitchNativeScanout.h"
 #include "../../TegraDisplayFlip/TegraScanoutRing.h"
 #include "../../TegraGM20B/TegraGM20BLayout.h"
@@ -15,6 +17,10 @@ constexpr int kIOMemoryMapperNone = 0, kIODirectionOut = 1, kIOReturnSuccess = 0
             object->release();    \
         object = nullptr;         \
     } while (0)
+
+namespace {
+std::vector<std::string> gOrder;
+}
 
 class OSObject {
 public:
@@ -47,6 +53,7 @@ public:
 
     void complete(int)
     {
+        gOrder.emplace_back("complete");
         --prepares;
     }
 
@@ -111,6 +118,7 @@ struct Domain {
 
     void unmap(uint64_t, uint32_t)
     {
+        gOrder.emplace_back("unmap");
         ++unmaps;
     }
 };
@@ -140,16 +148,19 @@ struct Display {
 
     void cleanDomain()
     {
+        gOrder.emplace_back("cleanDomain");
         ++cleanDomainCalls;
     }
 
     void cleanDomainFresh()
     {
+        gOrder.emplace_back("cleanDomainFresh");
         ++cleanDomainFreshCalls;
     }
 
     void cleanDomainGranules()
     {
+        gOrder.emplace_back("cleanDomainGranules");
         ++cleanDomainGranulesCalls;
     }
 
@@ -484,4 +495,43 @@ TEST_F(DirectSlots, FreshMapPublishesFreshAndEvictionRemapMergesIntoOnePublish)
     EXPECT_EQ(display->cleanDomainCalls, 1u);
     EXPECT_EQ(display->cleanDomainFreshCalls, Display::kSlots);
     EXPECT_EQ(display->cleanDomainGranulesCalls, 0u);
+}
+
+TEST_F(DirectSlots, EvictionAndDropFlushSmmuBeforeUnpinningPages)
+{
+    for (unsigned i = 0; i < Display::kSlots; ++i) {
+        next.allocation.allocation_id = 200 + i;
+        ASSERT_GE(offer(), Display::kSlot0);
+    }
+
+    // Eviction: unmap -> cleanDomain (merged with new mapping) -> complete evicted descriptor.
+    gOrder.clear();
+    next.allocation.allocation_id = 999;
+    ASSERT_GE(offer(), Display::kSlot0);
+    auto findIndex = [](const std::string &event) -> size_t {
+        for (size_t i = 0; i < gOrder.size(); ++i)
+            if (gOrder[i] == event)
+                return i;
+        return gOrder.size();
+    };
+    const size_t evictUnmap = findIndex("unmap");
+    const size_t evictFlush = findIndex("cleanDomain");
+    const size_t evictComplete = findIndex("complete");
+    ASSERT_LT(evictUnmap, gOrder.size());
+    ASSERT_LT(evictFlush, gOrder.size());
+    ASSERT_LT(evictComplete, gOrder.size());
+    EXPECT_LT(evictUnmap, evictFlush);
+    EXPECT_LT(evictFlush, evictComplete);
+
+    // Explicit dropSlot: unmap -> cleanDomainGranules -> complete descriptor.
+    gOrder.clear();
+    display->dropSlot(0);
+    const size_t dropUnmap = findIndex("unmap");
+    const size_t dropFlush = findIndex("cleanDomainGranules");
+    const size_t dropComplete = findIndex("complete");
+    ASSERT_LT(dropUnmap, gOrder.size());
+    ASSERT_LT(dropFlush, gOrder.size());
+    ASSERT_LT(dropComplete, gOrder.size());
+    EXPECT_LT(dropUnmap, dropFlush);
+    EXPECT_LT(dropFlush, dropComplete);
 }

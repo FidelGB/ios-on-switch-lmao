@@ -19,7 +19,22 @@ struct switch_gpu_backing {
 
 struct switch_gpu_cpu_lease {};
 
-class OSObject {};
+class OSObject {
+public:
+    unsigned refs = 1;
+
+    void retain()
+    {
+        ++refs;
+    }
+
+    void release()
+    {
+        --refs;
+    }
+};
+
+class IOMemoryDescriptor : public OSObject {};
 
 using thread_call_param_t = void *;
 using thread_call_func_t = void (*)(thread_call_param_t, thread_call_param_t);
@@ -37,7 +52,7 @@ using SwitchMMIOWords = uint32_t *;
 
 namespace {
 uint64_t reserved, reserveLimit = UINT64_MAX;
-unsigned composites, exports, kicks, retains;
+unsigned composites, exports, kicks, retains, activeLeases;
 bool vicReady = true;
 int composeError;
 std::vector<SwitchVICComposeSource> lastSources;
@@ -134,6 +149,7 @@ extern "C" int switch_gpu_backing_export_read(switch_gpu_backing *backing, switc
                                               switch_gpu_cpu_lease **out)
 {
     ++exports;
+    ++activeLeases;
     *out = &lease;
     *producer = {backing->content + (uint64_t(2) << 32), 1, SWITCH_GPU_ENGINE_VIC, 11};
     return 0;
@@ -141,8 +157,18 @@ extern "C" int switch_gpu_backing_export_read(switch_gpu_backing *backing, switc
 
 void switch_native_scanout_release(SwitchNativeScanout *scanout)
 {
+    if (scanout->lease) {
+        EXPECT_GT(activeLeases, 0u);
+        --activeLeases;
+    }
+    if (scanout->view.logical)
+        switch_gpu_backing_release(scanout->view.logical);
     if (scanout->view.native)
         switch_gpu_backing_release(scanout->view.native);
+    if (scanout->view.owner)
+        scanout->view.owner->release();
+    if (scanout->view.descriptor)
+        scanout->view.descriptor->release();
     *scanout = {};
 }
 
@@ -394,6 +420,7 @@ void capture(Display &display, unsigned slot, uint64_t id, const native_planes::
     auto &s = display.snapshots[slot];
     s.view.native = new switch_gpu_backing{id, 3, layer.surface.descriptorBytes, 1};
     s.lease = &lease;
+    ++activeLeases;
     switch_gpu_backing_describe(s.view.native, &s.allocation);
 }
 
@@ -415,7 +442,8 @@ protected:
 
     void SetUp() override
     {
-        reserved = composites = exports = kicks = retains = 0;
+        reserved = composites = exports = kicks = retains = activeLeases = 0;
+        NativeLegacyDisplay::planeCompositeSuspending = false;
         reserveLimit = UINT64_MAX;
         composeError = 0;
         vicReady = true;
@@ -433,6 +461,7 @@ protected:
     {
         delete display;
         EXPECT_EQ(retains, 0u);
+        EXPECT_EQ(activeLeases, 0u);
     }
 
     uint64_t twoVideos()
@@ -752,5 +781,57 @@ TEST_F(PlaneComposite, EveryBufferScannedWaitsForALatch)
         ++display->snapshots[1].allocation.content_generation;
     }
     EXPECT_EQ(composites, 3u);
+}
+
+TEST_F(PlaneComposite, AsyncJobOwnsIndependentLeaseOwnerAndDescriptorAndSuspendsCleanly)
+{
+    OSObject owner0, owner1;
+    IOMemoryDescriptor desc0, desc1;
+    display->snapshots[1].view.owner = &owner0;
+    display->snapshots[1].view.descriptor = &desc0;
+    owner0.retain();
+    desc0.retain();
+    display->snapshots[3].view.owner = &owner1;
+    display->snapshots[3].view.descriptor = &desc1;
+    owner1.retain();
+    desc1.retain();
+
+    reserveLimit = twoVideos() - 1;
+    ASSERT_TRUE(display->planeComposeWaits(wanted, selected, 720, 1280));
+    EXPECT_EQ(owner0.refs, 3u);
+    EXPECT_EQ(desc0.refs, 3u);
+    EXPECT_EQ(owner1.refs, 3u);
+    EXPECT_EQ(desc1.refs, 3u);
+    EXPECT_EQ(activeLeases, 4u);
+
+    display->quiescePlaneCompositeForSuspend();
+    EXPECT_EQ(retains, 0u);
+    EXPECT_EQ(owner0.refs, 2u);
+    EXPECT_EQ(desc0.refs, 2u);
+    EXPECT_EQ(owner1.refs, 2u);
+    EXPECT_EQ(desc1.refs, 2u);
+    EXPECT_EQ(activeLeases, 2u);
+
+    EXPECT_FALSE(display->planeComposeWaits(wanted, selected, 720, 1280));
+    display->resumePlaneCompositeAfterResume();
+    ASSERT_TRUE(display->planeComposeWaits(wanted, selected, 720, 1280));
+    runWorker();
+    EXPECT_EQ(owner0.refs, 2u);
+    EXPECT_EQ(desc0.refs, 2u);
+    EXPECT_EQ(owner1.refs, 2u);
+    EXPECT_EQ(desc1.refs, 2u);
+
+    display->snapshots[1].view.owner = nullptr;
+    display->snapshots[1].view.descriptor = nullptr;
+    display->snapshots[3].view.owner = nullptr;
+    display->snapshots[3].view.descriptor = nullptr;
+    owner0.release();
+    desc0.release();
+    owner1.release();
+    desc1.release();
+    EXPECT_EQ(owner0.refs, 1u);
+    EXPECT_EQ(desc0.refs, 1u);
+    EXPECT_EQ(owner1.refs, 1u);
+    EXPECT_EQ(desc1.refs, 1u);
 }
 }  // namespace

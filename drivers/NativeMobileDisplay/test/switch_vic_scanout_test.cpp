@@ -290,7 +290,8 @@ struct Display {
         SwitchNativeScanout *native;
     };
 
-    bool primary = true, hwRotate = true, doubleBuffer = true, gpuCopy = true, copyStopping = false;
+    bool primary = true, hwRotate = true, doubleBuffer = true, gpuCopy = true, copyStopping = false,
+         copySuspending = false;
     bool kickDeferred = false, transferred = false, latchRetire = true, gpuRetired = false, rekick = false;
     bool hwSuspended = false, gpuPresentDeferred = false, gpuDonePending = false, gpuScanout = false;
     bool planeNextSet = false;
@@ -303,8 +304,17 @@ struct Display {
     Source *copySource = &source;
     unsigned presented = 0, retiredUnshown = 0, retired = 0, kicks = 0, unshown = 0, taken = 0, finished = 0;
     int armedFor = -1;
+    struct {
+        uint32_t gen = 1;
+        uint32_t generation() const
+        {
+            return gen;
+        }
+    } completionFlip;
     switch_gpu_backing_token waiterFor = {};
-    unsigned waiters = 0;
+    unsigned waiters = 0, waiterCancels = 0;
+    uint32_t waiterGen = 0, cancelledGen = 0;
+    bool armedBeforeFence = false;
 
     uint32_t surfaceAddress(int i) const
     {
@@ -383,10 +393,18 @@ struct Display {
         return true;
     }
 
-    void armCompletionFlipWaiter(const switch_gpu_backing_token &producer)
+    void armCompletionFlipWaiter(const switch_gpu_backing_token &producer, uint32_t expectedGeneration)
     {
+        armedBeforeFence = (fences == 0u);
         waiterFor = producer;
+        waiterGen = expectedGeneration;
         ++waiters;
+    }
+
+    void cancelCompletionFlipWaiter(uint32_t expectedGeneration)
+    {
+        cancelledGen = expectedGeneration;
+        ++waiterCancels;
     }
 
 #include "../SwitchUnshownSource.h"
@@ -666,5 +684,33 @@ TEST_F(VicScanout, DescriptorPrepareFailureRefusesTiledOfferAndSnapshotCheckClea
     EXPECT_TRUE(display.vicCopyWork());
     EXPECT_EQ(completedStatus, -22);
     EXPECT_EQ(descriptor.prepares, 0u);
+}
+
+TEST_F(VicScanout, WaiterIsArmedBeforeFenceCancelledOnFenceErrorAndBlockedDuringSuspend)
+{
+    display.completionFlip.gen = 7;
+    ASSERT_TRUE(offer(3072));
+    ASSERT_TRUE(display.vicCopyWork());
+    EXPECT_TRUE(display.armedBeforeFence) << "waiter must be armed before switch_host1x_token_fence";
+    EXPECT_EQ(display.waiterGen, 7u);
+    EXPECT_EQ(display.waiterCancels, 0u);
+    ASSERT_TRUE(display.finishVicCopy(0));
+
+    fences = 0;
+    fenceError = -95;
+    display.ring.free = 2;
+    display.ring.claimed = Display::kNoBuffer;
+    display.completionFlip.gen = 8;
+    ASSERT_TRUE(offer(3072));
+    ASSERT_TRUE(display.vicCopyWork());
+    EXPECT_TRUE(display.armedBeforeFence);
+    EXPECT_EQ(display.waiterGen, 8u);
+    EXPECT_EQ(display.waiterCancels, 1u);
+    EXPECT_EQ(display.cancelledGen, 8u);
+    ASSERT_TRUE(display.finishVicCopy(completedStatus));
+
+    fenceError = 0;
+    display.copySuspending = true;
+    EXPECT_FALSE(offer(3072));
 }
 }  // namespace

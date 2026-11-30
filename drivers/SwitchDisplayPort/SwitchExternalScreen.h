@@ -22,6 +22,7 @@ public:
     void stop(IOService *provider) override;
     void free() override;
     bool begin(SwitchDisplayPort *transport, IOWorkLoop *workLoop);
+    void clearTransport();
     bool publish(const struct switch_dp_mode_list &modes, const uint8_t *edid, unsigned bytes);
     void linkUp(const struct switch_dp_mode &mode, TegraDisplayB *controller);
     void linkDown();
@@ -61,7 +62,7 @@ public:
 
     bool areTimingsEnabled() const override
     {
-        return dcb != nullptr;
+        return __atomic_load_n(&dcb, __ATOMIC_ACQUIRE) != nullptr;
     }
 
     IOReturn collectCompletionReports(uint32_t, void *, uint32_t *count, uint32_t) override;
@@ -158,8 +159,10 @@ private:
     } layerRecords[kLayers] = {};
 
     SwitchDisplayPort *transport = nullptr;
+    IOService *platformNub = nullptr;
     IOWorkLoop *loop = nullptr;
     IOLock *colorLock = nullptr;
+    IOLock *callbackLock = nullptr;
     IOInterruptEventSource *completion = nullptr, *readySource = nullptr;
     thread_call_t fenceCall = nullptr;
     bool fenceStopping = false;
@@ -173,7 +176,7 @@ private:
     // The fence thread's work, fixed on the work loop before it is signalled: the next frame's slots, whether VIC converts
     // into some of them first, and the producers a GPU fence waits for.
     switch_gpu_backing_token fenceTokens[kFenceTokens] = {};
-    uint32_t fenceCount = 0, unshownErrors = 0;
+    uint32_t fenceCount = 0, unshownErrors = 0, refreshSeq = 0;
     int fenceSlots[kWindows] = {-1, -1, -1};
     bool fenceConverts = false;
     int front[kWindows] = {-1, -1, -1}, drawing[kWindows] = {-1, -1, -1};
@@ -208,6 +211,11 @@ private:
     bool lookupValidatedLayers(const OriginalLegacySwapRequest *request, uint32_t id, uint32_t updated,
                                OSObject *surfaces[], native_planes::Layer layers[]) const;
     void releaseEventSources();
+    void detachSmmu();
+    void setConnected(bool value);
+    bool isConnected() const;
+    void publishRefresh(uint64_t period, uint64_t ticks);
+    void readRefresh(uint64_t &period, uint64_t &ticks) const;
     void publishActiveGeometry();
     void drainSwapQueue();
     void clearLayerState();
@@ -239,6 +247,7 @@ private:
     void requestFrame();
     void retryWhenReady();
     static int readyQuery(void *);
+    static void readyComplete(void *, int);
     static void readyFired(OSObject *, IOInterruptEventSource *, int);
     bool publishModes(OSString *uuid);
     void publishScanoutLimits();

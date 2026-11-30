@@ -473,6 +473,7 @@ host_test(
     data = [
         "//drivers/SwitchVideoDecoders:AVD/AVDDecoder.c",
         "//drivers/SwitchVideoDecoders:AVD/NVDECClient.c",
+        "//drivers/SwitchVideoDecoders:AVD/NVDECListener.c",
     ],
     linkopts = FRAMEWORKS,
     deps = [":avd_emitter_harness"],
@@ -495,6 +496,7 @@ host_test(
     data = [
         "//drivers/SwitchVideoDecoders:AVD/AVDDecoder.c",
         "//drivers/SwitchVideoDecoders:AVD/NVDECClient.c",
+        "//drivers/SwitchVideoDecoders:AVD/NVDECListener.c",
     ],
     linkopts = FRAMEWORKS + ["-fsanitize=thread"],
     sanitize = False,

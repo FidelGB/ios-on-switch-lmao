@@ -53,6 +53,7 @@ static constexpr unsigned kFlipTotals = 9;
 // completion, gate, lead us, withdrawn, refused, filter, filter lead us, filter waiters declined, filter calls
 static inline uint32_t flipTotals[kFlipTotals] = {};
 static inline struct sysctl_oid flipTotalOids[kFlipTotals] = {};
+static inline bool flipTotalsRegistered = false;
 #endif
 
 void startCompletionFlip()
@@ -188,6 +189,7 @@ void runCompletionPass()
         panic("SwitchDisplay: window A was flipped to %#x by its producer's completion, which signalled nothing",
               completionFlip.start);
     __atomic_store_n(&gpuDonePending, false, __ATOMIC_RELAXED);
+    flushFlipVerdictLog();
     finishGpuSwap(__atomic_load_n(&gpuStatus, __ATOMIC_RELAXED));
 }
 
@@ -231,8 +233,19 @@ void drainCompletionFlip()
 // saved assembly copy is what window A gets back.
 void suspendCompletionFlip()
 {
+    cancelAllCompletionFlipWaiters();
     drainCompletionFlip();
     mediaFlipFromGate();
+    cancelAllMediaHostFlipWaiters();
+}
+
+void stopCompletionFlip()
+{
+    cancelAllCompletionFlipWaiters();
+    cancelAllMediaHostFlipWaiters();
+    __atomic_store_n(&completionFlipOwner, static_cast<void *>(nullptr), __ATOMIC_RELEASE);
+    flipTotalsUnregister();
+    mediaFlipTotalsUnregister();
 }
 
 // checkFlip's read of what the boundary took: STATE_CONTROL and window A's active START_ADDR, with no completion
@@ -345,7 +358,9 @@ void completionFlipIntoRing(const SwitchCompletionFlip::View &flip)
     entrySeq[i] = entryPendingSeq[i] = seqOf(flipRequest);
     entryPlaneSet[i] = false;
     markFlip(i);
+#if !defined(SWITCH_DISPLAY_NO_FRAME_MARKS)
     marks[i].ready = flip.writtenAt;
+#endif
     flipRequested = flip.requestedAt;
     completionUnverified = {i, flip.start};
     armFlipDeadline();
@@ -421,6 +436,8 @@ static int flipTotalSysctl(struct sysctl_oid *, void *, int which, struct sysctl
 
 static void flipTotalsRegister()
 {
+    if (flipTotalsRegistered)
+        return;
     static const char *const names[kFlipTotals] = {"switch_flips_completion",     "switch_flips_gate",
                                                    "switch_flips_lead_us",        "switch_flips_withdrawn",
                                                    "switch_flips_refused",        "switch_flips_filter",
@@ -438,6 +455,16 @@ static void flipTotalsRegister()
         flipTotalOids[i].oid_arg2 = static_cast<int>(i);
         sysctl_register_oid(&flipTotalOids[i]);
     }
+    flipTotalsRegistered = true;
+}
+
+static void flipTotalsUnregister()
+{
+    if (!flipTotalsRegistered)
+        return;
+    for (unsigned i = 0; i < kFlipTotals; ++i)
+        sysctl_unregister_oid(&flipTotalOids[i]);
+    flipTotalsRegistered = false;
 }
 #else
 static uint32_t flipClaims()
@@ -452,5 +479,8 @@ static void noteFlipTotal(unsigned, uint32_t)
 {}
 
 static void flipTotalsRegister()
+{}
+
+static void flipTotalsUnregister()
 {}
 #endif

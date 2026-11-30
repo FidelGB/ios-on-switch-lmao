@@ -157,9 +157,11 @@ TEST(SwitchRelbufInfoSource, WiredUnder24B119AndNotifiesAfterCompleteCurrentSwap
     EXPECT_TRUE(detach.before("loop->runAction(", "releaseNotificationPort("));
     const CodeText hook = Block(display, "static void hookPrimaryClient(IOUserClient *client, task_t task)");
     EXPECT_TRUE(hook.has("loop->runAction("));
-    EXPECT_TRUE(hook.has("copy[kRegisterPort64Slot] = reinterpret_cast<uintptr_t>(&relbufRegisterPort64);"));
-    EXPECT_TRUE(hook.has("copy[kClientCloseSlot] = reinterpret_cast<uintptr_t>(&relbufClientClose);"));
-    EXPECT_TRUE(hook.has("copy[kFreeSlot] = reinterpret_cast<uintptr_t>(&relbufClientFree);"));
+    EXPECT_TRUE(hook.has("sharedPatchedClientVtable(table)"));
+    const CodeText shared = Block(display, "static uintptr_t *sharedPatchedClientVtable(const uintptr_t *table)");
+    EXPECT_TRUE(shared.has("slot.table[kRegisterPort64Slot] = reinterpret_cast<uintptr_t>(&relbufRegisterPort64);"));
+    EXPECT_TRUE(shared.has("slot.table[kClientCloseSlot] = reinterpret_cast<uintptr_t>(&relbufClientClose);"));
+    EXPECT_TRUE(shared.has("slot.table[kFreeSlot] = reinterpret_cast<uintptr_t>(&relbufClientFree);"));
 }
 
 }  // namespace

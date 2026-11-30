@@ -13,6 +13,7 @@ void reattachDirect()
     planesAttached = false;
     if (!directAttached)
         return;
+    dropDirectSlots();
     directOn = directAttached = false;
     for (size_t i = 0; i < sizeof(kWindowAState) / sizeof(kWindowAState[0]); ++i) {
         if (kWindowAState[i] == kWinbufStartAddr)
@@ -52,11 +53,10 @@ bool finishResume()
     dc[kDcIntStatus] = kVblankInt | kFrameEndInt | kWinAUnderflowInt;
     clearUnderflowCounts();
     dc[kDcIntEnable] = savedIntEnable;
-    writeIntMask(~0u, savedIntMask);
     dropFrameEndStatus(kVblankInt | kFrameEndInt);
+    resumeAsyncAfterResume();
     planesResume();
-    hwSuspended = false;
-    scanoutStopped = true;
+    resumeIntMask(savedIntMask);
     vblankSource->enable();
     if (rotated) {
         rotationLatched = false;

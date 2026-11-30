@@ -11,7 +11,8 @@ static constexpr uint32_t kLocationAccessibility = 2, kLocationHarmony = 9;
 extern "C" void native_legacy_frame_end_hold(void);
 extern "C" void native_legacy_frame_end_release(void);
 
-#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_FRAME) && SWITCH_STATS_FRAME
+#if ((defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)) && defined(SWITCH_STATS_FRAME) && \
+    SWITCH_STATS_FRAME
 // The first matrices IOMobileFramebuffer hands over, in thousandths, rows as received: what Core Animation's colour
 // requests become before the CSC (one line each, the first kLoggedMatrices of a boot).
 static void logMatrix(const char *call, uint32_t location, const Matrix &m)
@@ -49,7 +50,7 @@ static void logCsc(const Tables &tables, const Inputs &in)
 // Under the lock.
 void TegraDisplayColor::noteLock()
 {
-#if DEVELOPMENT || DEBUG
+#if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
     __atomic_store_n(&takes, takes + 1, __ATOMIC_RELAXED);
 #endif
 }
@@ -83,6 +84,10 @@ bool TegraDisplayColor::init()
     __atomic_store_n(&accessibilityScaleCached, inputs.accessibilityScale, __ATOMIC_RELAXED);
     __atomic_store_n(&remapModeCached, inputs.remapMode, __ATOMIC_RELAXED);
     __atomic_store_n(&contrastCached, inputs.contrast, __ATOMIC_RELAXED);
+    __atomic_store_n(&blankCached, static_cast<uint8_t>(inputs.blank), __ATOMIC_RELAXED);
+    attached = false;
+    inputSeq = publishedSeq = paletteSeq = publishedPaletteSeq = 0;
+    paletteOn = false;
     identityGamma(inputs.gamma);
     for (unsigned point = 0; point < kGammaPoints; ++point) {
         for (unsigned channel = 0; channel < 3; ++channel)
@@ -90,60 +95,104 @@ bool TegraDisplayColor::init()
     }
     build(inputs, unit.initial().tables);
     unit.initialPublished();
-    lock = IOLockAlloc();
-    return lock != nullptr;
+    stateLock = IOSimpleLockAlloc();
+    return stateLock != nullptr;
 }
 
 void TegraDisplayColor::free()
 {
-    if (lock)
-        IOLockFree(lock);
-    lock = nullptr;
+    if (stateLock)
+        IOSimpleLockFree(stateLock);
+    stateLock = nullptr;
 }
 
 void TegraDisplayColor::attach(SwitchMMIOWords registers)
 {
-    IOLockLock(lock);
-    noteLock();
+    const uint32_t colorControlFound = registers[kDcDispColorControl] & ~kCmuEnable;
     dc = registers;
-    unit.reset(registers[kDcDispColorControl] & ~kCmuEnable);
-    IOLockUnlock(lock);
+    IOSimpleLockLock(stateLock);
+    noteLock();
+    attached = true;
+    unit.reset(colorControlFound);
+    IOSimpleLockUnlock(stateLock);
 }
 
 void TegraDisplayColor::detach()
 {
-    IOLockLock(lock);
-    noteLock();
     if (dc)
-        unit.stop(dc);
+        unit.bypassEnable(dc);
+    IOSimpleLockLock(stateLock);
+    noteLock();
+    attached = false;
+    const uint32_t pendingHolds = unit.detachAndTakeHolds();
+    IOSimpleLockUnlock(stateLock);
+    for (uint32_t i = 0; i < pendingHolds; ++i)
+        Platform::release();
     dc = SwitchMMIOWords();
-    IOLockUnlock(lock);
 }
 
-// Under the lock: the inputs' tables go to the filter and action as the newest snapshot.
-void TegraDisplayColor::commit(bool paletteChanged, const uint32_t *newPalette)
+void TegraDisplayColor::publishPending()
 {
-    Snapshot &next = unit.spare();
-    build(inputs, next.tables);
-    if (paletteChanged && newPalette)
-        memcpy(next.palette, newPalette, sizeof(next.palette));
-    else if (paletteOn)
-        memcpy(next.palette, unit.newest().palette, sizeof(next.palette));
-#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_FRAME) && SWITCH_STATS_FRAME
-    if (memcmp(loggedCsc, next.tables.csc, sizeof(loggedCsc)) != 0) {
-        memcpy(loggedCsc, next.tables.csc, sizeof(loggedCsc));
-        logCsc(next.tables, inputs);
-    }
+    Tables built;
+    for (;;) {
+        Inputs snapInputs;
+        uint32_t snapSeq = 0;
+
+        IOSimpleLockLock(stateLock);
+        snapSeq = inputSeq;
+        if (snapSeq == publishedSeq) {
+            IOSimpleLockUnlock(stateLock);
+            return;
+        }
+        snapInputs = inputs;
+        IOSimpleLockUnlock(stateLock);
+
+        build(snapInputs, built);
+
+        bool shouldLogCsc = false;
+        IOSimpleLockLock(stateLock);
+        if (inputSeq != snapSeq) {
+            IOSimpleLockUnlock(stateLock);
+            continue;
+        }
+        if (publishedSeq == snapSeq) {
+            IOSimpleLockUnlock(stateLock);
+            return;
+        }
+        const bool snapPaletteOn = paletteOn;
+        const bool palChanged = snapPaletteOn && (paletteSeq != publishedPaletteSeq);
+        Snapshot &next = unit.spare();
+        next.tables = built;
+        if (snapPaletteOn)
+            memcpy(next.palette, paletteWords, sizeof(next.palette));
+        unit.publish(snapPaletteOn, palChanged, attached);
+        publishedSeq = snapSeq;
+        if (snapPaletteOn)
+            publishedPaletteSeq = paletteSeq;
+#if ((defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)) && defined(SWITCH_STATS_FRAME) && \
+    SWITCH_STATS_FRAME
+        if (memcmp(loggedCsc, built.csc, sizeof(loggedCsc)) != 0) {
+            memcpy(loggedCsc, built.csc, sizeof(loggedCsc));
+            shouldLogCsc = true;
+        }
 #endif
-    unit.publish(paletteOn, paletteChanged, static_cast<bool>(dc));
+        IOSimpleLockUnlock(stateLock);
+        (void)shouldLogCsc;
+#if ((defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)) && defined(SWITCH_STATS_FRAME) && \
+    SWITCH_STATS_FRAME
+        if (shouldLogCsc)
+            logCsc(built, snapInputs);
+#endif
+        return;
+    }
 }
 
 template <typename Change> IOReturn TegraDisplayColor::change(Change body)
 {
-    IOLockLock(lock);
+    IOSimpleLockLock(stateLock);
     noteLock();
     const IOReturn status = body();
-    IOLockUnlock(lock);
+    IOSimpleLockUnlock(stateLock);
     return status;
 }
 
@@ -164,30 +213,44 @@ static uint32_t gammaWord(const void *table, unsigned index)
     return word;
 }
 
+bool TegraDisplayColor::stageGammaTable(const void *table)
+{
+    const bool perChannel = switch_color::channelsDiffer(table);
+    uint8_t curve[256];
+    uint32_t words[switch_color::kPaletteWords];
+    if (perChannel) {
+        identityGamma(curve);
+        switch_color::paletteOf(table, words);
+    } else {
+        for (unsigned i = 0; i < 256; ++i)
+            curve[i] = switch_color::gammaByte(gammaWord(table, i));
+    }
+    bool changed = false;
+    (void)change([&] {
+        if (memcmp(gammaTable, table, sizeof(gammaTable)) == 0)
+            return kIOReturnSuccess;
+        memcpy(gammaTable, table, sizeof(gammaTable));
+        memcpy(inputs.gamma, curve, sizeof(curve));
+        paletteOn = perChannel;
+        if (perChannel) {
+            memcpy(paletteWords, words, sizeof(paletteWords));
+            ++paletteSeq;
+        }
+        ++inputSeq;
+        changed = true;
+        return kIOReturnSuccess;
+    });
+    return changed;
+}
+
 // LUT2 is one table for all three channels; a table whose channels differ goes into the windows' palettes instead.
 IOReturn TegraDisplayColor::setGammaTable(const void *table)
 {
     if (!table)
         return kIOReturnBadArgument;
-    return change([&] {
-        if (memcmp(gammaTable, table, sizeof(gammaTable)) == 0)
-            return kIOReturnSuccess;
-        const bool perChannel = switch_color::channelsDiffer(table);
-        uint8_t curve[256];
-        uint32_t words[switch_color::kPaletteWords];
-        if (perChannel) {
-            identityGamma(curve);
-            switch_color::paletteOf(table, words);
-        } else {
-            for (unsigned i = 0; i < 256; ++i)
-                curve[i] = switch_color::gammaByte(gammaWord(table, i));
-        }
-        memcpy(gammaTable, table, sizeof(gammaTable));
-        memcpy(inputs.gamma, curve, sizeof(curve));
-        paletteOn = perChannel;
-        commit(perChannel, perChannel ? words : nullptr);
-        return kIOReturnSuccess;
-    });
+    if (stageGammaTable(table))
+        publishPending();
+    return kIOReturnSuccess;
 }
 
 IOReturn TegraDisplayColor::getMatrix(uint32_t location, void *matrix)
@@ -206,17 +269,24 @@ IOReturn TegraDisplayColor::setMatrix(uint32_t location, const void *matrix)
         return kIOReturnBadArgument;
     Matrix value;
     memcpy(&value, matrix, sizeof(value));
-    return change([&] {
+    bool changed = false;
+    const IOReturn status = change([&] {
         Matrix &target = location == kLocationHarmony ? inputs.harmony : inputs.accessibility;
         if (memcmp(&target, &value, sizeof(value)) == 0)
             return kIOReturnSuccess;
-#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_FRAME) && SWITCH_STATS_FRAME
-        logMatrix("setMatrix", location, value);
-#endif
         target = value;
-        commit(false);
+        ++inputSeq;
+        changed = true;
         return kIOReturnSuccess;
     });
+    if (changed) {
+#if ((defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)) && defined(SWITCH_STATS_FRAME) && \
+    SWITCH_STATS_FRAME
+        logMatrix("setMatrix", location, value);
+#endif
+        publishPending();
+    }
+    return status;
 }
 
 IOReturn TegraDisplayColor::setContrast(const void *contrast)
@@ -230,14 +300,19 @@ IOReturn TegraDisplayColor::setContrast(const void *contrast)
         return kIOReturnBadArgument;
     if (__atomic_load_n(&contrastCached, __ATOMIC_ACQUIRE) == value)
         return kIOReturnSuccess;
-    return change([&] {
+    bool changed = false;
+    const IOReturn status = change([&] {
         if (inputs.contrast == value)
             return kIOReturnSuccess;
         inputs.contrast = value;
         __atomic_store_n(&contrastCached, value, __ATOMIC_RELEASE);
-        commit(false);
+        ++inputSeq;
+        changed = true;
         return kIOReturnSuccess;
     });
+    if (changed)
+        publishPending();
+    return status;
 }
 
 IOReturn TegraDisplayColor::setColorRemapMode(uint32_t mode)
@@ -247,17 +322,25 @@ IOReturn TegraDisplayColor::setColorRemapMode(uint32_t mode)
     if (__atomic_load_n(&remapModeCached, __ATOMIC_ACQUIRE) == mode)
         return kIOReturnSuccess;
     uint32_t previous = 0;
+    bool changed = false;
     const IOReturn status = change([&] {
         previous = inputs.remapMode;
         if (previous == mode)
             return kIOReturnSuccess;
         inputs.remapMode = mode;
         __atomic_store_n(&remapModeCached, mode, __ATOMIC_RELEASE);
-        commit(false);
+        ++inputSeq;
+        changed = true;
         return kIOReturnSuccess;
     });
-    if (previous != mode)
+    if (changed) {
+        publishPending();
+#if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
         IOLog("SwitchDisplay: colour remap mode %u -> %u\n", previous, mode);
+#else
+        (void)previous;
+#endif
+    }
     return status;
 }
 
@@ -275,14 +358,19 @@ IOReturn TegraDisplayColor::setBrightnessCorrection(uint32_t correction)
 {
     if (__atomic_load_n(&correctionCached, __ATOMIC_ACQUIRE) == correction)
         return kIOReturnSuccess;
-    return change([&] {
+    bool changed = false;
+    const IOReturn status = change([&] {
         if (inputs.correction == correction)
             return kIOReturnSuccess;
         inputs.correction = correction;
         __atomic_store_n(&correctionCached, correction, __ATOMIC_RELEASE);
-        commit(false);
+        ++inputSeq;
+        changed = true;
         return kIOReturnSuccess;
     });
+    if (changed)
+        publishPending();
+    return status;
 }
 
 // The matrix is pre-offsets, the 3x3, post-offsets (15 S31.32 words); null asks for identity. The CSC has no offsets,
@@ -299,41 +387,61 @@ IOReturn TegraDisplayColor::swapSetColorMatrix(const void *matrix, uint32_t loca
             return kIOReturnUnsupported;
         memcpy(&value, &words[3], sizeof(value));
     }
-    return change([&] {
+    bool changed = false;
+    const IOReturn status = change([&] {
         if (memcmp(&inputs.accessibility, &value, sizeof(value)) == 0)
             return kIOReturnSuccess;
-#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_FRAME) && SWITCH_STATS_FRAME
-        logMatrix("swapSetColorMatrix", location, value);
-#endif
         inputs.accessibility = value;
-        commit(false);
+        ++inputSeq;
+        changed = true;
         return kIOReturnSuccess;
     });
+    if (changed) {
+#if ((defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)) && defined(SWITCH_STATS_FRAME) && \
+    SWITCH_STATS_FRAME
+        logMatrix("swapSetColorMatrix", location, value);
+#endif
+        publishPending();
+    }
+    return status;
 }
 
 void TegraDisplayColor::setBlank(bool blank)
 {
+    const uint8_t want = static_cast<uint8_t>(blank);
+    if (__atomic_load_n(&blankCached, __ATOMIC_ACQUIRE) == want)
+        return;
+    bool changed = false;
     (void)change([&] {
         if (inputs.blank != blank) {
             inputs.blank = blank;
-            commit(false);
+            __atomic_store_n(&blankCached, want, __ATOMIC_RELEASE);
+            ++inputSeq;
+            changed = true;
         }
         return kIOReturnSuccess;
     });
+    if (changed)
+        publishPending();
 }
 
 IOReturn TegraDisplayColor::setAccessibilityScale(uint32_t scale)
 {
     if (__atomic_load_n(&accessibilityScaleCached, __ATOMIC_ACQUIRE) == scale)
         return kIOReturnSuccess;
-    return change([&] {
+    bool changed = false;
+    const IOReturn status = change([&] {
         if (inputs.accessibilityScale == scale)
             return kIOReturnSuccess;
         inputs.accessibilityScale = scale;
         __atomic_store_n(&accessibilityScaleCached, scale, __ATOMIC_RELEASE);
-        commit(false);
+        ++inputSeq;
+        changed = true;
         return kIOReturnSuccess;
     });
+    if (changed)
+        publishPending();
+    return status;
 }
 
 void TegraDisplayColor::setEdrFactor(float factor)
@@ -341,14 +449,18 @@ void TegraDisplayColor::setEdrFactor(float factor)
     const uint32_t scale = switch_edr_display_scale(factor);
     if (__atomic_load_n(&edrScaleCached, __ATOMIC_ACQUIRE) == scale)
         return;
+    bool changed = false;
     (void)change([&] {
         if (inputs.edrScale != scale) {
             inputs.edrScale = scale;
             __atomic_store_n(&edrScaleCached, scale, __ATOMIC_RELEASE);
-            commit(false);
+            ++inputSeq;
+            changed = true;
         }
         return kIOReturnSuccess;
     });
+    if (changed)
+        publishPending();
 }
 
 void TegraDisplayColor::frameEndFilter()
@@ -369,6 +481,7 @@ void TegraDisplayColor::frameEndAction(bool mayRequest)
     if (!dc)
         return;
     const auto step = unit.frameEndAction(dc, mayRequest);
+#if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
     if (step.enable == Enable::kKeep)
         return;
     if (step.enable == Enable::kOff) {
@@ -386,15 +499,15 @@ void TegraDisplayColor::frameEndAction(bool mayRequest)
     IOLog("SwitchDisplay: colour CMU on:%s%s%s%s%s\n", reasons & kReasonMatrix ? " matrix" : "",
           reasons & kReasonScale ? " scale" : "", reasons & kReasonRemap ? " remap" : "",
           reasons & kReasonContrast ? " contrast" : "", reasons & kReasonGamma ? " gamma" : "");
+#else
+    (void)step;
+#endif
 }
 
 void TegraDisplayColor::restoreAfterPowerUp()
 {
-    IOLockLock(lock);
-    noteLock();
     if (dc)
         unit.restore(dc);
-    IOLockUnlock(lock);
 }
 
 void TegraDisplayColor::bypassForPanic(SwitchMMIOWords registers)

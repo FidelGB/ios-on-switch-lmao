@@ -5,6 +5,7 @@
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
 #include <os/log.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -116,7 +117,13 @@ kern_return_t nvdec_tunnel(io_connect_t connection, uint32_t selector, uint32_t 
     if (inSize)
         memcpy(buffer + 8, in, inSize);
     size_t size = outSize;
-    return IOConnectCallStructMethod(connection, selector, buffer, 8 + inSize, out, out ? &size : NULL);
+    const kern_return_t kr =
+        IOConnectCallStructMethod(connection, selector, buffer, 8 + inSize, out, out ? &size : NULL);
+    if (kr != KERN_SUCCESS)
+        return kr;
+    if (out && size != outSize)
+        return kIOReturnIOError;
+    return KERN_SUCCESS;
 }
 
 static kern_return_t call(NVDECClient *c, uint32_t selector, uint32_t method, const void *in, size_t inSize, void *out,
@@ -136,15 +143,17 @@ NVDECClient *nvdec_open(int *error)
         IOObjectRelease(s);
     if (kr == KERN_SUCCESS) {
         // Which selectors reach the client is the sandbox's choice, the same in every connection of a process.
-        static uint32_t admitted = UINT32_MAX;
+        static _Atomic uint32_t admitted = UINT32_MAX;
         kr = kIOReturnNotPermitted;
-        if (admitted != UINT32_MAX) {
-            c->selector = admitted;
+        const uint32_t cached = atomic_load_explicit(&admitted, memory_order_acquire);
+        if (cached != UINT32_MAX) {
+            c->selector = cached;
             kr = KERN_SUCCESS;
         }
-        for (uint32_t s = 0; s < 64 && kr != KERN_SUCCESS; s++) {
-            if (call(c, s, TEGRA_NVDEC_TUNNEL_PROBE, NULL, 0, NULL, 0) == KERN_SUCCESS) {
-                c->selector = admitted = s;
+        for (uint32_t sel = 0; sel < 64 && kr != KERN_SUCCESS; sel++) {
+            if (call(c, sel, TEGRA_NVDEC_TUNNEL_PROBE, NULL, 0, NULL, 0) == KERN_SUCCESS) {
+                atomic_store_explicit(&admitted, sel, memory_order_release);
+                c->selector = sel;
                 kr = KERN_SUCCESS;
             }
         }
@@ -275,6 +284,8 @@ int nvdec_submit(void *ctx, const TegraNVDECSubmit *submit, TegraNVDECFence *rep
         size_t size = sizeof(*reply);
         kr = IOConnectCallStructMethod(c->connection, c->selector, &c->submitPacket, sizeof(c->submitPacket), reply,
                                        &size);
+        if (kr == KERN_SUCCESS && size != sizeof(*reply))
+            kr = kIOReturnIOError;
     } else {
         kr = call(c, c->selector, TegraNVDECMethodSubmit, submit, sizeof(*submit), reply, sizeof(*reply));
     }

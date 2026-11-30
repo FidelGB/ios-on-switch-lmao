@@ -84,7 +84,6 @@ class AppleAVE2UserClient : public IOUserClient {
     IOLock *lock_ = nullptr;
     SwitchNVENCCompletions *completions_ = nullptr;
     SubmitScratch *scratch_ = nullptr;
-    alignas(8) uint8_t input_[sizeof(TegraNVENCBufferAlloc)] = {};
     OutputRecord outputs_[kOutputHistory] = {};
     uint32_t outputCursor_ = 0;
     Buffer buffers_[kMaxBuffers] = {};
@@ -102,12 +101,12 @@ class AppleAVE2UserClient : public IOUserClient {
     static void drop(Buffer *b, bool returnMemory);
     int ensurePitchScratch(uint64_t bytes, bool hasLast, uint32_t lastFence);
     IOReturn waitMethod(const void *in, uint32_t inSize, uint32_t *outSize);
+    IOReturn bufferAllocMethod(const void *in, uint32_t inSize, void *out, uint32_t *outSize);
     IOReturn bufferFreeMethod(const void *in, uint32_t inSize, uint32_t *outSize);
     IOReturn submitPrepared(bool hasLast, uint32_t prevFence, const SwitchNVENCCompletion *completion, uint32_t *fence,
                             uint32_t *route, bool *submittedJob);
     IOReturn submitMethod(const void *in, uint32_t inSize, void *out, uint32_t *outSize);
     IOReturn runLocked(uint32_t method, const void *in, uint32_t inSize, void *out, uint32_t *outSize);
-    static bool resolve(void *context, uint32_t handle, TegraNVENCBlock *block);
     static bool resolveSnapshot(void *context, uint32_t handle, TegraNVENCBlock *block);
     static bool resolveDirect(void *context, uint32_t handle, TegraNVENCBlock *block);
     static bool resolvePitch(void *context, uint32_t handle, TegraNVENCBlock *block);
@@ -202,14 +201,6 @@ void AppleAVE2UserClient::snapshotSubmitLocked()
     const uint32_t cleans = scratch_->submit.clean_count <= TEGRA_NVENC_MAX_RANGES ? scratch_->submit.clean_count : 0;
     for (uint32_t i = 0; i < cleans; ++i)
         snapshotHandleLocked(scratch_->submit.clean[i].handle);
-}
-
-bool AppleAVE2UserClient::resolve(void *context, uint32_t handle, TegraNVENCBlock *block)
-{
-    const Buffer *b = static_cast<AppleAVE2UserClient *>(context)->find(handle);
-    if (b)
-        *block = b->block;
-    return b != nullptr;
 }
 
 bool AppleAVE2UserClient::resolveSnapshot(void *context, uint32_t handle, TegraNVENCBlock *block)
@@ -358,6 +349,8 @@ void AppleAVE2UserClient::drop(Buffer *b, bool returnMemory)
 IOReturn AppleAVE2UserClient::registerNotificationPort(mach_port_t port, UInt32 type, UInt32 refCon)
 {
     (void)refCon;
+    if (isInactive())
+        return kIOReturnNotAttached;
     // A refused port's right is the MIG server's to destroy: it does so when this returns an error.
     if (type != SWITCH_NVENC_COMPLETION_PORT || !completions_)
         return kIOReturnBadArgument;
@@ -429,16 +422,40 @@ IOReturn AppleAVE2UserClient::waitMethod(const void *in, uint32_t inSize, uint32
     const TegraNVENCWait *w = &record;
     if (w->invalidate_count > TEGRA_NVENC_MAX_RANGES)
         return kIOReturnBadArgument;
+    IOLockLock(lock_);
+    const bool closedBefore = closing_;
+    IOLockUnlock(lock_);
+    if (closedBefore)
+        return kIOReturnNotOpen;
     int ret = tegra_nvenc_wait(w->fence);  // bounded by the kernel, whatever timeout_us says
     if (!ret)
         ret = tegra_nvenc_input_failure(w->fence);
     if (ret)
         return ioreturn(ret);
-    IOLockLock(lock_);
-    OutputRecord *rec = findOutputLocked(w->fence);
+
+    struct InvalSpan {
+        uint8_t *va;
+        uint32_t length;
+        switch_gpu_backing *backing;
+    };
+
+    InvalSpan spans[TEGRA_NVENC_MAX_RANGES] = {};
+    uint32_t spanCount = 0;
     bool statusCovered = false;
-    bool needSync = false;
+    bool doOutputInval = false;
+    SwitchNVENCOutputSpec outputSpec = {};
+    const uint8_t *statusVA = nullptr;
+    const uint8_t *bitsVA = nullptr;
+    switch_gpu_backing *statusBacking = nullptr;
+    switch_gpu_backing *bitsBacking = nullptr;
     IOReturn result = kIOReturnSuccess;
+
+    IOLockLock(lock_);
+    if (closing_) {
+        IOLockUnlock(lock_);
+        return kIOReturnNotOpen;
+    }
+    OutputRecord *rec = findOutputLocked(w->fence);
     for (uint32_t i = 0; i < w->invalidate_count; i++) {
         const TegraNVENCRange *r = &w->invalidate[i];
         const Buffer *b = find(r->handle);
@@ -447,20 +464,132 @@ IOReturn AppleAVE2UserClient::waitMethod(const void *in, uint32_t inSize, uint32
             break;
         }
         if (r->length) {
-            switch_dcache_invalidate_lines(b->block.va + r->offset, r->length);
-            needSync = true;
+            if (b->block.backing)
+                switch_gpu_backing_retain(b->block.backing);
+            spans[spanCount++] = {b->block.va + r->offset, r->length, b->block.backing};
         }
         if (rec && switch_nvenc_status_range_covered(&rec->spec, r->handle, r->offset, r->length))
             statusCovered = true;
     }
-    if (needSync)
-        switch_dcache_sync();
     if (!result && rec && !rec->invalidated) {
-        if (switch_nvenc_invalidate_spec(&rec->spec, resolve, this, statusCovered, nullptr))
-            rec->invalidated = true;
+        const Buffer *statusBuf = find(rec->spec.statusHandle);
+        const Buffer *bitsBuf = find(rec->spec.bitsHandle);
+        if (statusBuf && statusBuf->block.size >= sizeof(nvenc_pic_stat_s) &&
+            rec->spec.statusOffset <= statusBuf->block.size - sizeof(nvenc_pic_stat_s) && bitsBuf &&
+            bitsBuf->block.size >= rec->spec.bitsLimit &&
+            rec->spec.bitsOffset <= bitsBuf->block.size - rec->spec.bitsLimit) {
+            outputSpec = rec->spec;
+            statusVA = statusBuf->block.va + rec->spec.statusOffset;
+            bitsVA = bitsBuf->block.va + rec->spec.bitsOffset;
+            statusBacking = statusBuf->block.backing;
+            bitsBacking = bitsBuf->block.backing;
+            if (statusBacking)
+                switch_gpu_backing_retain(statusBacking);
+            if (bitsBacking)
+                switch_gpu_backing_retain(bitsBacking);
+            doOutputInval = true;
+        }
     }
     IOLockUnlock(lock_);
+
+    if (!result) {
+        for (uint32_t i = 0; i < spanCount; i++)
+            switch_dcache_invalidate_lines(spans[i].va, spans[i].length);
+        if (spanCount)
+            switch_dcache_sync();
+        if (doOutputInval)
+            switch_nvenc_invalidate_output(statusVA, bitsVA, outputSpec.bitsStartPos, outputSpec.bitsLimit,
+                                           statusCovered, nullptr);
+    }
+    for (uint32_t i = 0; i < spanCount; i++) {
+        if (spans[i].backing)
+            switch_gpu_backing_release(spans[i].backing);
+    }
+    if (statusBacking)
+        switch_gpu_backing_release(statusBacking);
+    if (bitsBacking)
+        switch_gpu_backing_release(bitsBacking);
+
+    if (!result && doOutputInval) {
+        IOLockLock(lock_);
+        if (!closing_) {
+            if (OutputRecord *doneRec = findOutputLocked(w->fence))
+                doneRec->invalidated = true;
+        }
+        IOLockUnlock(lock_);
+    }
     return result;
+}
+
+IOReturn AppleAVE2UserClient::bufferAllocMethod(const void *in, uint32_t inSize, void *out, uint32_t *outSize)
+{
+    if (inSize != sizeof(TegraNVENCBufferAlloc) || *outSize < sizeof(TegraNVENCBufferReply) || !out)
+        return kIOReturnBadArgument;
+    TegraNVENCBufferAlloc request;
+    memcpy(&request, in, sizeof(request));
+    if (!request.size || request.size > kMaxBufferBytes)
+        return kIOReturnBadArgument;
+    IOLockLock(lock_);
+    if (closing_) {
+        IOLockUnlock(lock_);
+        return kIOReturnNotOpen;
+    }
+    bool hasRoom = false;
+    for (uint32_t i = 0; i < kMaxBuffers; i++) {
+        if (!buffers_[i].handle) {
+            hasRoom = true;
+            break;
+        }
+    }
+    IOLockUnlock(lock_);
+    if (!hasRoom)
+        return kIOReturnNoResources;
+
+    Buffer created = {};
+    const IOReturn allocRet = ioreturn(tegra_nvenc_buffer_alloc(request.size, &created.block));
+    if (allocRet)
+        return allocRet;
+    created.map =
+        created.block.pages.memory->createMappingInTask(current_task(), 0, kIOMapAnywhere | kIOMapDefaultCache);
+    if (!created.map) {
+        tegra_nvenc_buffer_free(&created.block);
+        return kIOReturnNoMemory;
+    }
+
+    IOLockLock(lock_);
+    if (closing_) {
+        IOLockUnlock(lock_);
+        drop(&created, true);
+        return kIOReturnNotOpen;
+    }
+    Buffer *slot = nullptr;
+    for (uint32_t i = 0; i < kMaxBuffers && !slot; i++) {
+        if (!buffers_[i].handle)
+            slot = &buffers_[i];
+    }
+    if (!slot) {
+        IOLockUnlock(lock_);
+        drop(&created, true);
+        return kIOReturnNoResources;
+    }
+    uint32_t handle = nextHandle_++;
+    if (!nextHandle_ || nextHandle_ >= TEGRA_NVENC_DIRECT_HANDLE)
+        nextHandle_ = 1;
+    while (find(handle)) {
+        handle = nextHandle_++;
+        if (!nextHandle_ || nextHandle_ >= TEGRA_NVENC_DIRECT_HANDLE)
+            nextHandle_ = 1;
+    }
+    created.handle = handle;
+    *slot = created;
+    *outSize = sizeof(TegraNVENCBufferReply);
+    TegraNVENCBufferReply *reply = static_cast<TegraNVENCBufferReply *>(out);
+    reply->handle = slot->handle;
+    reply->reserved = 0;
+    reply->size = slot->block.size;
+    reply->address = slot->map->getAddress();
+    IOLockUnlock(lock_);
+    return kIOReturnSuccess;
 }
 
 IOReturn AppleAVE2UserClient::bufferFreeMethod(const void *in, uint32_t inSize, uint32_t *outSize)
@@ -471,12 +600,20 @@ IOReturn AppleAVE2UserClient::bufferFreeMethod(const void *in, uint32_t inSize, 
     TegraNVENCBuffer request;
     memcpy(&request, in, sizeof(request));
     IOLockLock(lock_);
+    if (closing_) {
+        IOLockUnlock(lock_);
+        return kIOReturnNotOpen;
+    }
     Buffer *b = find(request.handle);
-    while (b && submitting_ && b->block.backing && inActiveSubmitLocked(b->block.backing)) {
+    while (b && !closing_ && submitting_ && b->block.backing && inActiveSubmitLocked(b->block.backing)) {
         ++submitWaiters_;
         IOLockSleep(lock_, &submitting_, THREAD_UNINT);
         --submitWaiters_;
         b = find(request.handle);
+    }
+    if (closing_) {
+        IOLockUnlock(lock_);
+        return kIOReturnNotOpen;
     }
     if (!b) {
         IOLockUnlock(lock_);
@@ -627,6 +764,7 @@ IOReturn AppleAVE2UserClient::submitMethod(const void *in, uint32_t inSize, void
 
 IOReturn AppleAVE2UserClient::runLocked(uint32_t method, const void *in, uint32_t inSize, void *out, uint32_t *outSize)
 {
+    (void)in;
     switch (method) {
     case TegraNVENCMethodGetInfo: {
         if (inSize != 0 || *outSize < sizeof(TegraNVENCInfo) || !out)
@@ -650,39 +788,6 @@ IOReturn AppleAVE2UserClient::runLocked(uint32_t method, const void *in, uint32_
         tegra_nvenc_memory_usage(&info->memory_limit, &info->memory_free);
         return kIOReturnSuccess;
     }
-    case TegraNVENCMethodBufferAlloc: {
-        if (inSize != sizeof(TegraNVENCBufferAlloc) || *outSize < sizeof(TegraNVENCBufferReply) || !out)
-            return kIOReturnBadArgument;
-        *outSize = sizeof(TegraNVENCBufferReply);
-        // NOLINTNEXTLINE(clang-analyzer-core.NullDereference): input size checked above
-        const uint64_t size = static_cast<const TegraNVENCBufferAlloc *>(in)->size;
-        Buffer *slot = nullptr;
-        for (uint32_t i = 0; i < kMaxBuffers && !slot; i++) {
-            if (!buffers_[i].handle)
-                slot = &buffers_[i];
-        }
-        if (!slot || !size || size > kMaxBufferBytes)
-            return slot ? kIOReturnBadArgument : kIOReturnNoResources;
-        const IOReturn ret = ioreturn(tegra_nvenc_buffer_alloc(size, &slot->block));
-        if (ret)
-            return ret;
-        slot->map =
-            slot->block.pages.memory->createMappingInTask(current_task(), 0, kIOMapAnywhere | kIOMapDefaultCache);
-        if (!slot->map) {
-            tegra_nvenc_buffer_free(&slot->block);
-            *slot = {};
-            return kIOReturnNoMemory;
-        }
-        slot->handle = nextHandle_++;
-        if (!nextHandle_ || nextHandle_ >= TEGRA_NVENC_DIRECT_HANDLE)
-            nextHandle_ = 1;
-        TegraNVENCBufferReply *reply = static_cast<TegraNVENCBufferReply *>(out);
-        reply->handle = slot->handle;
-        reply->reserved = 0;
-        reply->size = slot->block.size;
-        reply->address = slot->map->getAddress();
-        return kIOReturnSuccess;
-    }
     default:
         return kIOReturnBadArgument;
     }
@@ -692,6 +797,8 @@ IOReturn AppleAVE2UserClient::externalMethod(uint32_t selector, IOExternalMethod
                                              IOExternalMethodDispatch *dispatch, OSObject *target, void *reference)
 {
     (void)selector, (void)dispatch, (void)target, (void)reference;
+    if (isInactive())
+        return kIOReturnNotAttached;
     if (!arguments || arguments->structureInputDescriptor || arguments->structureOutputDescriptor ||
         arguments->scalarInputCount || arguments->scalarOutputCount || arguments->structureInputSize < 8)
         return kIOReturnBadArgument;
@@ -706,17 +813,16 @@ IOReturn AppleAVE2UserClient::externalMethod(uint32_t selector, IOExternalMethod
     IOReturn ret;
     if (method == TegraNVENCMethodWait) {
         ret = waitMethod(header + 2, inSize, &outSize);
+    } else if (method == TegraNVENCMethodBufferAlloc) {
+        ret = bufferAllocMethod(header + 2, inSize, arguments->structureOutput, &outSize);
     } else if (method == TegraNVENCMethodBufferFree) {
         ret = bufferFreeMethod(header + 2, inSize, &outSize);
     } else if (method == TegraNVENCMethodSubmit) {
         ret = submitMethod(header + 2, inSize, arguments->structureOutput, &outSize);
     } else {
-        if (inSize > sizeof(input_))
-            return kIOReturnBadArgument;
         IOLockLock(lock_);
-        if (inSize)
-            memcpy(input_, header + 2, inSize);
-        ret = runLocked(method, inSize ? input_ : nullptr, inSize, arguments->structureOutput, &outSize);
+        ret = closing_ ? kIOReturnNotOpen
+                       : runLocked(method, inSize ? header + 2 : nullptr, inSize, arguments->structureOutput, &outSize);
         IOLockUnlock(lock_);
     }
     arguments->structureOutputSize = ret ? 0 : outSize;
