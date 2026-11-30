@@ -41,7 +41,8 @@ struct TegraSMMUDomain {
 
     uint32_t *va = nullptr;
     uint64_t pa = 0;
-    uint32_t pages = 0, used = 0;
+    uint32_t pages = 0, used = 0, reservedForSplit = 0;
+    uint32_t dynamicSections[kEntries / 32] = {};
     uintptr_t dirtyLow = UINTPTR_MAX, dirtyHigh = 0;
     uint64_t iovaLow = UINT64_MAX, iovaHigh = 0;
     DirtyRange dirtyRanges[kMaxDirtyRanges] = {};
@@ -59,6 +60,9 @@ struct TegraSMMUDomain {
         pa = tablesPa;
         pages = count;
         used = 1;
+        reservedForSplit = 0;
+        for (uint32_t &w : dynamicSections)
+            w = 0;
         clear(va, kEntries);
         return true;
     }
@@ -94,7 +98,7 @@ struct TegraSMMUDomain {
         if (pde != 0 && !(pde & kNext))
             return nullptr;
         if (!(pde & kNext)) {
-            if (!create || used == pages)
+            if (!create || used + reservedForSplit >= pages)
                 return nullptr;
             const uint32_t index = used++;
             clear(table(index), kEntries);
@@ -152,28 +156,97 @@ struct TegraSMMUDomain {
         return true;
     }
 
+    bool isDynamicSection(uint32_t pdi) const
+    {
+        return (dynamicSections[pdi / 32] & (1u << (pdi % 32))) != 0u;
+    }
+
+    void markDynamicSection(uint32_t pdi)
+    {
+        const uint32_t bit = 1u << (pdi % 32);
+        if ((dynamicSections[pdi / 32] & bit) == 0u) {
+            dynamicSections[pdi / 32] |= bit;
+            ++reservedForSplit;
+        }
+    }
+
+    void clearDynamicSection(uint32_t pdi)
+    {
+        const uint32_t bit = 1u << (pdi % 32);
+        if ((dynamicSections[pdi / 32] & bit) != 0u) {
+            dynamicSections[pdi / 32] &= ~bit;
+            --reservedForSplit;
+        }
+    }
+
+    static bool isContiguousSpan(const uint64_t *pagesPa, uint32_t offset)
+    {
+        for (uint32_t k = 1; k < kEntries; ++k) {
+            if (pagesPa[offset + k] != pagesPa[offset] + static_cast<uint64_t>(k) * kPage)
+                return false;
+        }
+        return true;
+    }
+
+    bool canMapRange(uint64_t iova, uint32_t count) const
+    {
+        if (!va || iova >= kLimit || static_cast<uint64_t>(count) > (kLimit - iova) / kPage)
+            return false;
+        const uint32_t firstPdi = static_cast<uint32_t>(iova >> 22);
+        const uint32_t lastPdi = static_cast<uint32_t>((iova + static_cast<uint64_t>(count - 1) * kPage) >> 22);
+        uint32_t needed = 0;
+        for (uint32_t pdi = firstPdi; pdi <= lastPdi; ++pdi) {
+            const uint32_t pde = va[pdi];
+            if (pde != 0 && !(pde & kNext))
+                return false;
+            if (pde == 0)
+                ++needed;
+        }
+        return used + reservedForSplit <= pages && needed <= pages - used - reservedForSplit;
+    }
+
+    bool splitSection(uint32_t pdi)
+    {
+        uint32_t &pde = va[pdi];
+        const bool dynamic = isDynamicSection(pdi);
+        if ((!dynamic && used + reservedForSplit >= pages) || used >= pages)
+            return false;
+        const uint64_t base = static_cast<uint64_t>(pde & kPfnMask) << 12;
+        const bool writable = (pde & kWrite) != 0;
+        if (dynamic)
+            clearDynamicSection(pdi);
+        const uint32_t index = used++;
+        uint32_t *t = table(index);
+        for (uint32_t e = 0; e < kEntries; ++e)
+            t[e] = entry(base + static_cast<uint64_t>(e) * kPage, writable);
+        touch(t, kPage);
+        pde = static_cast<uint32_t>(tablePa(index) >> 12) | kRead | kWrite | kNonSecure | kNext;
+        touch(&pde, sizeof(pde));
+        return true;
+    }
+
     // count pages (physical addresses) from iova on; their tables must exist or be installable.
     bool map(uint64_t iova, const uint64_t *pagesPa, uint32_t count, bool writable)
     {
+        if (!count)
+            return true;
+        if (!pagesPa || !canMapRange(iova, count))
+            return false;
         for (uint32_t i = 0; i < count;) {
             const uint64_t at = iova + static_cast<uint64_t>(i) * kPage;
-            if (va && at < kLimit && ((at | pagesPa[i]) & (kSpan - 1)) == 0 && count - i >= kEntries &&
-                va[at >> 22] == 0) {
-                bool contiguous = true;
-                for (uint32_t k = 1; k < kEntries; ++k) {
-                    if (pagesPa[i + k] != pagesPa[i] + static_cast<uint64_t>(k) * kPage) {
-                        contiguous = false;
-                        break;
-                    }
-                }
-                if (contiguous && section(at, pagesPa[i], writable)) {
-                    i += kEntries;
-                    continue;
-                }
+            const uint32_t pdi = static_cast<uint32_t>(at >> 22);
+            if (((at | pagesPa[i]) & (kSpan - 1)) == 0 && count - i >= kEntries && va[pdi] == 0 &&
+                used + reservedForSplit < pages && isContiguousSpan(pagesPa, i) && section(at, pagesPa[i], writable)) {
+                markDynamicSection(pdi);
+                i += kEntries;
+                continue;
             }
             uint32_t *p = pte(at, true);
-            if (!p)
+            if (!p) {
+                if (i > 0)
+                    unmap(iova, i);
                 return false;
+            }
             setPte(p, at, entry(pagesPa[i], writable));
             ++i;
         }
@@ -188,25 +261,18 @@ struct TegraSMMUDomain {
                 ++i;
                 continue;
             }
-            uint32_t &pde = va[at >> 22];
+            const uint32_t pdi = static_cast<uint32_t>(at >> 22);
+            uint32_t &pde = va[pdi];
             if (pde != 0 && !(pde & kNext)) {
                 if ((at & (kSpan - 1)) == 0 && count - i >= kEntries) {
                     pde = 0;
+                    clearDynamicSection(pdi);
                     touch(&pde, sizeof(pde));
                     i += kEntries;
                     continue;
                 }
-                if (used == pages)
+                if (!splitSection(pdi))
                     return;
-                const uint64_t base = static_cast<uint64_t>(pde & kPfnMask) << 12;
-                const bool writable = (pde & kWrite) != 0;
-                const uint32_t index = used++;
-                uint32_t *t = table(index);
-                for (uint32_t e = 0; e < kEntries; ++e)
-                    t[e] = entry(base + static_cast<uint64_t>(e) * kPage, writable);
-                touch(t, kPage);
-                pde = static_cast<uint32_t>(tablePa(index) >> 12) | kRead | kWrite | kNonSecure | kNext;
-                touch(&pde, sizeof(pde));
             }
             if (uint32_t *p = pte(at, false); p && *p)
                 setPte(p, at, 0);

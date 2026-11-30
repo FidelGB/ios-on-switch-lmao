@@ -4,6 +4,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSSymbol.h>
+#include <kern/clock.h>
 #include <kern/cpu_number.h>
 #include <kern/sched_prim.h>
 #include <machine/machine_routines.h>
@@ -256,6 +257,8 @@ static uint32_t gCrossReply[ARMCPU_SMP_SLOTS];
 static uint32_t gStartDone[ARMCPU_SMP_SLOTS];
 static int gStartStatus[ARMCPU_SMP_SLOTS];
 static uint32_t gCpuOnAttempted[ARMCPU_SMP_SLOTS];
+static uint32_t gSmpEvent[ARMCPU_SMP_SLOTS];
+static uint32_t gAllObservedEvent = 0;
 // Secondary nubs never wait for the boot CPU (IOSleep needs the timer that only the boot nub enables): they queue here and
 // the boot nub, or a late secondary once the boot CPU is registered, finishes them.
 static class ArmCpu *volatile gPending[ARMCPU_SMP_SLOTS];
@@ -279,6 +282,9 @@ extern "C" void switch_smp_scheduler_online(unsigned int cpu)
 {
     if (cpu < ARMCPU_SMP_SLOTS) {
         __atomic_store_n(&armcpu_smp_scheduler_ack[cpu], 1U, __ATOMIC_RELEASE);
+        if (cpu != 0) {
+            thread_wakeup(&gSmpEvent[cpu]);
+        }
     }
 }
 
@@ -322,13 +328,16 @@ static void gicV2IpiObserved(uint32_t cpu, uint32_t acknowledge)
     }
     const uint32_t source = 1U << ((acknowledge >> 10) & 7);
     if (source == __atomic_load_n(&armcpu_gic_targets[cpu], __ATOMIC_ACQUIRE)) {
-        __atomic_store_n(&armcpu_smp_self_ipi_ack[cpu], 1U, __ATOMIC_RELEASE);
+        if (__atomic_exchange_n(&armcpu_smp_self_ipi_ack[cpu], 1U, __ATOMIC_RELEASE) == 0U && cpu != 0) {
+            thread_wakeup(&gSmpEvent[cpu]);
+        }
     }
     if (cpu == 0) {
         for (uint32_t peer = 1; peer < SWITCH_SMP_CORE_COUNT; ++peer) {
             const uint32_t target = __atomic_load_n(&armcpu_gic_targets[peer], __ATOMIC_ACQUIRE);
             if (source == target && __atomic_exchange_n(&gCrossReply[peer], 0U, __ATOMIC_ACQ_REL)) {
                 __atomic_store_n(&armcpu_smp_cross_back[peer], 1U, __ATOMIC_RELEASE);
+                thread_wakeup(&gSmpEvent[peer]);
             }
             if (target && __atomic_exchange_n(&gCrossRequested[peer], 0U, __ATOMIC_ACQ_REL)) {
                 __atomic_store_n(&gCrossAwaiting[peer], 1U, __ATOMIC_RELEASE);
@@ -553,8 +562,8 @@ void ArmCpu::configureBankedV2() const
     write32(dist, 0xf10, 0xff);                               // SGI 0: clear all source-CPU pending bits.
     write32(dist, 0x380, (1U << 27) | 1U);                    // Initial timer/SGI active clear.
     write32(dist, 0xc04, read32(dist, 0xc04) & ~(2U << 22));  // PPI 27 is level-sensitive.
-    *reinterpret_cast<volatile uint8_t *>(dist + 0x400) = 0x80;
-    *reinterpret_cast<volatile uint8_t *>(dist + 0x400 + 27) = 0x80;
+    switch_mmio_write8(reinterpret_cast<volatile uint8_t *>(dist), 0x400, 0x80);
+    switch_mmio_write8(reinterpret_cast<volatile uint8_t *>(dist), 0x400 + 27, 0x80);
     __asm__ volatile("dsb sy\nisb" ::: "memory");
 }
 
@@ -663,7 +672,7 @@ bool ArmCpu::start(IOService *provider)
         }
         retain();
         __atomic_store_n(&gPending[logicalId], this, __ATOMIC_RELEASE);
-        if (gBootRegistered != 0) {
+        if (__atomic_load_n(&gBootRegistered, __ATOMIC_ACQUIRE) != 0) {
             drainPending();
         }
         return true;
@@ -717,7 +726,9 @@ void ArmCpu::drainPending()
     for (ArmCpu *volatile &slot : gPending) {
         ArmCpu *cpu = __atomic_exchange_n(&slot, static_cast<ArmCpu *>(nullptr), __ATOMIC_ACQ_REL);
         if (cpu != nullptr) {
-            cpu->finishSecondary();
+            if (!cpu->finishSecondary()) {
+                cpu->release();
+            }
         }
     }
 }
@@ -790,13 +801,15 @@ void ArmCpu::registerPmuInterrupt()
         IOLog("ArmCpu: CPU%u PMU INTID %u registration failed\n", logicalId, intid);
         return;
     }
-    const uint8_t target = *reinterpret_cast<volatile uint8_t *>(dist + 0x800 + intid);
+    const uint8_t target = switch_mmio_read8(reinterpret_cast<const volatile uint8_t *>(dist), 0x800 + intid);
     if (target != expectedTarget) {
+        nub->unregisterInterrupt(0);
         IOLog("ArmCpu: CPU%u PMU INTID %u targets %#x, expected %#x; leaving masked\n", logicalId, intid, target,
               expectedTarget);
         return;
     }
     if (nub->enableInterrupt(0) != kIOReturnSuccess) {
+        nub->unregisterInterrupt(0);
         IOLog("ArmCpu: CPU%u PMU INTID %u enable failed\n", logicalId, intid);
     }
 }
@@ -911,27 +924,71 @@ void ArmCpu::startAllObserver() const
     thread_deallocate(observer);
 }
 
+enum class ObserveStep : uint8_t {
+    kWait,
+    kRequestCross,
+    kDone,
+    kFail,
+};
+
+static bool allSecondariesReady()
+{
+    if (__atomic_load_n(&armcpu_smp_running, __ATOMIC_ACQUIRE) != SWITCH_SMP_CORE_COUNT - 1) {
+        return false;
+    }
+    for (uint32_t cpu = 1; cpu < SWITCH_SMP_CORE_COUNT; ++cpu) {
+        if (__atomic_load_n(&armcpu_smp_step[cpu], __ATOMIC_ACQUIRE) != 8) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static ObserveStep probeSecondary(uint32_t cpu, bool requested)
+{
+    const switch_smp_record *record = &switch_secondary_records[cpu];
+    const bool issued = __atomic_load_n(&armcpu_smp_step[cpu], __ATOMIC_ACQUIRE) >= 4;
+    if (issued) {
+        invalidateSecondaryStatus(record);
+    }
+    const bool returned = __atomic_load_n(&gStartDone[cpu], __ATOMIC_ACQUIRE) != 0u;
+    if (__atomic_load_n(&armcpu_smp_fail[cpu], __ATOMIC_ACQUIRE) || (issued && record->error) ||
+        (returned && (gStartStatus[cpu] != KERN_SUCCESS || armcpu_smp_psci_rc[cpu] != 0))) {
+        return ObserveStep::kFail;
+    }
+    if (!issued || !returned || !nativeSmpReady(cpu, record->stage)) {
+        return ObserveStep::kWait;
+    }
+    if (!requested) {
+        return ObserveStep::kRequestCross;
+    }
+    return __atomic_load_n(&armcpu_smp_cross_back[cpu], __ATOMIC_ACQUIRE) ? ObserveStep::kDone : ObserveStep::kWait;
+}
+
 void ArmCpu::observeAllThread(void *, wait_result_t)
 {
     // This observer starts before draining nubs, so missing nubs or failed
     // registration/start threads cannot evade the per-core qualification checks.
-    const uint64_t started = counter();
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(20, NSEC_PER_SEC, &deadline);
     for (;;) {
-        bool ready = __atomic_load_n(&armcpu_smp_running, __ATOMIC_ACQUIRE) == SWITCH_SMP_CORE_COUNT - 1;
-        for (uint32_t cpu = 1; cpu < SWITCH_SMP_CORE_COUNT; ++cpu) {
-            ready = ready && __atomic_load_n(&armcpu_smp_step[cpu], __ATOMIC_ACQUIRE) == 8;
-        }
-        if (ready) {
+        if (allSecondariesReady()) {
             IOLog("ArmCpu: %u of %u secondary cores running\n", SWITCH_SMP_CORE_COUNT - 1, SWITCH_SMP_CORE_COUNT - 1);
             armcpu_idle_start();
             thread_terminate(current_thread());
             return;
         }
-        // Allow the three per-core five-second startup budgets and late nub matching.
-        if (counter() - started >= UINT64_C(19200000) * 20) {
+        if (mach_absolute_time() >= deadline) {
             break;
         }
-        IOSleep(10);
+        assert_wait_deadline(&gAllObservedEvent, THREAD_UNINT, deadline);
+        if (allSecondariesReady()) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+            continue;
+        }
+        if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT && !allSecondariesReady()) {
+            break;
+        }
     }
     // Cores that never reached the scheduler are simply absent; the system runs on the rest.
     IOLog("ArmCpu: %u of %u secondary cores running (CPU1=%u/%u/%d CPU2=%u/%u/%d CPU3=%u/%u/%d step/fail/rc)\n",
@@ -961,44 +1018,49 @@ void ArmCpu::startThread(void *argument, wait_result_t)
     const kern_return_t result = booted ? KERN_SUCCESS : processor_start(self->machProcessor);
     gStartStatus[self->logicalId] = result;
     __atomic_store_n(&gStartDone[self->logicalId], 1U, __ATOMIC_RELEASE);
+    thread_wakeup(&gSmpEvent[self->logicalId]);
     thread_terminate(current_thread());
 }
 
 void ArmCpu::observeThread(void *argument, wait_result_t)
 {
     ArmCpu *self = static_cast<ArmCpu *>(argument);
-    const uint64_t started = counter();
+    const uint32_t cpu = self->logicalId;
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(5, NSEC_PER_SEC, &deadline);
     bool requested = false;
     for (;;) {
-        const switch_smp_record *record = &switch_secondary_records[self->logicalId];
-        const uint32_t cpu = self->logicalId;
-        const bool issued = __atomic_load_n(&armcpu_smp_step[cpu], __ATOMIC_ACQUIRE) >= 4;
-        if (issued) {
-            invalidateSecondaryStatus(record);
-        }
-        const bool returned = __atomic_load_n(&gStartDone[cpu], __ATOMIC_ACQUIRE) != 0u;
-        if (__atomic_load_n(&armcpu_smp_fail[cpu], __ATOMIC_ACQUIRE) || (issued && record->error) ||
-            (returned && (gStartStatus[cpu] != KERN_SUCCESS || armcpu_smp_psci_rc[cpu] != 0))) {
+        const ObserveStep step = probeSecondary(cpu, requested);
+        if (step == ObserveStep::kFail) {
             break;
         }
-        const bool ready = issued && returned && nativeSmpReady(cpu, record->stage);
-        if (ready && !requested) {
+        if (step == ObserveStep::kRequestCross) {
             __atomic_store_n(&gCrossRequested[cpu], 1U, __ATOMIC_RELEASE);
             gicV2Send(gV2BootTarget);
             requested = true;
+            continue;
         }
-        if (ready && __atomic_load_n(&armcpu_smp_cross_back[cpu], __ATOMIC_ACQUIRE)) {
+        if (step == ObserveStep::kDone) {
             self->registerPmuInterrupt();
             __atomic_store_n(&armcpu_smp_step[cpu], 8U, __ATOMIC_RELEASE);
-            if (__atomic_add_fetch(&armcpu_smp_running, 1U, __ATOMIC_RELAXED) == SWITCH_SMP_CORE_COUNT - 1)
+            if (__atomic_add_fetch(&armcpu_smp_running, 1U, __ATOMIC_RELEASE) == SWITCH_SMP_CORE_COUNT - 1)
                 __atomic_store_n(&gIpiQualified, true, __ATOMIC_RELEASE);
+            thread_wakeup(&gAllObservedEvent);
             thread_terminate(current_thread());
             return;
         }
-        if (counter() - started >= UINT64_C(19200000) * 5) {
+        if (mach_absolute_time() >= deadline) {
             break;
         }
-        IOSleep(10);
+        assert_wait_deadline(&gSmpEvent[cpu], THREAD_UNINT, deadline);
+        if (probeSecondary(cpu, requested) != ObserveStep::kWait) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+            continue;
+        }
+        if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT &&
+            probeSecondary(cpu, requested) == ObserveStep::kWait) {
+            break;
+        }
     }
     const switch_smp_record *record = &switch_secondary_records[self->logicalId];
     // A core that never acknowledged the scheduler gets no work: leave it out and continue. One that joined
@@ -1185,8 +1247,8 @@ void ArmCpu::otherInterrupt(uintptr_t distributor, uint32_t intid)
     if (intid >= 32 && switch_gic_dispatch(intid))
         return;
     if (intid >= 32 && distributor != 0) {
-        armcpu_spi_unhandled = armcpu_spi_unhandled + 1;
-        armcpu_spi_unhandled_id = intid;
+        __atomic_add_fetch(&armcpu_spi_unhandled, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&armcpu_spi_unhandled_id, intid, __ATOMIC_RELAXED);
         write32(distributor, 0x180 + (intid / 32) * 4, 1U << (intid % 32));
         __asm__ volatile("dsb oshst" ::: "memory");
         return;

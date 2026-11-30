@@ -28,8 +28,9 @@ struct Engine {
     unsigned errorAt = 0;         // the operation (counted from 1) that ends with an error interrupt
     unsigned busyAfterError = 0;  // STATUS reads that still show it busy after that error: writes still queued
     unsigned busyLeft = 0;
-    bool listsDoNotTake = false;  // IN_LL reads back 0
-    uint8_t fillOut = 0;          // if non-zero, overwrite output DMA buffers with this byte on completion
+    bool listsDoNotTake = false;   // IN_LL reads back 0
+    uint8_t fillOut = 0;           // if non-zero, overwrite output DMA buffers with this byte on completion
+    bool fireLateInBlock = false;  // fire the interrupt inside thread_block right as THREAD_TIMED_OUT returns
 };
 
 struct Mapping {
@@ -50,6 +51,7 @@ struct Range {
 
 Engine engines[kEngines];
 std::vector<std::string> logged;
+std::vector<std::string> carEvents;
 std::vector<Mapping> mappings;
 std::vector<Alias> aliases;
 std::vector<Range> given;  // what a hung engine's lists named
@@ -57,6 +59,7 @@ unsigned reused;           // later lists or frees that touched `given`
 uint32_t nextPa = 0x80000000;
 IOService nubs[kEngines];
 void (*longSleep)(unsigned ms);  // a debug seThread's 90 s and 300 s sleeps; null: they return at once
+int lateBlockEngine = -1;
 
 int engineAt(uintptr_t address)
 {
@@ -149,6 +152,12 @@ void start(unsigned index)
         for (unsigned i = 0; i < kEngines; ++i)
             engine.startedAtHang[i] = engines[i].started;
         given.insert(given.end(), lists.begin(), lists.end());
+        return;
+    }
+    if (engine.fireLateInBlock) {
+        engine.fireLateInBlock = false;
+        engine.regs[INT_STATUS] |= kIntDone;
+        lateBlockEngine = static_cast<int>(index);
         return;
     }
     if (engine.started == engine.errorAt) {
@@ -345,24 +354,30 @@ bool switch_car_clock_enabled(unsigned)
     return true;
 }
 
-void switch_car_clock_enable(unsigned)
-{}
+void switch_car_clock_enable(unsigned clk)
+{
+    se_model::carEvents.push_back("enable:" + std::to_string(clk));
+}
 
 bool switch_car_reset_asserted(unsigned)
 {
     return false;
 }
 
-void switch_car_reset_deassert(unsigned)
-{}
+void switch_car_reset_deassert(unsigned clk)
+{
+    se_model::carEvents.push_back("deassert:" + std::to_string(clk));
+}
 
 uint32_t switch_car_read(uint32_t)
 {
     return 0x100;
 }
 
-void switch_car_write(uint32_t, uint32_t)
-{}
+void switch_car_write(uint32_t reg, uint32_t)
+{
+    se_model::carEvents.push_back("write:" + std::to_string(reg));
+}
 
 void switch_refusal(const char *, const char *, const char *, ...)
 {}
@@ -396,6 +411,14 @@ void thread_wakeup(event_t event)
 
 wait_result_t thread_block(thread_continue_t)
 {
+    if (se_model::lateBlockEngine >= 0) {
+        const int idx = se_model::lateBlockEngine;
+        se_model::lateBlockEngine = -1;
+        gEngines[idx].nub->fire();
+        tWaitingOn = nullptr;
+        tWoken = false;
+        return THREAD_TIMED_OUT;
+    }
     const bool woken = tWoken;
     tWaitingOn = nullptr;
     tWoken = false;

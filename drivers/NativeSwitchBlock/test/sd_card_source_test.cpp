@@ -126,3 +126,27 @@ TEST(SdCardSource, Ddr200HasFallbackToSdr104)
     EXPECT_THAT(body("void NativeSwitchBlock::retune("), HasSubstr("switchFunction(true, 1, 0)"));
     EXPECT_THAT(body("bool NativeSwitchBlock::raiseBusSpeed()"), HasSubstr("switch-no-sd-ddr200"));
 }
+
+TEST(SdCardSource, ControlCommandsUseDedicatedCommandBuffer)
+{
+    EXPECT_THAT(body("bool NativeSwitchBlock::setup()"), HasSubstr("switch_dma_alloc(&cmdMemory, kCmdBytes,"));
+    for (const char *fn : {"int NativeSwitchBlock::cardCommand(", "int NativeSwitchBlock::controlCommand(",
+                           "bool NativeSwitchBlock::extRead(", "void NativeSwitchBlock::identify()",
+                           "int NativeSwitchBlock::ExtRegBus::writeByte(",
+                           "int NativeSwitchBlock::ExtRegBus::readBytes(", "bool NativeSwitchBlock::reinitialize("}) {
+        const std::string text = body(fn);
+        EXPECT_THAT(text, Not(HasSubstr("bounce"))) << fn;
+        EXPECT_THAT(text, HasSubstr("cmdBuf")) << fn;
+    }
+}
+
+TEST(SdCardSource, TuneStepClearsFull32BitStatus)
+{
+    const std::string step = body("void NativeSwitchBlock::tuneStep(");
+    EXPECT_THAT(step, Not(HasSubstr("w16(STATUS, r16(STATUS))")));
+    const size_t firstClear = Index(step, "w32(STATUS, 0xffffffff);");
+    const size_t cmd = Index(step, "w16(COMMAND,");
+    const size_t secondClear = Index(step, "w32(STATUS, 0xffffffff);", cmd);
+    EXPECT_LT(firstClear, cmd);
+    EXPECT_LT(cmd, secondClear);
+}

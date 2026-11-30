@@ -317,3 +317,43 @@ host_test(
         ":smmu_engine_mc",
     ],
 )
+
+host_shims(
+    name = "smmu_ram_view_kernel",
+    headers = [
+        "IOKit/IOBufferMemoryDescriptor.h",
+        "IOKit/IOLib.h",
+        "IOKit/IOLocks.h",
+    ],
+    stubs = "smmu_ram_view_stubs.h",
+)
+
+host_library(
+    name = "smmu_ram_view_lib",
+    srcs = [
+        "//drivers/TegraSMMU:TegraSMMU.h",
+        "//drivers/TegraSMMU:TegraSMMUDomain.h",
+        "//drivers/TegraSMMU:TegraSMMUIdentity.h",
+        "//drivers/TegraSMMU:TegraSMMURamView.cpp",
+        "//drivers/TegraSMMU:TegraSMMURamView.h",
+        "//kits/SwitchDMA:SwitchDMABuffer.h",
+        "//kits/SwitchDMA:SwitchDcache.h",
+    ],
+    deps = [":smmu_ram_view_kernel"],
+)
+
+host_test(
+    name = "smmu_ram_view_test",
+    srcs = [
+        "smmu_ram_view_test.cpp",
+        "//drivers/TegraSMMU:TegraSMMU.h",
+        "//drivers/TegraSMMU:TegraSMMUDomain.h",
+        "//drivers/TegraSMMU:TegraSMMUIdentity.h",
+        "//drivers/TegraSMMU:TegraSMMURamView.h",
+        "//kits/SwitchDMA:SwitchDMABuffer.h",
+    ],
+    deps = [
+        ":smmu_ram_view_kernel",
+        ":smmu_ram_view_lib",
+    ],
+)

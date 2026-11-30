@@ -191,15 +191,13 @@ host_test(
     copts = ["-O1"],
 )
 
-# The same cache as a release kernel compiles it (its stats compiled out), less the two cases that count those stats.
+# The same cache as a release kernel compiles it (its stats compiled out).
 host_test(
     name = "cryptex_cache_release_test",
     srcs = [
         "cryptex_cache_test.cpp",
         "//drivers/NativeSwitchBlock:SwitchCryptexCache.h",
     ],
-    args = ["--gtest_filter=-CryptexCache.AColdMissReadsItsWholeWindowOnceAndNeighboursWaitForIt:" +
-            "CryptexCache.ReadAheadReadsExactlyItsBlocksAndRequestsFindThem"],
     copts = [
         "-O1",
         "-UDEVELOPMENT",
@@ -316,6 +314,7 @@ host_test(
     copts = ["-O1"],
     data = [
         "//drivers/NativeSwitchBlock:SwitchCryptex.cpp",
+        "//drivers/NativeSwitchBlock:SwitchCryptexCache.h",
         "//diagnostics/switch:SwitchRawMount.h",
     ],
     deps = [":source_checks"],

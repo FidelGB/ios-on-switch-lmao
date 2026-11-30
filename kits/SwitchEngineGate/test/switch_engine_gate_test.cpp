@@ -50,6 +50,20 @@ struct Model {
         arms++;
     }
 
+    void cancel()
+    {
+        armedMs = 0;
+        cancels++;
+    }
+
+    void stop()
+    {
+        EXPECT_FALSE(locked);
+        armedMs = 0;
+        stopped = true;
+        stops++;
+    }
+
     uint64_t nowUs()
     {
         return now;
@@ -74,8 +88,8 @@ struct Model {
 
     void (*fire_)(void *) = nullptr;
     void *context_ = nullptr;
-    bool locked = false;
-    uint32_t armedMs = 0, wakes = 0, locks = 0, arms = 0;
+    bool locked = false, stopped = false;
+    uint32_t armedMs = 0, wakes = 0, locks = 0, arms = 0, cancels = 0, stops = 0;
     uint64_t now = 1000000;
     std::function<void()> meanwhile = [] {};
     std::vector<std::string> lines;
@@ -433,6 +447,18 @@ struct ThreadedModel {
         lastArmedMs.store(ms, std::memory_order_relaxed);
     }
 
+    void cancel()
+    {
+        cancelCount.fetch_add(1, std::memory_order_relaxed);
+        lastArmedMs.store(0, std::memory_order_relaxed);
+    }
+
+    void stop()
+    {
+        stopCount.fetch_add(1, std::memory_order_relaxed);
+        lastArmedMs.store(0, std::memory_order_relaxed);
+    }
+
     uint64_t nowUs()
     {
         return clockUs.fetch_add(1000, std::memory_order_relaxed);
@@ -446,7 +472,7 @@ struct ThreadedModel {
     std::mutex mu_;
     std::condition_variable cv_;
     std::atomic<uint64_t> clockUs{1000000};
-    std::atomic<uint32_t> armedCount{0}, lastArmedMs{0};
+    std::atomic<uint32_t> armedCount{0}, lastArmedMs{0}, cancelCount{0}, stopCount{0};
 };
 }  // namespace
 
@@ -505,4 +531,105 @@ TEST(SwitchEngineGate, ConcurrentHotPathExpireAndSleepStayConsistent)
     gate.platform().clockUs.fetch_add(1000000, std::memory_order_relaxed);
     gate.expire();
     EXPECT_FALSE(gate.powered());
+}
+
+TEST(SwitchEngineGate, SuspendCancelsTheArmedIdleTimer)
+{
+    Fixture f;
+    EXPECT_EQ(f.model().armedMs, SwitchEngineGate<Model>::kIdleMs);
+    f.gate.suspend();
+    EXPECT_EQ(f.model().cancels, 1u);
+    EXPECT_EQ(f.model().armedMs, 0u);
+    EXPECT_FALSE(f.gate.powered());
+}
+
+TEST(SwitchEngineGate, DrainAndSuspendWaitsForActiveUsersAndHoldsBeforePoweringOff)
+{
+    Fixture f;
+    ASSERT_EQ(f.gate.use(), 0);
+    f.model().lock();
+    f.gate.holdLocked();
+    f.model().unlock();
+
+    uint32_t offsAtRelease = 99, offsAtDone = 99;
+    int step = 0;
+    f.model().meanwhile = [&] {
+        if (step++ == 0) {
+            offsAtRelease = f.engine.offs;
+            f.gate.release();
+        } else {
+            offsAtDone = f.engine.offs;
+            f.gate.done();
+        }
+    };
+    f.gate.drainAndSuspend();
+    EXPECT_EQ(step, 2);
+    EXPECT_EQ(offsAtRelease, 0u);
+    EXPECT_EQ(offsAtDone, 0u);
+    EXPECT_EQ(f.engine.drains, 1u);
+    EXPECT_EQ(f.model().cancels, 1u);
+    EXPECT_EQ(f.model().armedMs, 0u);
+    EXPECT_FALSE(f.gate.powered());
+
+    f.gate.resume();
+    EXPECT_EQ(f.engine.ons, 0u);
+    EXPECT_FALSE(f.gate.powered());
+}
+
+TEST(SwitchEngineGate, FailedPowerOnInResumeDoesNotLeaveEnginePowered)
+{
+    Fixture f;
+    ASSERT_EQ(f.gate.use(), 0);
+    f.gate.suspend();
+    f.engine.onResult = -19;
+    f.gate.resume();
+    EXPECT_FALSE(f.gate.powered());
+    EXPECT_EQ(f.model().armedMs, 0u);
+    f.gate.done();
+    f.engine.onResult = 0;
+    ASSERT_EQ(f.gate.use(), 0);
+    EXPECT_TRUE(f.gate.powered());
+}
+
+TEST(SwitchEngineGate, StopCancelsTimerUnlocksBeforePlatformStopAndIsIdempotent)
+{
+    Fixture f;
+    EXPECT_EQ(f.model().armedMs, SwitchEngineGate<Model>::kIdleMs);
+    f.gate.stop();
+    EXPECT_EQ(f.model().cancels, 1u);
+    EXPECT_EQ(f.model().stops, 1u);
+    EXPECT_TRUE(f.model().stopped);
+    EXPECT_EQ(f.model().armedMs, 0u);
+    EXPECT_FALSE(f.model().locked);
+    f.gate.stop();
+    EXPECT_EQ(f.model().stops, 1u);
+}
+
+TEST(SwitchEngineGate, ConcurrentDrainAndSuspendWaitsForUsers)
+{
+    Engine engine;
+    SwitchEngineGate<ThreadedModel> gate;
+    ASSERT_TRUE(gate.start({"TegraDrain", &engine, Engine::on, Engine::off}));
+
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 2; ++t) {
+        workers.emplace_back([&] {
+            for (int i = 0; i < 200; ++i) {
+                ASSERT_EQ(gate.use(), 0);
+                gate.done();
+            }
+        });
+    }
+    std::thread sleeper([&] {
+        for (int i = 0; i < 15; ++i) {
+            gate.drainAndSuspend();
+            gate.resume();
+        }
+    });
+
+    for (auto &w : workers)
+        w.join();
+    sleeper.join();
+    gate.stop();
+    EXPECT_EQ(gate.platform().stopCount.load(std::memory_order_relaxed), 1u);
 }

@@ -189,3 +189,19 @@ TEST(SdQueueSource, SharedPartitionOwnership)
     EXPECT_LT(Index(body("void NativeSwitchBlock::resume()"), "verifyFilesCard();"),
               Index(body("void NativeSwitchBlock::resume()"), "suspended = false;"));
 }
+
+TEST(SdQueueSource, TrimSetupThroughputSnapshotAndSuspendSync)
+{
+    const std::string setup = body("bool NativeSwitchBlock::setup()");
+    EXPECT_LT(Index(setup, "prepareTrim();"), Index(setup, "kernel_thread_start("));
+
+    const std::string log = body("void NativeSwitchBlock::logThroughput()");
+    EXPECT_LT(Index(log, "IOLockLock(queueLock);"), Index(log, "trimPending = trim.pending;"));
+    EXPECT_LT(Index(log, "trimPending = trim.pending;"), Index(log, "IOLockUnlock(queueLock);"));
+
+    const std::string sync = body("IOReturn NativeSwitchBlock::syncLocked(");
+    EXPECT_THAT(sync, HasSubstr("if (shutdownDone)"));
+    EXPECT_THAT(sync, HasSubstr("result = kIOReturnNotReady;"));
+    EXPECT_THAT(sync, HasSubstr("if (current_thread() == workerThread)"));
+    EXPECT_THAT(sync, Not(HasSubstr("suspended")));
+}

@@ -25,8 +25,7 @@ TEST(SwitchPanicSave, PmcResetCallsPsciSystemResetAndResetsSclkBeforeFallback)
     EXPECT_TRUE(reset.before("~PMC_SCRATCH0_MODES", "\"smc #0\""));
     EXPECT_TRUE(reset.before("register uint64_t x0 __asm__(\"x0\") = PSCI_SYSTEM_RESET;", "\"smc #0\""));
     EXPECT_TRUE(reset.before("\"smc #0\"", "car[CAR_SCLK_BURST_POLICY / 4] = CAR_SCLK_POR;"));
-    EXPECT_TRUE(reset.before("car[CAR_SCLK_BURST_POLICY / 4] = CAR_SCLK_POR;",
-                             "car[CAR_SUPER_SCLK_DIVIDER / 4] = 0;"));
+    EXPECT_TRUE(reset.before("car[CAR_SCLK_BURST_POLICY / 4] = CAR_SCLK_POR;", "car[CAR_SUPER_SCLK_DIVIDER / 4] = 0;"));
     EXPECT_TRUE(reset.before("car[CAR_SUPER_SCLK_DIVIDER / 4] = 0;", "wait_us(2);"));
     EXPECT_TRUE(reset.before("wait_us(2);", "pmc[PMC_CNTRL / 4] = pmc[PMC_CNTRL / 4] | PMC_MAIN_RST;"));
     EXPECT_TRUE(reset.before("pmc[PMC_CNTRL / 4] = pmc[PMC_CNTRL / 4] | PMC_MAIN_RST;", "\"wfi\""));

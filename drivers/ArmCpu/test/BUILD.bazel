@@ -21,7 +21,10 @@ host_test(
 host_test(
     name = "armcpu_source_test",
     srcs = ["armcpu_source_test.cpp"],
-    data = ["//drivers/ArmCpu:ArmCpu.cpp"],
+    data = [
+        "//drivers/ArmCpu:ArmCpu.cpp",
+        "//drivers/ArmCpu:ArmCpuIdle.cpp",
+    ],
 )
 
 host_test(

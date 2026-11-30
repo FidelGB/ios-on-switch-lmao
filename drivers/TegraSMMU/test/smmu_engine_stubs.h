@@ -15,6 +15,8 @@ class IOBufferMemoryDescriptor;
 
 #define NSEC_PER_USEC 1000u
 
+using IOInterruptState = bool;
+
 struct IOSimpleLock {
     bool held;
 };
@@ -39,6 +41,17 @@ inline void IOSimpleLockLock(IOSimpleLock *lock)
 }
 
 inline void IOSimpleLockUnlock(IOSimpleLock *lock)
+{
+    lock->held = false;
+}
+
+inline IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *lock)
+{
+    lock->held = true;
+    return true;
+}
+
+inline void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *lock, IOInterruptState)
 {
     lock->held = false;
 }

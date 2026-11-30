@@ -98,4 +98,21 @@ TEST(SwitchTime, ElapsedAndDeadlines)
     EXPECT_EQ(switch_now_ms(), gSwitchTimeNow * 625 / 12 / 1000000);
     EXPECT_EQ(switch_ns_since(start), 3000000u);
 }
+
+TEST(SwitchTime, CachedScaleReentrancyDoesNotSpin)
+{
+    switch_time_scale cached = {};
+    uint32_t state = 1u;
+    const switch_time_scale reentrant = switch_time_scale_cached(&cached, &state, 19'200'000ULL);
+    EXPECT_EQ(state, 1u);
+    EXPECT_EQ(cached.ticks_to_ns.mult, 0u);
+    EXPECT_EQ(switch_time_ticks_to_us(&reentrant, 19200u), 1000u);
+
+    state = 0u;
+    const switch_time_scale first = switch_time_scale_cached(&cached, &state, 19'200'000ULL);
+    EXPECT_EQ(state, 2u);
+    EXPECT_EQ(switch_time_ticks_to_us(&first, 19200u), 1000u);
+    const switch_time_scale second = switch_time_scale_cached(&cached, &state, 24'000'000ULL);
+    EXPECT_EQ(switch_time_ticks_to_us(&second, 19200u), 1000u);
+}
 }  // namespace

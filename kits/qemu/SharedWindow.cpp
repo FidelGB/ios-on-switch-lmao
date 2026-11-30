@@ -11,15 +11,17 @@
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <kern/clock.h>
 #include <kern/task.h>
 
 extern "C" {
 vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 boolean_t pmap_valid_address(uint64_t addr);
-uint64_t mach_absolute_time(void);
 volatile uint64_t native_shared_window_base, native_shared_window_size, native_shared_window_answers;
 volatile uint32_t native_shared_window_stage;
 void native_shared_window_probe(void);
+void native_shared_window_stop(void);
 bool native_fw_cfg_read(const char *name, char *text, size_t capacity);
 }
 
@@ -77,55 +79,90 @@ uint64_t hex(const char *&text)
     }
 }
 
+IOLock *fwCfgLock()
+{
+    static IOLock *lock;
+    IOLock *existing = __atomic_load_n(&lock, __ATOMIC_ACQUIRE);
+    if (existing)
+        return existing;
+    IOLock *created = IOLockAlloc();
+    if (!created)
+        return nullptr;
+    if (!__atomic_compare_exchange_n(&lock, &existing, created, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        IOLockFree(created);
+        return existing;
+    }
+    return created;
 }
+
+}  // namespace
 
 // The text of the fw_cfg item, or false: the signature must be QEMU's, as on QEMU virt.
 bool native_fw_cfg_read(const char *name, char *text, size_t capacity)
 {
+    if (!name || !text || !capacity)
+        return false;
+    IOLock *lock = fwCfgLock();
+    if (!lock)
+        return false;
+    IOLockLock(lock);
+    bool found = false;
     static uintptr_t base;
     if (!base)
         base = ml_io_map(kFwCfg, 0x1000);
-    if (!base)
-        return false;
-    char signature[4];
-    fwSelect(base, kFwCfgSignature);
-    fwRead(base, signature, 4);
-    if (memcmp(signature, "QEMU", 4))
-        return false;
-    uint32_t count;
-    fwSelect(base, kFwCfgFileDir);
-    fwRead(base, &count, 4);
-    count = __builtin_bswap32(count);
+    if (base) {
+        char signature[4];
+        fwSelect(base, kFwCfgSignature);
+        fwRead(base, signature, 4);
+        if (!memcmp(signature, "QEMU", 4)) {
+            uint32_t count;
+            fwSelect(base, kFwCfgFileDir);
+            fwRead(base, &count, 4);
+            count = __builtin_bswap32(count);
 
-    struct {
-        uint32_t size;
-        uint16_t select, reserved;
-        char name[56];
-    } file;
+            struct {
+                uint32_t size;
+                uint16_t select, reserved;
+                char name[56];
+            } file;
 
-    for (uint32_t i = 0; i < count && i < 256; i++) {
-        fwRead(base, &file, sizeof(file));
-        if (strncmp(file.name, name, sizeof(file.name)))
-            continue;
-        size_t size = __builtin_bswap32(file.size);
-        if (!size || size >= capacity)
-            return false;
-        fwSelect(base, __builtin_bswap16(file.select));
-        fwRead(base, text, size);
-        text[size] = 0;
-        return true;
+            for (uint32_t i = 0; i < count && i < 256; i++) {
+                fwRead(base, &file, sizeof(file));
+                if (strncmp(file.name, name, sizeof(file.name)))
+                    continue;
+                size_t size = __builtin_bswap32(file.size);
+                if (!size || size >= capacity)
+                    break;
+                fwSelect(base, __builtin_bswap16(file.select));
+                fwRead(base, text, size);
+                text[size] = 0;
+                found = true;
+                break;
+            }
+        }
     }
-    return false;
+    IOLockUnlock(lock);
+    return found;
 }
 
 namespace {
 
+constexpr uint32_t kPollMinMs = 1, kPollMaxMs = 50;
 IOMemoryMap *mapping;
 volatile Mailbox *mailbox;
 volatile uint64_t *words;
 uint64_t windowSize;
 IOWorkLoop *loop;
 IOTimerEventSource *timer;
+uint32_t pollMs = kPollMinMs;
+
+void scheduleTick(IOTimerEventSource *source, uint32_t ms)
+{
+    uint64_t interval = 0, leeway = 0;
+    nanoseconds_to_absolutetime(static_cast<uint64_t>(ms) * 1000000ULL, &interval);
+    nanoseconds_to_absolutetime(static_cast<uint64_t>(ms > 1 ? ms / 2 : 1) * 1000000ULL, &leeway);
+    source->setTimeout(kIOTimeOptionsWithLeeway, interval, leeway);
+}
 
 void tick(OSObject *, IOTimerEventSource *source)
 {
@@ -146,9 +183,32 @@ void tick(OSObject *, IOTimerEventSource *source)
         __asm__ volatile("dsb sy" ::: "memory");
         mailbox->answered = request;
         native_shared_window_answers = native_shared_window_answers + 1;
+        pollMs = kPollMinMs;
+    } else if (pollMs < kPollMaxMs) {
+        pollMs = pollMs * 2 > kPollMaxMs ? kPollMaxMs : pollMs * 2;
     }
-    source->setTimeoutMS(1);
+    scheduleTick(source, pollMs);
 }
+}  // namespace
+
+void native_shared_window_stop(void)
+{
+    if (timer) {
+        timer->cancelTimeout();
+        if (loop)
+            loop->removeEventSource(timer);
+        OSSafeReleaseNULL(timer);
+    }
+    OSSafeReleaseNULL(loop);
+    if (mailbox) {
+        mailbox->magic = 0;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    mailbox = nullptr;
+    words = nullptr;
+    windowSize = 0;
+    pollMs = kPollMinMs;
+    OSSafeReleaseNULL(mapping);
 }
 
 void native_shared_window_probe(void)
@@ -185,17 +245,22 @@ void native_shared_window_probe(void)
     if (!mapping)
         return;
     native_shared_window_stage = 3;
+    loop = IOWorkLoop::workLoop();
+    timer = loop ? IOTimerEventSource::timerEventSource(loop, &tick) : nullptr;
+    if (!timer || loop->addEventSource(timer) != kIOReturnSuccess) {
+        OSSafeReleaseNULL(timer);
+        OSSafeReleaseNULL(loop);
+        OSSafeReleaseNULL(mapping);
+        return;
+    }
     mailbox = reinterpret_cast<volatile Mailbox *>(mapping->getVirtualAddress());
     words = reinterpret_cast<volatile uint64_t *>(mapping->getVirtualAddress() + kBlocks);
     windowSize = size;
+    pollMs = kPollMinMs;
     mailbox->mode = writeBack ? 1 : 2;
     mailbox->answered = mailbox->request;
     __asm__ volatile("dsb sy" ::: "memory");
     mailbox->magic = kGuestMagic;
-    loop = IOWorkLoop::workLoop();
-    timer = loop ? IOTimerEventSource::timerEventSource(loop, &tick) : nullptr;
-    if (timer && loop->addEventSource(timer) == kIOReturnSuccess) {
-        timer->setTimeoutMS(1);
-        native_shared_window_stage = 4;
-    }
+    scheduleTick(timer, pollMs);
+    native_shared_window_stage = 4;
 }

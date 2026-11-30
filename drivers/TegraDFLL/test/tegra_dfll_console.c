@@ -238,6 +238,11 @@ void *switch_linux_call_alloc_deferrable(void (*fn)(void *arg), void *arg)
 	return switch_linux_malloc(1, 1);
 }
 
+void switch_linux_call_free(void *call)
+{
+	switch_linux_free(call);
+}
+
 bool switch_linux_call_cancel(void *call)
 {
 	return false;

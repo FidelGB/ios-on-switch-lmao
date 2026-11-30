@@ -79,13 +79,20 @@ public:
         gPages.alignment = alignment;
         if (gPages.failAllocation)
             return nullptr;
+        const vm_size_t allocCapacity = alignment ? ((capacity + alignment - 1) & ~(alignment - 1)) : capacity;
         auto *md = new IOBufferMemoryDescriptor;
-        md->bytes_ = static_cast<uint8_t *>(std::malloc(capacity));
-        std::memset(md->bytes_, 0xa5, capacity);
+        md->capacity_ = allocCapacity;
+        md->bytes_ = static_cast<uint8_t *>(std::malloc(allocCapacity));
+        std::memset(md->bytes_, 0xa5, allocCapacity);
         md->segments_ =
-            gPages.segments.empty() ? std::vector<SwitchDmaSegment>{{0x80000000, capacity}} : gPages.segments;
+            gPages.segments.empty() ? std::vector<SwitchDmaSegment>{{0x80000000, allocCapacity}} : gPages.segments;
         ++gPages.live;
         return md;
+    }
+
+    vm_size_t getCapacity() const
+    {
+        return capacity_;
     }
 
     IOReturn prepare()
@@ -116,6 +123,7 @@ public:
 
 private:
     uint8_t *bytes_ = nullptr;
+    vm_size_t capacity_ = 0;
 };
 
 #endif

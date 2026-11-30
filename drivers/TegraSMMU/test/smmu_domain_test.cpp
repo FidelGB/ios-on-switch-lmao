@@ -361,3 +361,69 @@ TEST(TegraSMMUDomain, ContiguousFourMiBMapPromotesToSectionAndUnmapsCleanly)
     EXPECT_EQ(b.words[2], 0u);
     EXPECT_EQ(d.translate(0x0080'0000ULL), UINT64_MAX);
 }
+
+TEST(TegraSMMUDomain, DynamicSectionReservesSplitCapacitySoPartialUnmapNeverFails)
+{
+    Buffer b(2, 0xe9000000);
+    TegraSMMUDomain d;
+    ASSERT_TRUE(d.init(b.va(), b.pa, 2));
+    std::vector<uint64_t> pages(1024);
+    for (uint32_t i = 0; i < 1024; ++i)
+        pages[i] = 0x1'0040'0000ULL + static_cast<uint64_t>(i) * 4096ULL;
+
+    ASSERT_TRUE(d.map(0x0040'0000ULL, pages.data(), 1024, true));
+    EXPECT_EQ(d.used, 1u);
+    EXPECT_EQ(d.reservedForSplit, 1u);
+
+    const uint64_t extra = 0x8100'0000ULL;
+    EXPECT_FALSE(d.map(0x0080'0000ULL, &extra, 1, true));
+    EXPECT_FALSE(d.reserve(0x0080'0000ULL, 4096));
+    EXPECT_EQ(d.translate(0x0080'0000ULL), UINT64_MAX);
+
+    d.unmap(0x0040'2000ULL, 1);
+    EXPECT_EQ(d.used, 2u);
+    EXPECT_EQ(d.reservedForSplit, 0u);
+    EXPECT_EQ(d.translate(0x0040'2000ULL), UINT64_MAX);
+    EXPECT_EQ(d.translate(0x0040'1000ULL), 0x1'0040'1000ULL);
+    EXPECT_EQ(d.translate(0x0040'3000ULL), 0x1'0040'3000ULL);
+}
+
+TEST(TegraSMMUDomain, FullSectionUnmapReleasesReservedSplitCapacity)
+{
+    Buffer b(2, 0xea000000);
+    TegraSMMUDomain d;
+    ASSERT_TRUE(d.init(b.va(), b.pa, 2));
+    std::vector<uint64_t> pages(1024);
+    for (uint32_t i = 0; i < 1024; ++i)
+        pages[i] = 0x1'0040'0000ULL + static_cast<uint64_t>(i) * 4096ULL;
+
+    ASSERT_TRUE(d.map(0x0040'0000ULL, pages.data(), 1024, true));
+    EXPECT_EQ(d.reservedForSplit, 1u);
+    d.unmap(0x0040'0000ULL, 1024);
+    EXPECT_EQ(d.used, 1u);
+    EXPECT_EQ(d.reservedForSplit, 0u);
+
+    const uint64_t extra = 0x8100'0000ULL;
+    ASSERT_TRUE(d.map(0x0080'0000ULL, &extra, 1, true));
+    EXPECT_EQ(d.translate(0x0080'0000ULL), extra);
+}
+
+TEST(TegraSMMUDomain, PartialMapFailureLeavesNothingMapped)
+{
+    Buffer b(2, 0xeb000000);
+    TegraSMMUDomain d;
+    ASSERT_TRUE(d.init(b.va(), b.pa, 2));
+    const uint64_t pages[4] = {0x8100'0000ULL, 0x8100'1000ULL, 0x8100'2000ULL, 0x8100'3000ULL};
+    EXPECT_FALSE(d.map(0x007f'e000ULL, pages, 4, true));
+    for (uint32_t i = 0; i < 4; ++i)
+        EXPECT_EQ(d.translate(0x007f'e000ULL + static_cast<uint64_t>(i) * 4096ULL), UINT64_MAX);
+    EXPECT_EQ(d.used, 1u);
+    EXPECT_EQ(d.reservedForSplit, 0u);
+
+    ASSERT_TRUE(d.section(0x00c0'0000ULL, 0x1'00c0'0000ULL, true));
+    EXPECT_FALSE(d.map(0x00bf'e000ULL, pages, 4, true));
+    EXPECT_EQ(d.translate(0x00bf'e000ULL), UINT64_MAX);
+    EXPECT_EQ(d.translate(0x00bf'f000ULL), UINT64_MAX);
+    EXPECT_EQ(d.translate(0x00c0'0000ULL), 0x1'00c0'0000ULL);
+    EXPECT_EQ(d.used, 1u);
+}

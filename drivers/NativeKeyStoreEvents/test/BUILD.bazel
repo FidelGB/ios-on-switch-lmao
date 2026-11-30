@@ -36,3 +36,13 @@ host_test(
     ],
     copts = ["-Wno-deprecated-declarations"],
 )
+
+host_test(
+    name = "aks_source_test",
+    srcs = ["aks_source_test.cpp"],
+    data = [
+        "//drivers/NativeKeyStoreEvents:AKSDeviceKey.cpp",
+        "//drivers/NativeKeyStoreEvents:NativeKeyStoreEvents.cpp",
+        "//drivers/NativeKeyStoreEvents:TegraSecurityEngine.cpp",
+    ],
+)

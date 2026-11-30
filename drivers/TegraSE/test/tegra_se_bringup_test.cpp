@@ -52,6 +52,8 @@ void stateLoadAfterItsEngineWentOff()
     gQueue = IOLockAlloc();
     ASSERT_TRUE(engineUp(gEngines[0]));
     ASSERT_TRUE(engineUp(gEngines[1]));
+    preallocBounce(gEngines[0], 0);
+    preallocBounce(gEngines[1], 1);
     se_model::engines[0].hangAt = 1;
     bool sha256 = true;
     bool sha1 = true;
@@ -75,6 +77,7 @@ void engineUpOnly(unsigned index)
     gMc = switch_mmio_map(kMcPA, 0x1000);
     gQueue = IOLockAlloc();
     ASSERT_TRUE(engineUp(gEngines[index]));
+    preallocBounce(gEngines[index], index);
 }
 
 // An error interrupt can end an operation with its writes still queued: its pages are let go only once they drained.
@@ -185,17 +188,21 @@ TEST(TegraSEBringUp, ChunkedInPlaceAesAndConditionWakeup)
 }
 
 namespace {
-void bootSkipsBounceBuffersAndDigestHook()
+void bootPreallocatesBoundedBounceBuffersAndSkipsDigestHook()
 {
     ASSERT_TRUE(se_model::finishes([] {
         seThread(nullptr, THREAD_AWAKENED);
     }));
     ASSERT_TRUE(gReady);
+    EXPECT_EQ(kBounceBytes, 64u * 1024u);
     for (unsigned i = 0; i < kEngines; ++i) {
-        EXPECT_EQ(gEngines[i].bounceIn.va, nullptr);
-        EXPECT_EQ(gEngines[i].bounceOut.va, nullptr);
-        EXPECT_EQ(gSmmuOwnedAdded[i], 0u);
+        EXPECT_NE(gEngines[i].bounceIn.va, nullptr);
+        EXPECT_NE(gEngines[i].bounceOut.va, nullptr);
+        EXPECT_EQ(gEngines[i].bounceIn.buffer.size, kBounceBytes);
+        EXPECT_EQ(gEngines[i].bounceOut.buffer.size, kBounceBytes);
     }
+    EXPECT_EQ(gSmmuOwnedAdded[0], 2u);
+    EXPECT_EQ(gSmmuOwnedAdded[1], 0u);
     EXPECT_EQ(switch_digest_compress_hook, nullptr);
 }
 
@@ -218,8 +225,8 @@ void inPlaceAndAliasedCbcDecryptPreservesIv()
     memcpy(buf.va + 4096 - 16, expectedIv, 16);
 
     uint8_t iv[16] = {};
-    gForced[0] = current_thread();
-    forceOnly(&gEngines[0]);
+    setForced(0, current_thread());
+    ASSERT_TRUE(forceOnly(&gEngines[0]));
     EXPECT_EQ(tegra_se_aes(TEGRA_SE_CBC, false, kKey, 16, iv, buf.va, buf.va, 4096), 0);
     EXPECT_EQ(memcmp(iv, expectedIv, 16), 0);
     EXPECT_EQ(buf.va[4096 - 1], 0xaa);
@@ -233,23 +240,90 @@ void inPlaceAndAliasedCbcDecryptPreservesIv()
     memset(buf.va, 0x77, 4096);
     memcpy(buf.va + 4096 - 16, expectedIv, 16);
     memset(iv, 0, sizeof iv);
+
+    static uintptr_t gTrackedBase;
+    static size_t gTrackedLen;
+    static unsigned gAliasedInvalidates;
+    gTrackedBase = reinterpret_cast<uintptr_t>(buf.va);
+    gTrackedLen = 4096;
+    gAliasedInvalidates = 0;
+    gDcacheOpHook = [](const char *op, uintptr_t address) {
+        if (strcmp(op, "ivac") == 0 && address >= gTrackedBase && address < gTrackedBase + gTrackedLen)
+            ++gAliasedInvalidates;
+    };
     EXPECT_EQ(tegra_se_aes(TEGRA_SE_CBC, false, kKey, 16, iv, aliasMirror.data(), buf.va, 4096), 0);
+    gDcacheOpHook = nullptr;
+    EXPECT_EQ(gAliasedInvalidates, 0u) << "DC IVAC must not run on aliased output before listsOverlap detects aliasing";
     EXPECT_EQ(memcmp(iv, expectedIv, 16), 0);
     EXPECT_EQ(buf.va[4096 - 1], 0xaa);
 
     forceOnly(nullptr);
-    gForced[0] = nullptr;
+    setForced(0, nullptr);
     se_model::aliases.clear();
     switch_dma_free(&buf);
 }
+
+void lateIrqAtDeadlineDoesNotPanic()
+{
+    ASSERT_TRUE(se_model::finishes([] {
+        seThread(nullptr, THREAD_AWAKENED);
+    }));
+    ASSERT_TRUE(gReady);
+    gAlg[SHA256].on = true;
+    switch_dma_buffer caller;
+    ASSERT_TRUE(switch_dma_alloc(&caller, kBulk, 0, 0));
+    se_model::engines[0].fireLateInBlock = true;
+    uint8_t digest[32] = {};
+    EXPECT_EQ(tegra_se_digest(256, caller.va, kBulk, digest), 0);
+    EXPECT_TRUE(gEngines[0].up);
+    switch_dma_free(&caller);
+}
+
+void forceOnlyRefusesWhileSleepingAndResumeOrdersCarSourceBeforeReset()
+{
+    ASSERT_TRUE(se_model::finishes([] {
+        seThread(nullptr, THREAD_AWAKENED);
+    }));
+    ASSERT_TRUE(gReady);
+    tegra_se_suspend();
+    EXPECT_FALSE(forceOnly(&gEngines[0]));
+    se_model::carEvents.clear();
+    tegra_se_resume();
+    size_t enableIdx = se_model::carEvents.size();
+    size_t writeIdx = se_model::carEvents.size();
+    size_t deassertIdx = se_model::carEvents.size();
+    for (size_t i = 0; i < se_model::carEvents.size(); ++i) {
+        if (se_model::carEvents[i] == "enable:127" && enableIdx == se_model::carEvents.size())
+            enableIdx = i;
+        if (se_model::carEvents[i] == "write:1068" && writeIdx == se_model::carEvents.size())
+            writeIdx = i;
+        if (se_model::carEvents[i] == "deassert:127" && deassertIdx == se_model::carEvents.size())
+            deassertIdx = i;
+    }
+    EXPECT_LT(enableIdx, writeIdx);
+    EXPECT_LT(writeIdx, deassertIdx);
+    EXPECT_LT(deassertIdx, se_model::carEvents.size());
+    EXPECT_TRUE(forceOnly(&gEngines[0]));
+    forceOnly(nullptr);
+}
 }  // namespace
 
-TEST(TegraSEBringUp, BootSkipsBounceBuffersAndDigestHook)
+TEST(TegraSEBringUp, BootPreallocatesBoundedBounceBuffersAndSkipsDigestHook)
 {
-    switch_ios::test::ExpectPassesInFreshProcess(bootSkipsBounceBuffersAndDigestHook);
+    switch_ios::test::ExpectPassesInFreshProcess(bootPreallocatesBoundedBounceBuffersAndSkipsDigestHook);
 }
 
 TEST(TegraSEBringUp, InPlaceAndAliasedCbcDecryptPreservesIv)
 {
     switch_ios::test::ExpectPassesInFreshProcess(inPlaceAndAliasedCbcDecryptPreservesIv);
+}
+
+TEST(TegraSEBringUp, LateIrqAtDeadlineDoesNotPanic)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(lateIrqAtDeadlineDoesNotPanic);
+}
+
+TEST(TegraSEBringUp, ForceOnlyRefusesWhileSleepingAndResumeOrdersCarSourceBeforeReset)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(forceOnlyRefusesWhileSleepingAndResumeOrdersCarSourceBeforeReset);
 }

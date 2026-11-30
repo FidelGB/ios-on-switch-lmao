@@ -50,6 +50,7 @@ host_test(
         "//kits/SwitchCAR:SwitchUPHY.cpp",
         "//kits/SwitchCAR:SwitchUPHY.h",
     ],
+    deps = [":kernel"],
 )
 
 # SwitchEngineClock.h: the 637 mV rate per SoC process and PLLC2/PLLC3's bring-up against a model of their registers.

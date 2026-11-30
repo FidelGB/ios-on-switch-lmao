@@ -17,6 +17,8 @@
 #if DEVELOPMENT || DEBUG
 extern int vsnprintf(char *, size_t, const char *, va_list);
 extern uint32_t crc32(uint32_t crc, const void *buf, size_t size);
+/* NOLINTNEXTLINE(readability-redundant-declaration): declared in arm/cpu_data.h in some XNU configs */
+extern int get_preemption_level(void);
 
 #define TRAIL_MAGIC UINT64_C(0x3152545048435753) /* "SWCHPTR1" */
 #define BEAT_TAG    0x54414542u                  /* "BEAT": a header an older kernel wrote has none */
@@ -145,7 +147,7 @@ void switch_power_trail(const char *format, ...)
     va_start(args, format);
     vsnprintf(text, sizeof(text), format, args);
     va_end(args);
-    if (ml_get_interrupts_enabled())
+    if (ml_get_interrupts_enabled() && get_preemption_level() == 0)
         os_log(OS_LOG_DEFAULT, "SwitchPowerTrail: %s", text);
     if (!ring)
         return;
@@ -289,35 +291,36 @@ static unsigned durable_count, durable_flags;
 
 static void log_durable(const char *when)
 {
-    if (durable_code == -2)
+    const int code_val = __atomic_load_n(&durable_code, __ATOMIC_ACQUIRE);
+    if (code_val == -2)
         return;
-    if (durable_code < 0) {
+    if (code_val < 0) {
         os_log(OS_LOG_DEFAULT, "SwitchPowerTrail: durable mark: none (the MAX77620 RTC holds no mark of ours)%s", when);
         return;
     }
-    const unsigned code = (unsigned)durable_code;
+    const unsigned count_val = __atomic_load_n(&durable_count, __ATOMIC_RELAXED);
+    const unsigned flags_val = __atomic_load_n(&durable_flags, __ATOMIC_RELAXED);
+    const unsigned code = (unsigned)code_val;
     os_log(OS_LOG_DEFAULT, "SwitchPowerTrail: durable mark: %#04x %s%s%s (mark %u of the last boot)%s", code,
            mark_name(code),
-           (durable_flags & (unsigned)SWITCH_MARK_FLAG_DEADLINE) ? ", then the shutdown deadline passed" : "",
-           (durable_flags & (unsigned)SWITCH_MARK_FLAG_PANIC_RESET) ? ", then a panic's warm reset" : "", durable_count,
-           when);
+           (flags_val & (unsigned)SWITCH_MARK_FLAG_DEADLINE) ? ", then the shutdown deadline passed" : "",
+           (flags_val & (unsigned)SWITCH_MARK_FLAG_PANIC_RESET) ? ", then a panic's warm reset" : "", count_val, when);
 }
 
 /* Logged at once and again before launchd: the unified log may not keep what the kernel logs this early. */
 void switch_power_trail_durable(int code, unsigned count, unsigned flags)
 {
-    durable_code = code;
-    durable_count = count;
-    durable_flags = flags;
+    __atomic_store_n(&durable_count, count, __ATOMIC_RELAXED);
+    __atomic_store_n(&durable_flags, flags, __ATOMIC_RELAXED);
+    __atomic_store_n(&durable_code, code, __ATOMIC_RELEASE);
     log_durable("");
 }
 
 void switch_power_trail_report(void)
 {
-    static int reported;
-    if (reported)
+    static uint32_t reported;
+    if (__atomic_exchange_n(&reported, 1u, __ATOMIC_ACQ_REL))
         return;
-    reported = 1;
     log_durable(", again");
     switch_power_trail_mark(SWITCH_MARK_BOOT_LAUNCHD);
     if (!ring)

@@ -301,6 +301,62 @@ TEST_F(SmmuEngineTest, FreshMapDoesNoMcFlushAndUnmapFlushesBothAtomsOfEveryGranu
 
     engine.release();
 }
+
+TEST_F(SmmuEngineTest, DetachClearsGroupsAndReleaseDetachesAutomatically)
+{
+    gRegisters[TEGRA_SMMU_TRANSLATION_ENABLE_0] = 1u << 28;
+    gRegisters[TEGRA_SMMU_TRANSLATION_ENABLE_1] = 1u << 11;
+
+    TegraSMMUEngine engine;
+    ASSERT_TRUE(engine.init(TEGRA_SMMU_ASID_NVENC, kWindowBase, kWindowBytes, 0));
+    char line[160] = {};
+    ASSERT_EQ(engine.attach(kNvencGroups, 2, line, sizeof(line)), 0) << line;
+    ASSERT_EQ(gRegisters[TEGRA_SMMU_NVENC_ASID], (1u << 31) | TEGRA_SMMU_ASID_NVENC);
+
+    engine.release();
+    EXPECT_EQ(gRegisters[TEGRA_SMMU_NVENC_ASID], 0u);
+    EXPECT_EQ(gPtbByAsid[TEGRA_SMMU_ASID_NVENC], 0u);
+    EXPECT_EQ(gDetached.size(), 1u);
+
+    ASSERT_TRUE(engine.init(TEGRA_SMMU_ASID_NVENC, kWindowBase, kWindowBytes, 0));
+    ASSERT_EQ(engine.attach(kNvencGroups, 2, line, sizeof(line)), 0) << line;
+    gDetached.clear();
+    engine.detach();
+    EXPECT_EQ(engine.groups, nullptr);
+    EXPECT_EQ(engine.groupCount, 0u);
+    EXPECT_EQ(gDetached.size(), 1u);
+    engine.detach();
+    EXPECT_EQ(gDetached.size(), 1u);
+    engine.release();
+    EXPECT_EQ(gDetached.size(), 1u);
+}
+
+TEST_F(SmmuEngineTest, InvalidUnmapDoesNotFlushOrUnmapLiveEntries)
+{
+    TegraSMMUEngine engine;
+    ASSERT_TRUE(engine.init(TEGRA_SMMU_ASID_VIC, kWindowBase, kWindowBytes, 0));
+    uint64_t pages[16];
+    for (uint32_t i = 0; i < 16; ++i)
+        pages[i] = 0x80000000ULL + (static_cast<uint64_t>(i) << 12);
+
+    const uint64_t first = engine.map(pages, 16, true);
+    ASSERT_NE(first, 0u);
+    gFlushes.clear();
+
+    engine.unmap(first, 32);
+    EXPECT_TRUE(gFlushes.empty());
+    EXPECT_EQ(engine.domain.translate(first), pages[0]);
+
+    engine.unmap(first, 16);
+    EXPECT_FALSE(gFlushes.empty());
+    EXPECT_EQ(engine.domain.translate(first), UINT64_MAX);
+
+    gFlushes.clear();
+    engine.unmap(first, 16);
+    EXPECT_TRUE(gFlushes.empty());
+
+    engine.release();
+}
 }  // namespace
 
 bool switch_dma_alloc(switch_dma_buffer *out, size_t size, uint64_t, IOOptionBits)

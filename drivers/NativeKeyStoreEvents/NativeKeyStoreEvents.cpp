@@ -33,12 +33,16 @@
 #include "AKSSelectors.h"
 #if DEVELOPMENT || DEBUG
 #include <kern/clock.h>
+#include <kern/thread_call.h>
 #include <sys/proc.h>
 #endif
 extern "C" void native_keyevents_open_refused(void);
 extern "C" bool native_aks_state_enabled(void);
 extern "C" uint32_t native_aks_lock_state(void);
 extern "C" void native_aks_device_key_start(void);
+#if DEVELOPMENT || DEBUG
+extern "C" void native_aks_se_probe(void);
+#endif
 extern "C" IOReturn native_aks_wrap(uint32_t keybag, uint32_t keyClass, const uint8_t *key, size_t length, uint8_t *out,
                                     size_t capacity, size_t *written);
 extern "C" IOReturn native_aks_unwrap(uint32_t keybag, uint32_t keyClass, const uint8_t *wrapped, size_t length,
@@ -127,6 +131,29 @@ size_t entrySize(const char *key, uint64_t value)
     const size_t body = (2 + kl) + (2 + derIntegerContent(value, c));
     return 2 + body;
 }
+#if DEVELOPMENT || DEBUG
+void runSeProbe(thread_call_param_t, thread_call_param_t)
+{
+    native_aks_se_probe();
+}
+
+void scheduleSeProbe()
+{
+    static thread_call_t probeCall;
+    if (__atomic_load_n(&probeCall, __ATOMIC_ACQUIRE))
+        return;
+    thread_call_t const call =
+        thread_call_allocate_with_options(runSeProbe, nullptr, THREAD_CALL_PRIORITY_LOW, THREAD_CALL_OPTIONS_ONCE);
+    if (!call)
+        return;
+    thread_call_t expected = nullptr;
+    if (!__atomic_compare_exchange_n(&probeCall, &expected, call, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        thread_call_free(call);
+        return;
+    }
+    thread_call_enter(call);
+}
+#endif
 }  // namespace
 
 // DER SET of SEQUENCE{UTF8String, INTEGER}. Returns the length, or 0 when the buffer is too small.
@@ -169,9 +196,16 @@ extern "C" size_t native_aks_encode_state(uint8_t *out, size_t capacity, uint32_
 static IOReturn writeStructure(IOExternalMethodArguments *args, const uint8_t *bytes, size_t n)
 {
     if (args->structureOutputDescriptor) {
-        if (n > args->structureOutputDescriptor->getLength())
+        IOMemoryDescriptor *const desc = args->structureOutputDescriptor;
+        if (n > desc->getLength())
             return kIOReturnNoSpace;
-        args->structureOutputDescriptor->writeBytes(0, bytes, n);
+        const IOReturn prep = desc->prepare(kIODirectionIn);
+        if (prep != kIOReturnSuccess)
+            return prep;
+        const IOByteCount wrote = desc->writeBytes(0, bytes, n);
+        (void)desc->complete(kIODirectionIn);
+        if (wrote != n)
+            return kIOReturnVMError;
         args->structureOutputDescriptorSize = static_cast<uint32_t>(n);
         return kIOReturnSuccess;
     }
@@ -261,6 +295,8 @@ OSDeclareDefaultStructors(AppleKeyStoreUserClient) public : IOReturn clientClose
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *, OSObject *,
                             void *) override
     {
+        if (isInactive())
+            return kIOReturnNotAttached;
 #if DEVELOPMENT || DEBUG
         const uint64_t began = mach_absolute_time();
 #endif
@@ -399,18 +435,22 @@ public:
         if (!IOService::start(provider))
             return false;
         setName("Native keystore state service");
+        const bool stateEnabled = native_aks_state_enabled();
         // Panics without a device key: securityd would otherwise drop every item it wrapped in an earlier boot.
-        if (native_aks_state_enabled())
+        if (stateEnabled)
             native_aks_device_key_start();
         // CloudKeychainProxy's open is the one MACF refuses (its sandbox report is the kernel error line on its own thread at each
         // "failed to open connection to AppleKeyStore"); our IOUserClient.cpp grants the one named process in its place.
-        if (!setProperty("NativeKeyStoreEvents", true) ||
-            !setProperty("KeyOperationsAvailable", native_aks_state_enabled()) ||
+        if (!setProperty("NativeKeyStoreEvents", true) || !setProperty("KeyOperationsAvailable", stateEnabled) ||
             !setProperty("NativeSandboxGrantProcess", "CloudKeychainProxy")) {
             IOService::stop(provider);
             return false;
         }
         registerService();
+#if DEVELOPMENT || DEBUG
+        if (stateEnabled)
+            scheduleSeProbe();
+#endif
         return true;
     }
 

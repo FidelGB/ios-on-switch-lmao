@@ -56,6 +56,7 @@ typedef void (*tegra_apbdma_handler)(void *context);
 
 // A buffer for one channel's transfers: `size` bytes (page-rounded), zeroed and written back.
 bool tegra_apbdma_alloc(uint32_t size, struct tegra_apbdma_buffer *out);
+void tegra_apbdma_free(struct tegra_apbdma_buffer *buf);
 
 // Brings the controller up once (clock, reset, enable, every channel's interrupt unmasked at the controller), then
 // claims `channel` with its interrupt on `loop`. `handler(context)` runs in primary interrupt context after each
@@ -88,6 +89,8 @@ void tegra_apbdma_stop(const struct tegra_apbdma_channel *ch);
 bool tegra_apbdma_running(const struct tegra_apbdma_channel *ch);
 // Interrupts taken (end-of-counts) since open.
 uint32_t tegra_apbdma_interrupts(const struct tegra_apbdma_channel *ch);
+// Monotonic per-channel transfer generation, incremented on each start and stop.
+uint32_t tegra_apbdma_generation(const struct tegra_apbdma_channel *ch);
 // One line of the channel's registers and its interrupt's GIC state, for a log or panic line.
 void tegra_apbdma_describe(const struct tegra_apbdma_channel *ch, char *buffer, size_t size);
 

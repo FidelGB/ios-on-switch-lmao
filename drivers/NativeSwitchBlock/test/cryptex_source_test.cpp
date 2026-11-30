@@ -12,6 +12,7 @@
 
 using switch_ios::test::Body;
 using switch_ios::test::Count;
+using switch_ios::test::Index;
 using switch_ios::test::Search;
 using switch_ios::test::SourceText;
 using testing::HasSubstr;
@@ -180,4 +181,61 @@ TEST(CryptexSource, ACompletionRunsInTheKernelBand)
     EXPECT_THAT(
         body("Pending *takePending()"),
         HasSubstr("p->call = thread_call_allocate_with_options(finishRequest, p, THREAD_CALL_PRIORITY_KERNEL, 0);"));
+}
+
+TEST(CryptexSource, VolumeWaitsUseMatchingNotifications)
+{
+    const std::string wait = body("int waitVolume(");
+    EXPECT_THAT(wait, HasSubstr("IOService::addMatchingNotification(gIOFirstPublishNotification,"));
+    EXPECT_THAT(wait, HasSubstr("IOLockSleepDeadline("));
+    EXPECT_THAT(wait, Not(HasSubstr("IOSleep(")));
+
+    const std::string fallback = body("extern \"C\" int switch_cryptex_fallback(");
+    EXPECT_THAT(fallback, HasSubstr("IOService::addMatchingNotification(gIOTerminatedNotification,"));
+    EXPECT_THAT(fallback, HasSubstr("IOLockSleepDeadline("));
+    EXPECT_THAT(fallback, HasSubstr("direct->release();"));
+    EXPECT_THAT(fallback, Not(HasSubstr("IOSleep(")));
+}
+
+TEST(CryptexSource, LifecycleAndExactExtentAllocation)
+{
+    const std::string resolve = body("Extent *resolveExtents(");
+    EXPECT_THAT(resolve, HasSubstr("IOMallocData(n * sizeof(Extent))"));
+    EXPECT_THAT(resolve, HasSubstr("IOFreeData(map, kMaxExtents * sizeof(Extent));"));
+
+    const std::string stop = body("void SwitchCryptexDevice::stop(");
+    EXPECT_LT(Index(stop, "__atomic_fetch_or(&activeOps, kStopBit"), Index(stop, "gCache.cache.evictImage("));
+    EXPECT_LT(Index(stop, "gCache.cache.evictImage("), Index(stop, "closeImage();"));
+    EXPECT_LT(Index(stop, "closeImage();"), Index(stop, "IOService::stop(provider);"));
+
+    const std::string close = body("void SwitchCryptexDevice::closeImage()");
+    EXPECT_LT(Index(close, "vnode_getwithref(vp)"), Index(close, "vnode_close(vp, FREAD"));
+
+    const std::string freeFn = body("void SwitchCryptexDevice::free()");
+    EXPECT_THAT(freeFn, HasSubstr("IOFreeData(extents, extentCount * sizeof(Extent));"));
+    EXPECT_THAT(freeFn, HasSubstr("OSSafeReleaseNULL(sd);"));
+    EXPECT_THAT(freeFn, HasSubstr("IOService::free();"));
+
+    const std::string setup = body("bool setupCache()");
+    EXPECT_GE(Count(setup, "IOFree(gCache.windows, kSteadyWindows * sizeof(SwitchWindow));"), 2u);
+    EXPECT_GE(Count(setup, "IOFree(gCache.buckets, kBuckets * sizeof(SwitchWindow *));"), 2u);
+}
+
+TEST(CryptexSource, InlineHitUsesCompactPinAndReleaseStatsAreGated)
+{
+    const std::string hit = body("bool SwitchCryptexDevice::cacheHitInline(");
+    EXPECT_THAT(hit, HasSubstr("SwitchCachePin stackReq;"));
+    EXPECT_THAT(hit, Not(HasSubstr("SwitchCacheRequest")));
+    const size_t pinDecl = Index(hit, "SwitchCachePin stackReq;");
+    const size_t pinRelease = Index(hit, "gCache.cache.release(&stackReq, copied);");
+    const size_t complete = Index(hit, "completion->action(");
+    EXPECT_LT(pinDecl, pinRelease);
+    EXPECT_LT(pinRelease, complete);
+    EXPECT_NE(hit.substr(pinRelease, complete - pinRelease).find('}'), std::string::npos);
+
+    const std::string cacheHeader = SourceText("../SwitchCryptexCache.h");
+    EXPECT_THAT(cacheHeader, Not(HasSubstr("wins[kSwitchSpanWindows]")));
+    EXPECT_THAT(cacheHeader, Not(HasSubstr("needs[kSwitchSpanWindows]")));
+    EXPECT_THAT(cacheHeader, HasSubstr("#define SWITCH_CRYPTEX_CACHE_STATS 1"));
+    EXPECT_THAT(cacheHeader, HasSubstr("#if SWITCH_CRYPTEX_CACHE_STATS"));
 }

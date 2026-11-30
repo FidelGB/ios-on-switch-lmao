@@ -85,3 +85,44 @@ TEST(SdPoolSource, LifecycleAndTeardown)
     const std::string freeFn = body("void NativeSwitchBlock::free()");
     EXPECT_LT(Index(freeFn, "releaseRequestPool();"), Index(freeFn, "IOService::free();"));
 }
+
+TEST(SdPoolSource, WorkerExitDrainAndResourceCleanup)
+{
+    const std::string worker = body("void NativeSwitchBlock::worker(");
+    EXPECT_THAT(worker, HasSubstr("if (self->stopping)"));
+    EXPECT_LT(Index(worker, "self->workerExited = true;"), Index(worker, "thread_terminate(current_thread());"));
+
+    const std::string stop = body("void NativeSwitchBlock::stop(");
+    EXPECT_THAT(stop, HasSubstr("stopping = true;"));
+    EXPECT_THAT(stop, HasSubstr("while (workerStarted && !workerExited)"));
+    EXPECT_THAT(stop, HasSubstr("notifier->remove();"));
+    EXPECT_THAT(stop, HasSubstr("thread_call_cancel_wait(trimCall)"));
+    EXPECT_THAT(stop, HasSubstr("thread_call_cancel_wait(trimSaveCall)"));
+    EXPECT_THAT(stop, Not(HasSubstr("thread_call_cancel(")));
+
+    for (const char *fn : {"void NativeSwitchBlock::suspend()", "void NativeSwitchBlock::shutdown()"}) {
+        const std::string text = body(fn);
+        EXPECT_THAT(text, HasSubstr("thread_call_cancel_wait(trimCall)")) << fn;
+        EXPECT_THAT(text, HasSubstr("thread_call_cancel_wait(trimSaveCall)")) << fn;
+        EXPECT_THAT(text, Not(HasSubstr("thread_call_cancel("))) << fn;
+    }
+
+    const std::string drain = body("Request *NativeSwitchBlock::drainQueueLocked()");
+    EXPECT_THAT(drain, HasSubstr("fuaPending"));
+    EXPECT_THAT(drain, HasSubstr("flushFuaWaiters"));
+    EXPECT_THAT(drain, HasSubstr("flushWaiters"));
+    EXPECT_THAT(drain, Not(HasSubstr("IOLockUnlock")));
+    EXPECT_THAT(drain, Not(HasSubstr("finishFlushWaitersLocked")));
+
+    const std::string release = body("void NativeSwitchBlock::releaseResources()");
+    for (const char *needle :
+         {"switch_dma_free(&bounceMemory);", "switch_dma_free(&cmdMemory);", "switch_dma_free(&sinkMemory);",
+          "freeAdma();", "IOFree(trimBits, trimBytes);", "thread_call_free(trimCall);",
+          "thread_call_free(trimSaveCall);", "thread_call_free(filesRemoval);", "IOSimpleLockFree(hwLock);",
+          "IOLockFree(queueLock);", "irqNub->unregisterInterrupt(0);"}) {
+        EXPECT_THAT(release, HasSubstr(needle));
+    }
+    EXPECT_THAT(body("void NativeSwitchBlock::free()"), HasSubstr("releaseResources();"));
+    EXPECT_THAT(body("bool NativeSwitchBlock::setup()"), HasSubstr("self->releaseResources();"));
+    EXPECT_THAT(body("const char *NativeSwitchBlock::setupAdma()"), HasSubstr("freeAdma();"));
+}

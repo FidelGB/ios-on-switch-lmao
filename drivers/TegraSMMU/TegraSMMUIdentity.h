@@ -93,6 +93,16 @@ template <class Env> struct TegraSMMUIdentityCore {
         return bytes != 0 && pa >= kRamBase && pa < kRamEnd && bytes <= kRamEnd - pa;
     }
 
+    bool hasTable(uint64_t pa) const
+    {
+        return inRam(pa, 1) && tables[(pa - kRamBase) / kSpan] != nullptr;
+    }
+
+    bool ensureTable(uint64_t pa)
+    {
+        return inRam(pa, 1) && table(pa, true) != nullptr;
+    }
+
     // Every table of RAM below `limit`, made now, so no hold there allocates: for a holder whose path must not wait for
     // memory (a storage driver's I/O, the kernel's crypto hooks).
     bool makeTables(uint64_t limit = kRamEnd)

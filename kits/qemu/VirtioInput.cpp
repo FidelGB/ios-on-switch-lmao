@@ -6,11 +6,13 @@
 // finger set of TouchState.cpp, which NativeHidInput reports as each frame is published. On the keyboard, Home and F1 press Home through
 // NativeHidInput's command word. Every input device found is polled every 8 ms (the event queue asks for no interrupts).
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSData.h>
+#include <kern/clock.h>
 #include <kern/task.h>
 
 extern "C" {
@@ -21,6 +23,7 @@ void native_touch_published(void);
 volatile uint32_t native_virtio_input_devices, native_virtio_input_events, native_virtio_input_touches,
     native_virtio_input_keys, native_virtio_input_failures;
 void native_virtio_input_probe(void);
+void native_virtio_input_stop(void);
 }
 
 namespace {
@@ -60,6 +63,8 @@ inline uint32_t mmioRead32(uintptr_t address)
 }
 
 struct Device {
+    IOService *provider = nullptr;
+    IOInterruptEventSource *interrupt = nullptr;
     IOMemoryMap *mapping = nullptr;
     uintptr_t registers = 0;
     IOBufferMemoryDescriptor *ring = nullptr, *events = nullptr;
@@ -129,11 +134,20 @@ struct Device {
         return maximum ? maximum : fallback;
     }
 
-    bool start()
+    bool start(bool useInterrupt)
     {
         write32(0x70, 0);
-        for (unsigned i = 0; read32(0x70) && i < 1000; i++)
-            IODelay(10);
+        for (unsigned i = 0; read32(0x70) && i < 50; i++)
+            IODelay(1);
+        if (read32(0x70)) {
+            uint64_t deadline = 0;
+            clock_interval_to_deadline(10000u, NSEC_PER_USEC, &deadline);
+            for (unsigned i = 0; read32(0x70) && i < 200; i++) {
+                delay_for_interval(50u, NSEC_PER_USEC);
+                if (mach_absolute_time() >= deadline)
+                    break;
+            }
+        }
         write32(0x70, 1);
         write32(0x70, 3);
         write32(0x14, 1);
@@ -170,7 +184,7 @@ struct Device {
             descriptors[i] = {eventPhysical + i * sizeof(Event), sizeof(Event), 2, 0};  // device-writable
             availableRing()[2 + i] = (uint16_t)i;
         }
-        availableRing()[0] = 1;  // VIRTQ_AVAIL_F_NO_INTERRUPT: polled
+        availableRing()[0] = useInterrupt ? 0 : 1;
         available = kQueueSize;
         dmaBarrier();
         availableRing()[1] = available;
@@ -185,6 +199,27 @@ struct Device {
             return false;
         write32(0x50, 0);
         return true;
+    }
+
+    void stop(IOWorkLoop *workLoop)
+    {
+        if (interrupt) {
+            interrupt->disable();
+            if (workLoop)
+                workLoop->removeEventSource(interrupt);
+            OSSafeReleaseNULL(interrupt);
+        }
+        if (registers)
+            write32(0x70, 0);
+    }
+
+    void free()
+    {
+        OSSafeReleaseNULL(ring);
+        OSSafeReleaseNULL(events);
+        OSSafeReleaseNULL(mapping);
+        OSSafeReleaseNULL(provider);
+        *this = Device();
     }
 
     void publish()
@@ -233,6 +268,9 @@ struct Device {
             native_virtio_input_failures = native_virtio_input_failures + 1;
             return;
         }
+        uint32_t pending = read32(0x60);
+        if (pending & 3)
+            write32(0x64, pending & 3);
         bool returned = false;
         while (usedHeader()[1] != used) {
             dmaBarrier();
@@ -256,7 +294,7 @@ struct Device {
             dmaBarrier();
             write32(0x50, 0);
         }
-        uint32_t pending = read32(0x60);
+        pending = read32(0x60);
         if (pending & 3)
             write32(0x64, pending & 3);
     }
@@ -267,12 +305,49 @@ unsigned deviceCount;
 IOWorkLoop *loop;
 IOTimerEventSource *timer;
 
+void schedulePoll(IOTimerEventSource *source)
+{
+    uint64_t interval = 0, leeway = 0;
+    nanoseconds_to_absolutetime(8000000ULL, &interval);
+    nanoseconds_to_absolutetime(4000000ULL, &leeway);
+    source->setTimeout(kIOTimeOptionsWithLeeway, interval, leeway);
+}
+
+void interruptFired(OSObject *, IOInterruptEventSource *sender, int)
+{
+    for (unsigned i = 0; i < deviceCount; i++) {
+        if (devices[i].interrupt == sender) {
+            devices[i].poll();
+            return;
+        }
+    }
+}
+
 void tick(OSObject *, IOTimerEventSource *source)
 {
-    for (unsigned i = 0; i < deviceCount; i++)
-        devices[i].poll();
-    source->setTimeoutMS(8);
+    for (unsigned i = 0; i < deviceCount; i++) {
+        if (!devices[i].interrupt)
+            devices[i].poll();
+    }
+    schedulePoll(source);
 }
+}  // namespace
+
+void native_virtio_input_stop(void)
+{
+    if (timer) {
+        timer->cancelTimeout();
+        if (loop)
+            loop->removeEventSource(timer);
+        OSSafeReleaseNULL(timer);
+    }
+    for (unsigned i = 0; i < deviceCount; i++) {
+        devices[i].stop(loop);
+        devices[i].free();
+    }
+    deviceCount = 0;
+    native_virtio_input_devices = 0;
+    OSSafeReleaseNULL(loop);
 }
 
 void native_virtio_input_probe(void)
@@ -284,6 +359,12 @@ void native_virtio_input_probe(void)
     OSSafeReleaseNULL(matching);
     if (!services)
         return;
+    loop = IOWorkLoop::workLoop();
+    if (!loop) {
+        services->release();
+        return;
+    }
+    unsigned polledDevices = 0;
     while (IOService *provider = OSDynamicCast(IOService, services->getNextObject())) {
         if (deviceCount == sizeof(devices) / sizeof(devices[0]))
             break;
@@ -299,24 +380,47 @@ void native_virtio_input_probe(void)
         Device &device = devices[deviceCount];
         device.mapping = mapping;
         device.registers = base;
-        if (device.start()) {
+        IOInterruptEventSource *interrupt =
+            IOInterruptEventSource::interruptEventSource(loop, &interruptFired, provider, 0);
+        bool useInterrupt = false;
+        if (interrupt) {
+            if (loop->addEventSource(interrupt) == kIOReturnSuccess) {
+                device.interrupt = interrupt;
+                useInterrupt = true;
+            } else {
+                interrupt->release();
+            }
+        }
+        if (device.start(useInterrupt)) {
+            provider->retain();
+            device.provider = provider;
             deviceCount++;
+            if (useInterrupt) {
+                device.poll();
+                device.interrupt->enable();
+            } else {
+                polledDevices++;
+            }
             continue;
         }
         // Reset first: a device that got its queue may still write into it.
         native_virtio_input_failures = native_virtio_input_failures + 1;
-        device.write32(0x70, 0);
-        OSSafeReleaseNULL(device.ring);
-        OSSafeReleaseNULL(device.events);
-        mapping->release();
-        device = Device();
+        device.stop(loop);
+        device.free();
     }
     services->release();
     native_virtio_input_devices = deviceCount;
-    if (!deviceCount)
+    if (!deviceCount) {
+        OSSafeReleaseNULL(loop);
         return;
-    loop = IOWorkLoop::workLoop();
-    timer = loop ? IOTimerEventSource::timerEventSource(loop, &tick) : nullptr;
-    if (timer && loop->addEventSource(timer) == kIOReturnSuccess)
-        timer->setTimeoutMS(8);
+    }
+    if (polledDevices) {
+        timer = IOTimerEventSource::timerEventSource(loop, &tick);
+        if (!timer || loop->addEventSource(timer) != kIOReturnSuccess) {
+            OSSafeReleaseNULL(timer);
+            native_virtio_input_stop();
+            return;
+        }
+        schedulePoll(timer);
+    }
 }

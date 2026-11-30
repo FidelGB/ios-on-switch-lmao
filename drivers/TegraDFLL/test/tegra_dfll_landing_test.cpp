@@ -129,3 +129,42 @@ TEST(TegraDfllLanding, SteppingDownTo1581MHzCalibratesAfterTuneCrossing)
 		EXPECT_EQ(tegra_dfll_landing_timer_fires(), settledFires);
 	});
 }
+
+TEST(TegraDfllLanding, CalibrationNeverSleepsUnderDfllLock)
+{
+	switch_ios::test::ExpectPassesInFreshProcess([] {
+		tegra_dfll_landing_set_monitor_delay(1);
+		ASSERT_EQ(tegra_dfll_landing_start(1797 * kMHz, kPerLutStep, 1785 * kMHz), 0);
+		tegra_dfll_landing_run_ms(kSettleMs);
+		expectLanded(1785 * kMHz, "1785 MHz with delayed monitor DATA_NEW");
+		EXPECT_EQ(tegra_dfll_landing_sleep_under_lock(), 0u);
+	});
+}
+
+TEST(TegraDfllLanding, TuneTimerRetriesAreBoundedWhenI2cStalls)
+{
+	switch_ios::test::ExpectPassesInFreshProcess([] {
+		ASSERT_EQ(tegra_dfll_landing_start(1530 * kMHz, kPerLutStep, 1581 * kMHz), 0);
+		tegra_dfll_landing_run_ms(kSettleMs);
+		tegra_dfll_landing_set_i2c_pending(true);
+		ASSERT_EQ(tegra_dfll_landing_request(1683 * kMHz), 0);
+		tegra_dfll_landing_run_ms(2000);
+		const unsigned int afterCap = tegra_dfll_landing_timer_fires();
+		tegra_dfll_landing_run_ms(10000);
+		EXPECT_EQ(tegra_dfll_landing_timer_fires(), afterCap);
+		EXPECT_EQ(tegra_dfll_landing_tune_range(), 1u);  // DFLL_TUNE_LOW
+	});
+}
+
+TEST(TegraDfllLanding, ResumeRefreshesI2cClkRateBeforeProgrammingDivisor)
+{
+	switch_ios::test::ExpectPassesInFreshProcess([] {
+		ASSERT_EQ(tegra_dfll_landing_start(1797 * kMHz, kPerLutStep, 1785 * kMHz), 0);
+		// 20.4 MHz / (400 kHz * 8) = ceil(6.375) = 7 -> FS divisor field (7 - 1) = 6
+		const unsigned int div20 = tegra_dfll_landing_resume_i2c_divisor(20400000UL);
+		EXPECT_EQ((div20 >> 16) & 0xffffu, 6u);
+		// 40.8 MHz / (400 kHz * 8) = ceil(12.75) = 13 -> FS divisor field (13 - 1) = 12
+		const unsigned int div40 = tegra_dfll_landing_resume_i2c_divisor(40800000UL);
+		EXPECT_EQ((div40 >> 16) & 0xffffu, 12u);
+	});
+}

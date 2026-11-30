@@ -19,6 +19,7 @@ int switch_data_volume_status(const char *, dev_t *, char *, size_t, uint64_t *)
  * bytes reports physical-store capacity, not a volume quota. Identity only;
  * this query cannot authorize OS root or image-backed media outside the child. */
 int switch_raw_volume_status(const char *, dev_t *, char *, size_t, uint64_t *);
+int switch_raw_volume_wait(const char *, dev_t *, char *, size_t, uint64_t *, uint32_t);
 /* Failure-only raw root registry/counter snapshot; never submits storage I/O. */
 void switch_raw_root_wait_diagnostic(void);
 /* Erase-based trim since boot (cards without discard): erases, sectors freed and the card's busy time for them, for the

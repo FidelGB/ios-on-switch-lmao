@@ -112,17 +112,54 @@ void flushTables(Registers &io, uint32_t asid, const Table *tables, uint32_t cou
     (void)io.read(kPtbAsid);
 }
 
+enum class ProgramStatus : uint8_t {
+    kOk,
+    kConflictDirectory,
+    kPtbRejected,
+    kTranslationBitsOff,
+    kSwgroupRejected,
+    kNoRetainedDirectory,
+};
+
+struct ProgramResult {
+    ProgramStatus status = ProgramStatus::kOk;
+    uint32_t asid = 0, reg = 0, got = 0, want = 0;
+};
+
+inline int formatProgramResult(const ProgramResult &r, char *line, size_t size)
+{
+    switch (r.status) {
+    case ProgramStatus::kOk:
+        return 0;
+    case ProgramStatus::kConflictDirectory:
+        snprintf(line, size, "conflicting retained directory for swgroup %#x", r.reg);
+        return -1;
+    case ProgramStatus::kPtbRejected:
+        snprintf(line, size, "ASID %u directory did not take (PTB_DATA %#x, wrote %#x)", r.asid, r.got, r.want);
+        return -1;
+    case ProgramStatus::kTranslationBitsOff:
+        snprintf(line, size, "the clients' translation bits are off (MC %#x = %#x) and only the secure world sets them",
+                 r.reg, r.got);
+        return -1;
+    case ProgramStatus::kSwgroupRejected:
+        snprintf(line, size, "swgroup ASID did not take (MC %#x = %#x)", r.reg, r.got);
+        return -1;
+    case ProgramStatus::kNoRetainedDirectory:
+        snprintf(line, size, "no retained directory for ASID %u swgroup %#x", r.asid, r.reg);
+        return -1;
+    }
+    return -1;
+}
+
 template <class Registers>
-int program(Registers &io, const tegra_smmu_attachment &a, char *line, size_t size,
-            const tegra_smmu_attachments *attachments = nullptr)
+ProgramResult programRaw(Registers &io, const tegra_smmu_attachment &a,
+                         const tegra_smmu_attachments *attachments = nullptr)
 {
     if (attachments) {
         for (uint32_t i = 0; i < attachments->count; ++i) {
             const auto &client = attachments->entry[i];
-            if (client.asidReg == a.asidReg && !tegra_smmu_attachment_same_directories(&client, &a)) {
-                snprintf(line, size, "conflicting retained directory for swgroup %#x", a.asidReg);
-                return -1;
-            }
+            if (client.asidReg == a.asidReg && !tegra_smmu_attachment_same_directories(&client, &a))
+                return {ProgramStatus::kConflictDirectory, a.asid, a.asidReg, 0, 0};
         }
     }
     for (uint32_t field = 0; field < tegra_smmu_attachment_fields(&a); ++field) {
@@ -134,10 +171,8 @@ int program(Registers &io, const tegra_smmu_attachment &a, char *line, size_t si
         (void)io.read(kPtbAsid);
         io.write(kPtbAsid, asid);
         const uint32_t directory = io.read(kPtbData);
-        if (directory != ptb) {
-            snprintf(line, size, "ASID %u directory did not take (PTB_DATA %#x, wrote %#x)", asid, directory, ptb);
-            return -1;
-        }
+        if (directory != ptb)
+            return {ProgramStatus::kPtbRejected, asid, kPtbData, directory, ptb};
     }
     // The per-client translation enables are secure-only (T210 TRM 18.11.1.66-69, p.886-887): reset and bl31 set them,
     // a write from here is dropped, and what reads back here is checked. An always-translated swgroup's are read-only
@@ -148,12 +183,8 @@ int program(Registers &io, const tegra_smmu_attachment &a, char *line, size_t si
         if (client.asidReg != a.asidReg || client.alwaysTranslated)
             continue;
         const uint32_t enabled = io.read(client.translationReg);
-        if ((enabled & client.translationBits) != client.translationBits) {
-            snprintf(line, size,
-                     "the clients' translation bits are off (MC %#x = %#x) and only the secure world sets them",
-                     client.translationReg, enabled);
-            return -1;
-        }
+        if ((enabled & client.translationBits) != client.translationBits)
+            return {ProgramStatus::kTranslationBitsOff, a.asid, client.translationReg, enabled, client.translationBits};
     }
     const uint32_t previous = io.read(a.asidReg);
     io.write(a.asidReg, selection(a));
@@ -161,30 +192,42 @@ int program(Registers &io, const tegra_smmu_attachment &a, char *line, size_t si
     if (selected != selection(a)) {
         io.write(a.asidReg, previous);
         (void)io.read(a.asidReg);
-        snprintf(line, size, "swgroup ASID did not take (MC %#x = %#x)", a.asidReg, selected);
-        return -1;
+        return {ProgramStatus::kSwgroupRejected, a.asid, a.asidReg, selected, selection(a)};
     }
     for (uint32_t field = 0; field < tegra_smmu_attachment_fields(&a); ++field) {
         if (firstUse(a, field))
             flush(io, tegra_smmu_attachment_asid(&a, field));
     }
-    return 0;
+    return {};
 }
 
 template <class Registers>
-int restore(Registers &io, const tegra_smmu_attachments &attachments, uint32_t asid, uint32_t ptb, uint32_t asidReg,
-            char *line, size_t size)
+int program(Registers &io, const tegra_smmu_attachment &a, char *line, size_t size,
+            const tegra_smmu_attachments *attachments = nullptr)
+{
+    return formatProgramResult(programRaw(io, a, attachments), line, size);
+}
+
+template <class Registers>
+ProgramResult restoreRaw(Registers &io, const tegra_smmu_attachments &attachments, uint32_t asid, uint32_t ptb,
+                         uint32_t asidReg)
 {
     for (uint32_t i = 0; i < attachments.count; ++i) {
         const auto &a = attachments.entry[i];
         if (a.asidReg != asidReg)
             continue;
         if (a.asid == asid && a.ptb == ptb)
-            return program(io, a, line, size, &attachments);
+            return programRaw(io, a, &attachments);
         break;
     }
-    snprintf(line, size, "no retained directory for ASID %u swgroup %#x", asid, asidReg);
-    return -1;
+    return {ProgramStatus::kNoRetainedDirectory, asid, asidReg, 0, 0};
+}
+
+template <class Registers>
+int restore(Registers &io, const tegra_smmu_attachments &attachments, uint32_t asid, uint32_t ptb, uint32_t asidReg,
+            char *line, size_t size)
+{
+    return formatProgramResult(restoreRaw(io, attachments, asid, ptb, asidReg), line, size);
 }
 
 // The TLB's and PTC's hit and miss counters (TegraSMMU.h switch_smmu_stats_window). They wrap and have no reset, so a

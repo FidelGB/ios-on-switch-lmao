@@ -48,8 +48,15 @@ extern struct cvb_table tegra210b01_cpu_cvb_tables[4];
 
 static void *api_lock;
 
+enum dfll_state {
+	kIdle = 0,
+	kEnabled,
+	kTransitioning,
+};
+
 static struct {
-	bool prepared, enabled, thermal_set;
+	bool prepared, thermal_set;
+	enum dfll_state state;
 	int prepare_err;
 	char prepare_why[96];
 	char printed_why
@@ -124,6 +131,8 @@ static int probe_locked(void)
 	pdev->dev.driver = &drv->driver;
 	ret = drv->probe(pdev);
 	if (ret) {
+		tdfll_devm_release_all(&pdev->dev);
+		platform_set_drvdata(pdev, NULL);
 		return fail(st.prepare_why, sizeof(st.prepare_why), ret == -ENOMEM ? ret : -ENODEV,
 			    "the L4T DFLL probe failed (%d), see above", ret);
 	}
@@ -177,34 +186,45 @@ int tegra_dfll_cpu_prepare(char *why, size_t len)
 	int ret = 0;
 
 	lock();
-	ret = prepare_locked(why, len);
+	if (st.state == kTransitioning)
+		ret = fail(why, len, -EBUSY, "DFLL transition in progress");
+	else
+		ret = prepare_locked(why, len);
 	unlock();
 	return ret;
 }
 
-/* tegra124_cpu_switch_to_pllx, with regulator_sync_voltage = the VDD_CPU code found at enable */
+/* tegra124_cpu_switch_to_pllx, with regulator_sync_voltage = the VDD_CPU code found at enable.
+ * Called with api_lock held and st.state == kTransitioning; drops api_lock across VOUT_SLEW_MS. */
 static int to_pllx_locked(char *why, size_t len)
 {
+	const u8 target_vout = st.kept_vout;
 	int ret = 0;
 
 	/* PRE_PARENT_CHANGE unlocks the DFLL (open loop), the mux moves to PLLP, the DFLL is unprepared (disabled) */
 	ret = clk_set_parent(st.cclk_g, st.pllp);
 	if (ret) {
+		st.state = kEnabled;
 		return fail(why, len, ret,
 			    "cannot move the CPU off the DFLL (%d); it stays on the DFLL", ret);
 	}
-	st.enabled = false;
-	ret = tdfll_platform_vout_write(st.kept_vout);
+	ret = tdfll_platform_vout_write(target_vout);
 	if (ret) {
+		st.state = kIdle;
 		return fail(why, len, -EIO,
 			    "VDD_CPU not restored to %u mV (TegraI2C %d); the CPU stays on PLLP "
 			    "408 MHz",
-			    MAX77812_UV(st.kept_vout) / 1000, ret);
+			    MAX77812_UV(target_vout) / 1000, ret);
 	}
+	unlock();
 	msleep(VOUT_SLEW_MS);
-	if (!tdfll_platform_pllx_locked())
+	lock();
+	if (!tdfll_platform_pllx_locked()) {
+		st.state = kIdle;
 		return fail(why, len, -EIO, "PLLX is not locked; the CPU stays on PLLP 408 MHz");
+	}
 	ret = clk_set_parent(st.cclk_g, st.pllx);
+	st.state = kIdle;
 	if (ret) {
 		return fail(why, len, ret,
 			    "cannot move the CPU to PLLX (%d); it stays on PLLP 408 MHz", ret);
@@ -258,7 +278,11 @@ int tegra_dfll_cpu_enable(unsigned long rate_hz, char *why, size_t len)
 			    rate_hz / 1000, TEGRA_DFLL_CPU_MAX_HZ / 1000);
 	}
 	lock();
-	if (st.enabled) {
+	if (st.state == kTransitioning) {
+		ret = fail(why, len, -EBUSY, "DFLL transition in progress");
+		goto out;
+	}
+	if (st.state == kEnabled) {
 		ret = clk_set_rate(st.dfll, rate_hz);
 		if (ret)
 			fail(why, len, ret, "the DFLL refused %lu kHz (%d)", rate_hz / 1000, ret);
@@ -276,20 +300,22 @@ int tegra_dfll_cpu_enable(unsigned long rate_hz, char *why, size_t len)
 	if (ret)
 		goto out;
 
+	st.state = kTransitioning;
 	now = clk_get_rate(st.cclk_g);
 	ret = clk_set_rate(st.dfll, now);
 	if (ret) {
+		st.state = kIdle;
 		fail(why, len, ret, "the DFLL refused the current CPU rate %lu kHz (%d)",
 		     now / 1000, ret);
 		goto out;
 	}
 	ret = clk_set_parent(st.cclk_g, st.dfll);
 	if (ret) {
+		st.state = kIdle;
 		fail(why, len, ret,
 		     "switching cclk_g to the DFLL failed (%d); the CPU stays on PLLX", ret);
 		goto out;
 	}
-	st.enabled = true;
 	if ((tdfll_platform_dfll_readl(DFLL_CTRL) & 3) != DFLL_CTRL_CLOSED_LOOP) {
 		ret = fail(why, len, -EIO, "the DFLL did not close the loop (DFLL_CTRL %#x)",
 			   tdfll_platform_dfll_readl(DFLL_CTRL));
@@ -300,7 +326,9 @@ int tegra_dfll_cpu_enable(unsigned long rate_hz, char *why, size_t len)
 			fail(why, len, ret, "the DFLL refused %lu kHz (%d)", rate_hz / 1000, ret);
 	}
 	if (!ret) {
+		unlock();
 		msleep(ENABLE_SETTLE_MS);
+		lock();
 		ret = check_closed_loop(why, len);
 	}
 	if (ret) {
@@ -308,6 +336,7 @@ int tegra_dfll_cpu_enable(unsigned long rate_hz, char *why, size_t len)
 			printk("could not return to PLLX: %s\n", undo);
 		goto out;
 	}
+	st.state = kEnabled;
 	printk("CPU on the DFLL, closed loop at %lu kHz (from PLLX %lu kHz, VDD_CPU was %u mV)\n",
 	       rate_hz / 1000, now / 1000, MAX77812_UV(st.kept_vout) / 1000);
 out:
@@ -322,7 +351,9 @@ int tegra_dfll_cpu_set_rate(unsigned long rate_hz)
 	if (rate_hz > TEGRA_DFLL_CPU_MAX_HZ)
 		return -EINVAL;
 	lock();
-	if (st.enabled)
+	if (st.state == kTransitioning)
+		ret = -EBUSY;
+	else if (st.state == kEnabled)
 		ret = clk_set_rate(st.dfll, rate_hz);
 	unlock();
 	return ret;
@@ -333,7 +364,9 @@ int tegra_dfll_cpu_set_thermal(unsigned floor_index, unsigned cap_index)
 	int ret = 0;
 
 	lock();
-	if (floor_index >= TEGRA_DFLL_FLOOR_STATES || cap_index >= TEGRA_DFLL_CAP_STATES) {
+	if (st.state == kTransitioning) {
+		ret = -EBUSY;
+	} else if (floor_index >= TEGRA_DFLL_FLOOR_STATES || cap_index >= TEGRA_DFLL_CAP_STATES) {
 		ret = -ERANGE;
 	} else {
 		st.floor_index = floor_index;
@@ -351,7 +384,10 @@ int tegra_dfll_cpu_disable_to_pllx(char *why, size_t len)
 	int ret = 0;
 
 	lock();
-	if (st.enabled) {
+	if (st.state == kTransitioning) {
+		ret = fail(why, len, -EBUSY, "DFLL transition in progress");
+	} else if (st.state == kEnabled) {
+		st.state = kTransitioning;
 		ret = to_pllx_locked(why, len);
 		if (!ret) {
 			printk("CPU back on PLLX, VDD_CPU %u mV\n",
@@ -418,7 +454,7 @@ void tegra_dfll_cpu_status(unsigned long *target_hz, unsigned long *measured, un
 	*target_hz = *measured = 0;
 	*vdd_mv = 0;
 	lock();
-	if (st.enabled) {
+	if (st.state == kEnabled) {
 		*target_hz = clk_get_rate(st.dfll);
 		*measured = measured_hz();
 		*vdd_mv =
@@ -432,7 +468,7 @@ void tegra_dfll_cpu_loop_registers(struct tegra_dfll_cpu_loop *loop)
 {
 	*loop = (struct tegra_dfll_cpu_loop){0};
 	lock();
-	if (st.enabled) {
+	if (st.state == kEnabled) {
 		loop->freq_req = tdfll_platform_dfll_readl(DFLL_FREQ_REQ);
 		loop->tune1 = tdfll_platform_dfll_readl(DFLL_TUNE1);
 		loop->output_cfg = tdfll_platform_dfll_readl(DFLL_OUTPUT_CFG);
@@ -476,7 +512,7 @@ void tegra_dfll_cpu_describe(unsigned long rate_hz, char *buf, size_t len)
 		 cvb ? cvb->max_millivolts : 0, top / 1000000, rate_hz / 1000000,
 		 IS_ERR(opp) ? 0 : dev_pm_opp_get_voltage(opp) / 1000);
 	n = strlen(buf);
-	if (st.enabled) {
+	if (st.state == kEnabled) {
 		u32 ctrl = tdfll_platform_dfll_readl(DFLL_CTRL);
 		u32 sent = dfll_last_sent(tdfll_platform_dfll_readl(DFLL_I2C_STS));
 		u64 measured = measured_hz();
@@ -504,7 +540,7 @@ int tegra_dfll_cpu_resume(char *why, size_t len)
 	lock();
 	if (!st.prepared)
 		goto out;
-	if (st.enabled) {
+	if (st.state != kIdle) {
 		ret = fail(why, len, -EBUSY, "the CPU was on the DFLL through SC7");
 		goto out;
 	}

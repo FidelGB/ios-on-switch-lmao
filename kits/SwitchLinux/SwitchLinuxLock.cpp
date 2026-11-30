@@ -55,7 +55,7 @@ extern "C" void switch_linux_read_contended(switch_linux_rwlock *lock)
     Patience patience;
     for (;;) {
         uint32_t seen = __atomic_load_n(&lock->state, __ATOMIC_RELAXED);
-        if (!(seen & SWITCH_LINUX_RW_WRITER)) {
+        if (!(seen & SWITCH_LINUX_RW_WRITER_MASK)) {
             if (__atomic_compare_exchange_n(&lock->state, &seen, seen + 1, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
                 return;
             continue;
@@ -72,10 +72,15 @@ extern "C" void switch_linux_write_contended(switch_linux_rwlock *lock)
     Patience patience;
     for (;;) {
         uint32_t seen = __atomic_load_n(&lock->state, __ATOMIC_RELAXED);
-        if (!seen) {
+        if (!(seen & ~SWITCH_LINUX_RW_WRITER_WAITING)) {
             if (__atomic_compare_exchange_n(&lock->state, &seen, SWITCH_LINUX_RW_WRITER, true, __ATOMIC_ACQUIRE,
                                             __ATOMIC_RELAXED))
                 return;
+            continue;
+        }
+        if (!(seen & SWITCH_LINUX_RW_WRITER_WAITING)) {
+            (void)__atomic_compare_exchange_n(&lock->state, &seen, seen | SWITCH_LINUX_RW_WRITER_WAITING, true,
+                                              __ATOMIC_RELAXED, __ATOMIC_RELAXED);
             continue;
         }
         if (!patience.wait()) {

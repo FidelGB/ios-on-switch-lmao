@@ -7,6 +7,7 @@
 // NativeHidInput sends a report when told a frame is out, not on a timer: it registers its sink here
 // (native_touch_set_sink), and the producer calls native_touch_published once it has made the sequence even.
 #include <stdint.h>
+#include <IOKit/IOLocks.h>
 
 extern "C" {
 volatile uint32_t native_touch_seq, native_touch_count, native_touch_hid_reports;
@@ -16,23 +17,46 @@ void native_touch_published(void);
 }
 
 namespace {
-void (*volatile gSink)(void *);
-void *volatile gSinkContext;
+IOSimpleLock *gSinkLock;
+void (*gSink)(void *);
+void *gSinkContext;
+
+IOSimpleLock *sinkLock()
+{
+    IOSimpleLock *existing = __atomic_load_n(&gSinkLock, __ATOMIC_ACQUIRE);
+    if (existing)
+        return existing;
+    IOSimpleLock *created = IOSimpleLockAlloc();
+    if (!created)
+        return nullptr;
+    if (!__atomic_compare_exchange_n(&gSinkLock, &existing, created, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        IOSimpleLockFree(created);
+        return existing;
+    }
+    return created;
 }
+}  // namespace
 
 void native_touch_set_sink(void (*sink)(void *), void *context)
 {
-    gSink = nullptr;
-    __asm__ volatile("dmb ish" ::: "memory");
-    gSinkContext = context;
-    __asm__ volatile("dmb ish" ::: "memory");
+    IOSimpleLock *lock = sinkLock();
+    if (!lock)
+        return;
+    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
     gSink = sink;
+    gSinkContext = context;
+    IOSimpleLockUnlockEnableInterrupt(lock, state);
 }
 
 void native_touch_published(void)
 {
-    void (*sink)(void *) = gSink;
-    __asm__ volatile("dmb ish" ::: "memory");
+    IOSimpleLock *lock = __atomic_load_n(&gSinkLock, __ATOMIC_ACQUIRE);
+    if (!lock)
+        return;
+    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
+    void (*const sink)(void *) = gSink;
+    void *const context = gSinkContext;
+    IOSimpleLockUnlockEnableInterrupt(lock, state);
     if (sink)
-        sink(gSinkContext);
+        sink(context);
 }

@@ -125,6 +125,17 @@ void IOSimpleLockUnlock(IOSimpleLock *lock)
     lock->held = false;
 }
 
+IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *lock)
+{
+    IOSimpleLockLock(lock);
+    return true;
+}
+
+void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *lock, IOInterruptState)
+{
+    IOSimpleLockUnlock(lock);
+}
+
 extern "C" {
 uint32_t switch_mmio_model_read32(uintptr_t address)
 {

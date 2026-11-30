@@ -12,7 +12,10 @@ host_test(
         "switch_engine_gate_test.cpp",
         "//kits/SwitchEngineGate:SwitchEngineGate.h",
     ],
-    copts = ["-DDEVELOPMENT=1"],
+    copts = [
+        "-DDEVELOPMENT=1",
+        "-DSWITCH_STATS_IO=1",
+    ],
 )
 
 host_test(
@@ -23,6 +26,7 @@ host_test(
     ],
     copts = [
         "-DDEVELOPMENT=1",
+        "-DSWITCH_STATS_IO=1",
         "-fsanitize=thread",
     ],
     linkopts = ["-fsanitize=thread"],

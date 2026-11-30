@@ -206,6 +206,17 @@ void IOSimpleLockUnlock(IOSimpleLock *lock)
         step();
 }
 
+IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *lock)
+{
+    IOSimpleLockLock(lock);
+    return true;
+}
+
+void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *lock, IOInterruptState)
+{
+    IOSimpleLockUnlock(lock);
+}
+
 extern "C" {
 int switch_emc_display_memory_reserve(const switch_display_memory_head *)
 {

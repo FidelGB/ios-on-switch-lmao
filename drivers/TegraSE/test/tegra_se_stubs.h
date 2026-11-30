@@ -15,13 +15,20 @@
 #include <cstring>
 #include <mutex>
 
-#define SWITCH_DCACHE_OP(op, address) ((void)(op), (void)(address))
-#define SWITCH_DCACHE_BARRIER()       ((void)0)
+inline void (*gDcacheOpHook)(const char *op, uintptr_t address) = nullptr;
+
+#define SWITCH_DCACHE_OP(op, address)                             \
+    do {                                                          \
+        if (gDcacheOpHook)                                        \
+            gDcacheOpHook((op), static_cast<uintptr_t>(address)); \
+    } while (0)
+#define SWITCH_DCACHE_BARRIER() ((void)0)
 
 using IOReturn = int32_t;
 using IOOptionBits = uint32_t;
 using vm_offset_t = uintptr_t;
 using boolean_t = int;
+using IOInterruptState = boolean_t;
 using kern_return_t = int;
 using wait_result_t = int;
 using wait_interrupt_t = int;
@@ -140,6 +147,32 @@ inline int IOLockSleepDeadline(IOLock *lock, void *, uint64_t deadline, int)
 inline void IOLockWakeup(IOLock *lock, void *, bool)
 {
     lock->changed.notify_all();
+}
+
+struct IOSimpleLock {
+    std::recursive_mutex mutex;
+};
+
+inline IOSimpleLock *IOSimpleLockAlloc()
+{
+    return new IOSimpleLock;
+}
+
+inline void IOSimpleLockFree(IOSimpleLock *lock)
+{
+    delete lock;
+}
+
+inline IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *lock) __attribute__((no_thread_safety_analysis))
+{
+    lock->mutex.lock();
+    return 1;
+}
+
+inline void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *lock, IOInterruptState)
+    __attribute__((no_thread_safety_analysis))
+{
+    lock->mutex.unlock();
 }
 
 class OSObject {

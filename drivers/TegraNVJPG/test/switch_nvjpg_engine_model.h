@@ -379,11 +379,22 @@ bool switch_pmc_partition_off(unsigned partition)
     return true;
 }
 
+bool switch_car_soc_t210b01(void)
+{
+    return true;
+}
+
 void switch_pmc_remove_clamping(unsigned)
 {
     gEngine.removePending = gEngine.removeSticksWhenUnclamped && !gEngine.clamped;
     gEngine.clamped = gEngine.clampStuck;
     gEngine.events.push_back("unclamp");
+}
+
+bool switch_pmc_unclamp(unsigned partition)
+{
+    switch_pmc_remove_clamping(partition);
+    return (switch_pmc_read(0x34) & (1u << partition)) == 0;
 }
 
 uint32_t switch_pmc_read(uint32_t offset)

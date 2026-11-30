@@ -45,6 +45,8 @@ bool TegraSMMUEngine::init(uint32_t engineAsid, uint64_t windowBase, uint64_t wi
 
 void TegraSMMUEngine::release()
 {
+    if (groups && groupCount)
+        detach();
     switch_dma_free(&tables);
     if (bitmap)
         IODelete(bitmap, uint32_t, bitmapWords);
@@ -82,11 +84,19 @@ int TegraSMMUEngine::attach(const TegraSMMUSwgroup *engineGroups, uint32_t count
     return 0;
 }
 
-// NOLINTNEXTLINE(readability-make-member-function-const): detaching changes the engine's hardware state
 void TegraSMMUEngine::detach()
 {
-    for (uint32_t i = 0; i < groupCount; i++)
-        tegra_smmu_detach(asid, groups[i].asidReg);
+    for (uint32_t i = 0; i < groupCount; i++) {
+        bool seen = false;
+        for (uint32_t j = 0; j < i; j++) {
+            if (groups[j].asidReg == groups[i].asidReg)
+                seen = true;
+        }
+        if (!seen)
+            tegra_smmu_detach(asid, groups[i].asidReg);
+    }
+    groups = nullptr;
+    groupCount = 0;
 }
 
 uint64_t TegraSMMUEngine::map(const uint64_t *pages, uint32_t count, bool writable, uint64_t reserveBytes)
@@ -96,10 +106,14 @@ uint64_t TegraSMMUEngine::map(const uint64_t *pages, uint32_t count, bool writab
             return 0;
     }
     IOLockLock(lock);
-    const uint64_t iova = count ? space.alloc(static_cast<uint64_t>(count) * SWITCH_HW_PAGE_SIZE, reserveBytes) : 0;
+    uint64_t iova = count ? space.alloc(static_cast<uint64_t>(count) * SWITCH_HW_PAGE_SIZE, reserveBytes) : 0;
     if (iova) {
-        domain.map(iova, pages, count, writable);  // the window's tables are all installed: it cannot fail
-        switch_smmu_publish_fresh(domain, asid, SWITCH_DCACHE_CLEAN);
+        if (domain.map(iova, pages, count, writable)) {
+            switch_smmu_publish_fresh(domain, asid, SWITCH_DCACHE_CLEAN);
+        } else {
+            (void)space.release(iova, static_cast<uint64_t>(count) * SWITCH_HW_PAGE_SIZE);
+            iova = 0;
+        }
     }
     IOLockUnlock(lock);
     return iova;
@@ -110,10 +124,16 @@ void TegraSMMUEngine::unmap(uint64_t iova, uint32_t count)
     if (!iova || !count)
         return;
     IOLockLock(lock);
-    domain.unmap(iova, count);
-    switch_smmu_publish_granules(domain, asid, SWITCH_DCACHE_CLEAN);
-    space.release(iova, static_cast<uint64_t>(count) * SWITCH_HW_PAGE_SIZE);
+    const bool released = space.release(iova, static_cast<uint64_t>(count) * SWITCH_HW_PAGE_SIZE);
+    if (released) {
+        domain.unmap(iova, count);
+        switch_smmu_publish_granules(domain, asid, SWITCH_DCACHE_CLEAN);
+    }
     IOLockUnlock(lock);
+    if (!released) {
+        IOLog("TegraSMMU: ASID %u unmap of %#llx (%u pages) rejected: not allocated\n", asid,
+              static_cast<unsigned long long>(iova), count);
+    }
 }
 
 void TegraSMMUEngine::usage(uint64_t *total, uint64_t *free) const

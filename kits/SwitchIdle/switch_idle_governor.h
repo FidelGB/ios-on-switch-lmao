@@ -39,7 +39,7 @@ static inline uint32_t switch_idle_choose(uint64_t predicted, uint64_t now, uint
     const uint64_t until = deadline - now;
     const uint64_t expect = until < predicted ? until : predicted;
     uint64_t need = SWITCH_IDLE_C7_RESIDENCY;
-    if (frame_at != 0 && now - frame_at < SWITCH_IDLE_FRAME_WINDOW) {
+    if (frame_at != 0 && (now <= frame_at || now - frame_at < SWITCH_IDLE_FRAME_WINDOW)) {
         need = SWITCH_IDLE_FRAME_RESIDENCY;
     }
     return expect >= need ? SWITCH_IDLE_C7 : SWITCH_IDLE_WFI;

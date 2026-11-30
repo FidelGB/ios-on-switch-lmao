@@ -156,35 +156,15 @@ bool native_legacy_prepare_scanout(void)
 #endif
         return false;
     }
-    // Yield to any in-flight diagnostic writer; never spin on a preempted
-    // holder or claim a frame that the console can still overwrite.
 #if DEVELOPMENT || DEBUG
-    const uint64_t began = probeNowUs();
+    native_legacy_prepare_attempts = 1;
 #endif
-    for (unsigned attempt = 0; attempt < 100; ++attempt) {
-#if DEVELOPMENT || DEBUG
-        native_legacy_prepare_attempts = attempt + 1;
-#endif
-        if (boot_progress_prepare_scanout()) {
-#if DEVELOPMENT || DEBUG
-            if (attempt) {
-                native_legacy_prepare_retried = native_legacy_prepare_retried + 1;
-                native_legacy_prepare_wait_us = native_legacy_prepare_wait_us + (probeNowUs() - began);
-                if (attempt + 1 > native_legacy_prepare_max_attempts)
-                    native_legacy_prepare_max_attempts = attempt + 1;
-            }
-#endif
-            return true;
-        }
-        IOSleep(1);
-    }
+    if (boot_progress_prepare_scanout())
+        return true;
 #if DEVELOPMENT || DEBUG
     native_legacy_prepare_failures = native_legacy_prepare_failures + 1;
-    native_legacy_prepare_wait_us = native_legacy_prepare_wait_us + (probeNowUs() - began);
     native_legacy_prepare_reason = 3;
 #endif
-    if (boot_progress_cancel_scanout)
-        boot_progress_cancel_scanout();
     return false;
 }
 
@@ -859,14 +839,17 @@ void native_legacy_display_late_probe(void)
 #endif
                 }
                 if (started) {
-                    // NOLINTNEXTLINE(clang-analyzer-osx.cocoa.RetainCount): the published nub keeps its ranges for good
                     activeLegacyDisplay = display;
                     activeGOPNub = nub;
 #if DEVELOPMENT || DEBUG
                     native_legacy_stage = 10;
 #endif
                     finishUnitScalePolicy(true);
+                    OSSafeReleaseNULL(ranges);
+                    OSSafeReleaseNULL(memory);
                     OSSafeReleaseNULL(displayTreeParent);
+                    OSSafeReleaseNULL(nub);
+                    OSSafeReleaseNULL(display);
                     if (switch_backlight_start())
                         IOLog("Switch: SwitchBacklight did not start\n");
 #if DEVELOPMENT || DEBUG

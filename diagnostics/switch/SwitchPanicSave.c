@@ -165,9 +165,10 @@ static const char *save_off_reason = "not armed";
 static uint32_t last_reset = 0xffffffffu, last_reset_status;
 static int pending, pending_damaged;
 /* The last boot's end when no panic tells it (SwitchResetCause.h): filed as reset-<UTC>.log by kern_exec.c. */
-static int thermal_sensor, thermal_millic, report_pending;
+static uint64_t thermal_packed;
+static int report_pending;
 static char report_text[512];
-static volatile uint32_t begun;
+static uint32_t begun;
 static int screen_taken;
 static unsigned panic_cpu;
 static uint64_t panic_at;
@@ -541,8 +542,12 @@ static void disarm_watchdog(void)
 
 void switch_panic_save_watchdog(unsigned seconds)
 {
-    disarm_watchdog();
-    arm_watchdog(seconds);
+    const boolean_t previous = ml_set_interrupts_enabled(FALSE);
+    if (!__atomic_load_n(&begun, __ATOMIC_ACQUIRE)) {
+        disarm_watchdog();
+        arm_watchdog(seconds);
+    }
+    (void)ml_set_interrupts_enabled(previous);
 }
 
 static uint64_t read_cntvct(void)
@@ -725,7 +730,7 @@ int switch_panic_begin(const char *format, va_list *args, unsigned long caller, 
 
 void switch_panic_halted(void)
 {
-    if (!begun || !screen_taken)
+    if (!__atomic_load_n(&begun, __ATOMIC_ACQUIRE) || !screen_taken)
         return;
     void (*const display)(const char *) = switch_display_panic_hook;
     if (display)
@@ -736,7 +741,7 @@ void switch_panic_halted(void)
 void switch_panic_logged(void)
 {
     static uint32_t once;
-    if (!begun || __atomic_exchange_n(&once, 1u, __ATOMIC_ACQ_REL))
+    if (!__atomic_load_n(&begun, __ATOMIC_ACQUIRE) || __atomic_exchange_n(&once, 1u, __ATOMIC_ACQ_REL))
         return;
     const volatile uint8_t *xnu = (const volatile uint8_t *)gPanicBase;
     if (save_on && region && xnu == region && record()->magic == RECORD_MAGIC && append_xnu_log(xnu, XNU_LOG_BYTES)) {
@@ -796,7 +801,7 @@ void switch_panic_save_early(const char *line, unsigned long caller, volatile ui
     pmc = pmc_page;
     car = (volatile uint32_t *)(uintptr_t)CAR_PA;
     save_on = 1;
-    begun = 1;
+    __atomic_store_n(&begun, 1u, __ATOMIC_RELEASE);
     screen_taken = fb != NULL;
     reboot_s = EARLY_REBOOT_S;
     snprintf(panic_line, sizeof(panic_line), "%s", line);
@@ -834,8 +839,8 @@ void switch_panic_save_early(const char *line, unsigned long caller, volatile ui
 
 void switch_panic_save_thermal(int sensor, int millic)
 {
-    thermal_sensor = sensor;
-    thermal_millic = millic;
+    const uint64_t packed = ((uint64_t)(uint32_t)sensor << 32) | (uint32_t)millic;
+    __atomic_store_n(&thermal_packed, packed, __ATOMIC_RELEASE);
 }
 
 /* One line for every boot, as an error when the last boot did not end by a shut down, a restart or a panic it saved;
@@ -843,7 +848,9 @@ void switch_panic_save_thermal(int sensor, int millic)
 static const char *reset_report(char *path, size_t path_bytes)
 {
     const enum switch_reset_cause cause = switch_reset_cause(last_reset_status);
-    const enum switch_thermal_sensor thermal = (enum switch_thermal_sensor)thermal_sensor;
+    const uint64_t packed = __atomic_load_n(&thermal_packed, __ATOMIC_ACQUIRE);
+    const enum switch_thermal_sensor thermal = (enum switch_thermal_sensor)(int)(uint32_t)(packed >> 32);
+    const int thermal_millic = (int)(uint32_t)packed;
     char thermal_text[96] = "";
     if (thermal != SWITCH_THERMAL_NONE) {
         snprintf(thermal_text, sizeof(thermal_text), "; thermal shutdown %s %d.%d C",

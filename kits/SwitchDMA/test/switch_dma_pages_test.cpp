@@ -147,3 +147,37 @@ TEST_F(SwitchDMAPages, LeavesNothingBehindOnFailure)
     EXPECT_EQ(buffer.memory, nullptr);
     switch_dma_pages_free(&buffer);
 }
+
+TEST_F(SwitchDMAPages, RefusesMidPageSegmentSplitAndOverflow)
+{
+    uint64_t pages[4] = {};
+    uint32_t count = 7;
+    IOMemoryDescriptor splitSamePage = descriptor({{0x80000000, 0x1800}, {0x80005000, 0x800}});
+    EXPECT_FALSE(switch_dma_page_list(&splitSamePage, 0, 0x1c00, pages, 4, &count));
+    EXPECT_EQ(count, 0u);
+
+    IOMemoryDescriptor splitAlignedSecond = descriptor({{0x80000000, 0x1800}, {0x80005800, 0x2000}});
+    EXPECT_FALSE(switch_dma_page_list(&splitAlignedSecond, 0, 0x2800, pages, 4, &count));
+    EXPECT_EQ(count, 0u);
+
+    IOMemoryDescriptor normal = descriptor({{0x80000000, 0x4000}});
+    EXPECT_FALSE(switch_dma_page_list(&normal, UINT64_MAX - 0x800, 0x1000, pages, 4, &count));
+    EXPECT_EQ(count, 0u);
+}
+
+TEST_F(SwitchDMAPages, ZerosAndCleansFullDescriptorCapacity)
+{
+    switch_dma_pages buffer = {};
+    ASSERT_TRUE(switch_dma_pages_alloc(&buffer, 0x1000, kIOMemoryKernelUserShared));
+    EXPECT_EQ(buffer.size, 0x1000u);
+    ASSERT_EQ(buffer.memory->getCapacity(), PAGE_SIZE);
+    for (size_t i = 0; i < buffer.memory->getCapacity(); ++i)
+        ASSERT_EQ(buffer.va[i], 0) << i;
+
+    const switch_dcache_event *events = nullptr;
+    const size_t count = switch_dcache_recorded(&events);
+    ASSERT_EQ(count, PAGE_SIZE / 64 + 1);
+    EXPECT_STREQ(events[0].op, "civac");
+    EXPECT_STREQ(events[count - 1].op, "dsb");
+    switch_dma_pages_free(&buffer);
+}

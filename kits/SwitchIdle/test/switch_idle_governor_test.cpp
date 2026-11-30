@@ -197,6 +197,15 @@ TEST(SwitchIdleGovernor, FramesStopAndTheGuardLiftsAfterTheWindow)
     EXPECT_EQ(switch_idle_choose(1000 * kMs, now, now + 40 * kMs, now - kMs), SWITCH_IDLE_C7);
 }
 
+TEST(SwitchIdleGovernor, AFrameStampAheadOfNowStillBlocksC7)
+{
+    const uint64_t now = 10'000 * kMs;
+    EXPECT_EQ(switch_idle_choose(1000 * kMs, now, now + 20 * kMs, now), SWITCH_IDLE_WFI);
+    EXPECT_EQ(switch_idle_choose(1000 * kMs, now, now + 20 * kMs, now + 10), SWITCH_IDLE_WFI);
+    EXPECT_EQ(switch_idle_choose(1000 * kMs, now, now + 20 * kMs, now + 500 * kMs), SWITCH_IDLE_WFI);
+    EXPECT_EQ(switch_idle_choose(1000 * kMs, now, now + 40 * kMs, now + 10), SWITCH_IDLE_C7);
+}
+
 TEST(SwitchIdleGovernor, TheWakeTimerLeadsTheDeadlineByTheLead)
 {
     for (const uint64_t lead : {SWITCH_IDLE_C7_WAKE_LATENCY, SWITCH_IDLE_C7_LEAD_MAX}) {

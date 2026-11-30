@@ -24,6 +24,8 @@ inline void switch_test_may_block(const char *what)
         switch_test_under_spinlock.emplace_back(what);
 }
 
+using IOInterruptState = bool;
+
 struct IOSimpleLock {
     bool held;
 };
@@ -52,6 +54,20 @@ inline void IOSimpleLockLock(IOSimpleLock *lock)
 }
 
 inline void IOSimpleLockUnlock(IOSimpleLock *lock)
+{
+    lock->held = false;
+    --switch_test_spinlocks_held;
+}
+
+inline IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *lock)
+{
+    switch_test_may_block("IOSimpleLockLockDisableInterrupt");
+    lock->held = true;
+    ++switch_test_spinlocks_held;
+    return true;
+}
+
+inline void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *lock, IOInterruptState)
 {
     lock->held = false;
     --switch_test_spinlocks_held;

@@ -107,6 +107,38 @@ TEST_F(FalconInterrupt, AnErrorPendingThroughACancellationThatTheFilterNeverTook
     ASSERT_TRUE(nub->fire());
     EXPECT_NO_THROW(line.lostCheckEnd()) << "taken while the check ran";
 }
+
+TEST_F(FalconInterrupt, OffDrainsPendingDeferredCallBeforeNextPowerCycle)
+{
+    line.on();
+    raise();
+    ASSERT_TRUE(nub->firePrimary());
+    EXPECT_TRUE(gFailed.empty());
+    ASSERT_FALSE(switch_test_calls().empty());
+    const uint32_t cancelWaitsBefore = switch_test_calls().back()->cancelWaits;
+    line.off();
+    EXPECT_EQ(switch_test_calls().back()->cancelWaits, cancelWaitsBefore + 1);
+    EXPECT_FALSE(switch_test_drain_calls());
+    EXPECT_TRUE(gFailed.empty());
+    line.on();
+    EXPECT_FALSE(switch_test_drain_calls());
+    EXPECT_TRUE(gFailed.empty());
+}
+
+TEST_F(FalconInterrupt, StopUnregistersInterruptAndFreesThreadCall)
+{
+    line.on();
+    raise();
+    ASSERT_TRUE(nub->firePrimary());
+    const size_t callsBefore = switch_test_calls().size();
+    line.stop();
+    EXPECT_FALSE(nub->enabled);
+    EXPECT_EQ(nub->handler, nullptr);
+    EXPECT_EQ(switch_test_calls().size(), callsBefore - 1);
+    EXPECT_FALSE(switch_test_drain_calls());
+    EXPECT_TRUE(gFailed.empty());
+    ASSERT_TRUE(line.start("TegraTest", 40, gEngine, failed));
+}
 }  // namespace
 
 extern "C" {

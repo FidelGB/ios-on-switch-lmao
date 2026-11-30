@@ -89,6 +89,7 @@ inline void IOLockUnlock(IOLock *l) __attribute__((no_thread_safety_analysis))
 }
 
 inline int gScratchLive;
+inline int gScratchDoubleComplete;
 
 class IOBufferMemoryDescriptor {
 public:
@@ -96,6 +97,11 @@ public:
     int tag = 0;
     IOOptionBits purgeable = 0;
     bool prepared = false;
+    bool volatileWhilePrepared = false;
+    bool preparedWhileVolatile = false;
+    bool failSetPurgeable = false;
+    bool failPrepare = false;
+    uint64_t physBase = 0x100000000ULL;
 
     // A purgeable object is its making thread's task's from the start (vm_user.c mach_make_memory_entry_internal)
     static IOBufferMemoryDescriptor *inTaskWithOptions(task_t, IOOptionBits options, vm_size_t, vm_offset_t)
@@ -123,6 +129,10 @@ public:
 
     IOReturn setPurgeable(IOOptionBits state, IOOptionBits *old)
     {
+        if (state == kIOMemoryPurgeableVolatile && prepared)
+            volatileWhilePrepared = true;
+        if (failSetPurgeable)
+            return kIOReturnNotPermitted;
         *old = purgeable;
         purgeable = state;
         return kIOReturnSuccess;
@@ -130,19 +140,25 @@ public:
 
     IOReturn prepare()
     {
+        if (purgeable == kIOMemoryPurgeableVolatile)
+            preparedWhileVolatile = true;
+        if (failPrepare)
+            return kIOReturnNotPermitted;
         prepared = true;
         return kIOReturnSuccess;
     }
 
     IOReturn complete()
     {
+        if (!prepared)
+            ++gScratchDoubleComplete;
         prepared = false;
         return kIOReturnSuccess;
     }
 
     addr64_t getPhysicalSegment(uint64_t offset, IOByteCount *, IOOptionBits)
     {
-        return 0x100000000ULL + offset;
+        return physBase + offset;
     }
 
     void release()
