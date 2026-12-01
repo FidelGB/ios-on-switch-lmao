@@ -36,7 +36,7 @@ constexpr uint32_t kNetBitEn0Events = 1u << 0;
 constexpr uint32_t kNetBitAddrSync = 1u << 1;
 constexpr uint32_t kNetBitAwdlNet = 1u << 2;
 constexpr uint32_t kNetBitEn0Rx = 1u << 3;
-constexpr uint32_t kNetBitEn0TxStart = 1u << 4;
+constexpr uint32_t kNetBitCachedScan = 1u << 4;
 constexpr uint32_t kNetBitEn0Iouc = 1u << 5;
 
 struct NetLoopState {
@@ -45,6 +45,7 @@ struct NetLoopState {
     IOCommandGate *gate;
     SwitchWorkSignal *signal;
     IOTimerEventSource *cachedScanTimer;
+    uint32_t cachedScanDelayMs;
     IOLock *en0IoucLock;
     uint8_t *en0IoucBuf;
     volatile uint32_t en0IoucState[2];
@@ -87,47 +88,15 @@ void destroyNetLoopState(NetLoopState *s)
     IOFree(s, sizeof(*s));
 }
 
-struct En0PassthroughArgs {
-    bool set;
-    int32_t type;
-    int32_t val;
-    void *buf;
-    uint32_t len;
-    uint32_t capacity;
-    int err;
-};
-
-IOReturn en0PassthroughGated(OSObject *, void *a0, void *, void *, void *)
-{
-    auto *p = static_cast<En0PassthroughArgs *>(a0);
-    p->err = swlan::net::apple80211_iouc(p->set, p->type, &p->val, p->buf, &p->len, p->capacity);
-    return kIOReturnSuccess;
-}
-
 int en0PassthroughGet(void *, int32_t type, int32_t *val, void *out, uint32_t *len, uint32_t capacity)
 {
-    IOCommandGate *gate = swlan::net::net_gate();
-    if (!gate)
-        return ENXIO;
-    En0PassthroughArgs args = {false, type, val ? *val : 0, out, 0, capacity, ENXIO};
-    gate->runAction(en0PassthroughGated, &args);
-    if (val)
-        *val = args.val;
-    if (len)
-        *len = args.len;
-    return args.err;
+    return swlan::net::apple80211_iouc(false, type, val, out, len, capacity);
 }
 
 int en0PassthroughSet(void *, int32_t type, int32_t *val, void *data, uint32_t len)
 {
-    IOCommandGate *gate = swlan::net::net_gate();
-    if (!gate)
-        return ENXIO;
-    En0PassthroughArgs args = {true, type, val ? *val : 0, data, len, len, ENXIO};
-    gate->runAction(en0PassthroughGated, &args);
-    if (val)
-        *val = args.val;
-    return args.err;
+    uint32_t written = len;
+    return swlan::net::apple80211_iouc(true, type, val, data, &written, len);
 }
 
 SwitchIO80211EventHub gEn0Hub = {nullptr, en0PassthroughGet, en0PassthroughSet, nullptr, nullptr, "en0"};
@@ -161,8 +130,8 @@ void onNetSignal(void *ctx, uint32_t bits)
         swlan::net::drain_en0_events();
     if (bits & kNetBitEn0Iouc)
         drainEn0IoucEvents(s);
-    if (bits & kNetBitEn0TxStart)
-        swlan::net::drain_en0_tx_start();
+    if (bits & kNetBitCachedScan)
+        s->cachedScanTimer->setTimeoutMS(__atomic_load_n(&s->cachedScanDelayMs, __ATOMIC_ACQUIRE));
     if (bits & kNetBitAddrSync)
         switch_wlan_addr_monitor_sync();
     if (bits & kNetBitAwdlNet) {
@@ -687,12 +656,6 @@ bool signal_en0_rx()
     return true;
 }
 
-void signal_en0_tx_start()
-{
-    if (NetLoopState *s = __atomic_load_n(&gNetState, __ATOMIC_ACQUIRE))
-        s->signal->trigger(kNetBitEn0TxStart);
-}
-
 void signal_addr_sync()
 {
     if (NetLoopState *s = __atomic_load_n(&gNetState, __ATOMIC_ACQUIRE))
@@ -701,8 +664,10 @@ void signal_addr_sync()
 
 void schedule_cached_scan(uint32_t delay_ms)
 {
-    if (NetLoopState *s = __atomic_load_n(&gNetState, __ATOMIC_ACQUIRE))
-        s->cachedScanTimer->setTimeoutMS(delay_ms);
+    if (NetLoopState *s = __atomic_load_n(&gNetState, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&s->cachedScanDelayMs, delay_ms, __ATOMIC_RELEASE);
+        s->signal->trigger(kNetBitCachedScan);
+    }
 }
 
 void post_en0_iouc_event(uint32_t code, const char *ifname, const void *payload, uint32_t length)

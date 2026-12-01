@@ -206,4 +206,32 @@ TEST(SwitchWlanSource, ReleaseStripsDiagnosticIoctlsAndIdleStatsWakeups)
     EXPECT_THAT(logLink, HasSubstr("WLC_GET_RATE"));
 }
 
+TEST(SwitchWlanSource, En0TxStartAndPassthroughStayOffNetGate)
+{
+    const std::string net = SourceText("../SwitchWLANNet.cpp");
+    const std::string txReady = functionBody(net, "void on_tx_ready()");
+    ASSERT_FALSE(txReady.empty());
+    EXPECT_THAT(txReady, HasSubstr("ifnet_start(ifp);"));
+    EXPECT_THAT(txReady, Not(HasSubstr("signal_en0_tx_start(")));
+
+    const std::string output = functionBody(net, "IOReturn swlan::net::output(");
+    ASSERT_FALSE(output.empty());
+    EXPECT_THAT(output, HasSubstr("ifnet_start(ifp);"));
+    EXPECT_THAT(output, Not(HasSubstr("signal_en0_tx_start(")));
+
+    const std::string uc = SourceText("../SwitchWLANUserClient.cpp");
+    const std::string getFn = functionBody(uc, "int en0PassthroughGet(");
+    const std::string setFn = functionBody(uc, "int en0PassthroughSet(");
+    const std::string scanFn = functionBody(uc, "void schedule_cached_scan(");
+    ASSERT_FALSE(getFn.empty());
+    ASSERT_FALSE(setFn.empty());
+    ASSERT_FALSE(scanFn.empty());
+    EXPECT_THAT(getFn, Not(HasSubstr("runAction(")));
+    EXPECT_THAT(getFn, Not(HasSubstr("net_gate()")));
+    EXPECT_THAT(setFn, Not(HasSubstr("runAction(")));
+    EXPECT_THAT(setFn, Not(HasSubstr("net_gate()")));
+    EXPECT_THAT(scanFn, Not(HasSubstr("setTimeoutMS(")));
+    EXPECT_THAT(scanFn, HasSubstr("kNetBitCachedScan"));
+}
+
 }  // namespace

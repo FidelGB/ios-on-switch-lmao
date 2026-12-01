@@ -290,16 +290,18 @@ TEST(SwitchWLANAwdlInputDriver, WorkloopGateInversionsLifecycleAndBoundsAreFixed
     EXPECT_FALSE(dequeue.has("ifnet_dequeue("));
 
     const auto ready = switch_ios::test::Block(source, "void updateFullmacDataReady()");
-    EXPECT_TRUE(ready.has("scheduleTxStart();"));
-    EXPECT_FALSE(ready.has("ifnet_start("));
+    EXPECT_TRUE(ready.has("ifnet_start(gIf);"));
+    EXPECT_FALSE(ready.has("scheduleTxStart("));
 
     const auto txReady = switch_ios::test::Block(source, "void onAwdlTxReady(");
-    EXPECT_TRUE(txReady.has("scheduleTxStart();"));
-    EXPECT_FALSE(txReady.has("ifnet_start("));
+    EXPECT_TRUE(txReady.has("ifnet_start(gIf);"));
+    EXPECT_FALSE(txReady.has("scheduleTxStart("));
 
     const auto netWork = switch_ios::test::Block(source, "void awdlNetWork(");
     EXPECT_FALSE(netWork.has("createInterface()"));
     EXPECT_FALSE(netWork.has("createDownInterface()"));
+    EXPECT_FALSE(netWork.has("radioLocked("));
+    EXPECT_FALSE(netWork.has("ifnet_start("));
     EXPECT_TRUE(netWork.has("taken < kAwdlNetEventBatch"));
     EXPECT_TRUE(netWork.has("if (taken == kAwdlNetEventBatch) swlan::net::signal_awdl_net();"));
 

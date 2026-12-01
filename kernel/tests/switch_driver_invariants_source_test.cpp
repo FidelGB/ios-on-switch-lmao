@@ -233,6 +233,11 @@ TEST(SwitchDriverInvariants, SwitchWlanWave5ContractsHold)
     EXPECT_THAT(Body(uc, "void SwitchIO80211UserClient::stop(IOService *provider)"),
                 HasSubstr("IOUserClient::stop(provider);"));
     EXPECT_THAT(Body(uc, "IOReturn SwitchIO80211UserClient::externalMethod("), HasSubstr("isInactive()"));
+    EXPECT_THAT(Body(uc, "int en0PassthroughGet("), Not(HasSubstr("runAction(")));
+    EXPECT_THAT(Body(uc, "int en0PassthroughSet("), Not(HasSubstr("runAction(")));
+
+    const std::string net = stripComments(SourceText("../../drivers/SwitchWLAN/SwitchWLANNet.cpp"));
+    EXPECT_THAT(Body(net, "void on_tx_ready()"), HasSubstr("ifnet_start(ifp);"));
 
     const std::string a80211 = stripComments(SourceText("../../drivers/SwitchWLAN/SwitchWLANApple80211.cpp"));
     EXPECT_THAT(a80211, Not(HasSubstr("gScratch")));
@@ -240,6 +245,8 @@ TEST(SwitchDriverInvariants, SwitchWlanWave5ContractsHold)
     const std::string awdl = stripComments(SourceText("../../drivers/SwitchWLAN/SwitchWLANAwdl.cpp"));
     EXPECT_THAT(awdl, HasSubstr("THREAD_CALL_OPTIONS_ONCE"));
     EXPECT_THAT(Body(awdl, "bool hostDeliverLoan("), Not(HasSubstr("ifnet_input(")));
+    EXPECT_THAT(Body(awdl, "void onAwdlTxReady("), HasSubstr("ifnet_start(gIf);"));
+    EXPECT_THAT(Body(awdl, "void awdlNetWork("), Not(HasSubstr("radioLocked(")));
 
     const std::string addrMon = stripComments(SourceText("../../drivers/SwitchWLAN/SwitchWLANAddrMonitor.c"));
     EXPECT_THAT(addrMon, Not(HasSubstr("printf(")));

@@ -109,7 +109,7 @@ uint8_t *gEventStageBuf;
 volatile uint32_t gEventStageState[2];
 a80211_ring gEventStage;
 SwitchIO80211UserClient *gReplayClient;
-uint32_t gCreatePending, gDownCreatePending, gPeerWorkPending, gDrainPending, gTxStartPending;
+uint32_t gCreatePending, gDownCreatePending, gPeerWorkPending, gDrainPending;
 thread_call_t gIfWorkerCall;
 
 constexpr uint32_t kAwdlInputQueueCap = 512u;
@@ -201,12 +201,6 @@ void scheduleDrainIfNeeded()
         __atomic_store_n(&gDrainPending, 1u, __ATOMIC_RELEASE);
         swlan::net::signal_awdl_net();
     }
-}
-
-void scheduleTxStart()
-{
-    __atomic_store_n(&gTxStartPending, 1u, __ATOMIC_RELEASE);
-    swlan::net::signal_awdl_net();
 }
 
 void markAwdlTxPurge(ifnet_t ifp)
@@ -411,7 +405,7 @@ void updateFullmacDataReady()
         ((gFacade.enabled && !gAddressChanging) || gRxStarted || (gCore && awdl_core_running(gCore)));
     swlan_awdl_set_active(radioActive ? 1 : 0);
     if (gIf && ((ready && !prevReady) || (!enabled && prevEnabled)))
-        scheduleTxStart();
+        ifnet_start(gIf);
 }
 
 void stopSoftRx()
@@ -1336,8 +1330,10 @@ bool hostDeliverLoan(void *, uint8_t *base, uint32_t offset, size_t length, size
 
 void onAwdlTxReady(void *)
 {
-    if (__atomic_load_n(&gFullmacDataReady, __ATOMIC_ACQUIRE) && __atomic_load_n(&gIf, __ATOMIC_ACQUIRE))
-        scheduleTxStart();
+    // Called under radioLocked (SwitchWLAN::gate_), which serializes gIf teardown before ifnet_detach; ifnet_start
+    // only takes the leaf if_start_lock spin-mutex and wakes ifnet_start_awdl0 (IFEF_TXSTART never re-enters).
+    if (gIf && __atomic_load_n(&gFullmacDataReady, __ATOMIC_ACQUIRE))
+        ifnet_start(gIf);
 }
 
 void radioEvent(void *, const struct swlan_awdl_event *e)
@@ -1662,7 +1658,7 @@ void ifStart(ifnet_t ifp)
                     ++purged;
                 }
                 if (purged == kAwdlTxBatch * kAwdlTxMaxBatches)
-                    scheduleTxStart();
+                    ifnet_start(ifp);
             }
             return;
         }
@@ -1693,7 +1689,7 @@ void ifStart(ifnet_t ifp)
             if (queueEmpty)
                 break;
             if (batch + 1u == kAwdlTxMaxBatches)
-                scheduleTxStart();
+                ifnet_start(ifp);
         }
         return;
     }
@@ -1725,7 +1721,7 @@ void ifStart(ifnet_t ifp)
         ++sentCount;
     }
     if (sentCount == kAwdlSoftTxLimit)
-        scheduleTxStart();
+        ifnet_start(ifp);
 }
 
 int awdlRequest(ifnet_t ifp, bool set, apple80211req &rq)
@@ -2261,17 +2257,6 @@ void awdlNetWork(void *)
         deferredPeerWork();
     if (__atomic_exchange_n(&gDrainPending, 0u, __ATOMIC_ACQ_REL))
         drain();
-    if (__atomic_exchange_n(&gTxStartPending, 0u, __ATOMIC_ACQ_REL)) {
-        ifnet_t ifp = nullptr;
-        radioLocked([&] {
-            if (gIf && !ifnet_reference(gIf))
-                ifp = gIf;
-        });
-        if (ifp) {
-            ifnet_start(ifp);
-            ifnet_release(ifp);
-        }
-    }
 }
 
 void scheduleDownInterface()

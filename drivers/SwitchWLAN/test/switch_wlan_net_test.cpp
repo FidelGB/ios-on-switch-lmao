@@ -55,10 +55,6 @@ bool gDeferEn0Events;
 unsigned gEn0EventSignals;
 bool gInDrainEvents;
 bool gEventSignalPending;
-bool gDeferEn0TxStart;
-unsigned gEn0TxStartSignals;
-bool gInDrainTxStart;
-bool gTxStartSignalPending;
 
 std::vector<uint8_t> frame(uint32_t serial, size_t length)
 {
@@ -142,10 +138,6 @@ void reset()
     gEn0EventSignals = 0;
     gInDrainEvents = false;
     gEventSignalPending = false;
-    gDeferEn0TxStart = false;
-    gEn0TxStartSignals = 0;
-    gInDrainTxStart = false;
-    gTxStartSignalPending = false;
     gInterface.attached = true;
     gInterface.outputHalted = true;
     gInterface.flushes = 0;
@@ -347,22 +339,6 @@ bool swlan::net::signal_en0_rx()
     }
     gInDrainRx = false;
     return true;
-}
-
-void swlan::net::signal_en0_tx_start()
-{
-    ++gEn0TxStartSignals;
-    if (gDeferEn0TxStart)
-        return;
-    gTxStartSignalPending = true;
-    if (gInDrainTxStart)
-        return;
-    gInDrainTxStart = true;
-    while (gTxStartSignalPending) {
-        gTxStartSignalPending = false;
-        swlan::net::drain_en0_tx_start();
-    }
-    gInDrainTxStart = false;
 }
 
 void swlan::net::signal_addr_sync()
@@ -958,15 +934,10 @@ TEST_F(NetTest, DeferredRxRingCapsBackpressureAndYieldsPerBatch)
     EXPECT_EQ(gMbufLive, 0u);
 }
 
-TEST_F(NetTest, TxReadyDefersIfnetStartToNetLoop)
+TEST_F(NetTest, TxReadyWakesIfnetStartDirectly)
 {
-    gDeferEn0TxStart = true;
     const unsigned startsBefore = gInterface.ifp.starts;
     gEvents->tx_ready();
-    EXPECT_EQ(gEn0TxStartSignals, 1u);
-    EXPECT_EQ(gInterface.ifp.starts, startsBefore);
-
-    swlan::net::drain_en0_tx_start();
     EXPECT_EQ(gInterface.ifp.starts, startsBefore + 1u);
 }
 
@@ -1012,12 +983,12 @@ TEST_F(NetTest, OutputBoundsBatchesPerCallAndReschedulesTxStart)
     for (uint32_t i = 0; i < kFrames; ++i)
         gInterface.output.push_back(packet(frame(i, 128)));
     gFree = 1024;
-    gDeferEn0TxStart = true;
+    const unsigned startsBefore = gInterface.ifp.starts;
 
     const IOReturn first = swlan::net::output(&gInterface);
     EXPECT_EQ(first, kIOReturnSuccess);
     EXPECT_EQ(gSent.size(), 256u);
-    EXPECT_EQ(gEn0TxStartSignals, 1u);
+    EXPECT_EQ(gInterface.ifp.starts, startsBefore + 1u);
 
     const IOReturn second = swlan::net::output(&gInterface);
     EXPECT_EQ(second, kIOReturnNoFrames);

@@ -321,11 +321,11 @@ void on_rx_flush()
     (void)swlan::net::signal_en0_rx();
 }
 
-// Work loop: the radio has room again (or the station is up): wake gNetLoop to restart en0's start thread.
+// ifnet_start only takes the leaf if_start_lock spin-mutex and wakes ifnet_start_en0 (IFEF_TXSTART never re-enters).
 void on_tx_ready()
 {
-    if (swlan::net::ifnet())
-        swlan::net::signal_en0_tx_start();
+    if (ifnet_t ifp = swlan::net::ifnet())
+        ifnet_start(ifp);
 }
 
 void on_radio_scan_done()
@@ -496,7 +496,8 @@ IOReturn swlan::net::output(IOEthernetInterface *interface)
     }
     if (!switch_wlan_tx_room())
         return kIOReturnNoResources;
-    signal_en0_tx_start();
+    if (ifnet_t ifp = ifnet())
+        ifnet_start(ifp);
     return kIOReturnSuccess;
 }
 
@@ -588,12 +589,6 @@ void swlan::net::drain_en0_rx()
     }
     if (__atomic_load_n(&gRxRingHead, __ATOMIC_ACQUIRE) != tail)
         (void)signal_en0_rx();
-}
-
-void swlan::net::drain_en0_tx_start()
-{
-    if (ifnet_t ifp = ifnet())
-        ifnet_start(ifp);
 }
 
 void swlan::net::set_link(bool up)
