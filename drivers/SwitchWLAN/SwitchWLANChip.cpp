@@ -567,15 +567,31 @@ extern "C" int switch_wlan_mac(uint8_t wifi[6], uint8_t bt[6])
     constexpr vm_offset_t kCarPA = 0x60006000, kFusePA = 0x7000F800;
     constexpr uint32_t kClkEnbH = 0x014, kMiscClkEnb = 0x048, kHFuse = 1u << 7, kFuseVisible = 1u << 28;
     constexpr uint32_t kFuseLot0 = 0x208;
-    if (!gCar)
-        gCar = switch_mmio_map(kCarPA, 0x4000);
-    if (!gFuse)
-        gFuse = switch_mmio_map(kFusePA, 0x4000);
-    if (!gCar || !gFuse)
+    volatile uint8_t *car = __atomic_load_n(&gCar, __ATOMIC_ACQUIRE);
+    if (!car) {
+        volatile uint8_t *mapped = switch_mmio_map(kCarPA, 0x4000);
+        if (mapped) {
+            volatile uint8_t *expected = nullptr;
+            car = __atomic_compare_exchange_n(&gCar, &expected, mapped, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)
+                      ? mapped
+                      : expected;
+        }
+    }
+    volatile uint8_t *fuse = __atomic_load_n(&gFuse, __ATOMIC_ACQUIRE);
+    if (!fuse) {
+        volatile uint8_t *mapped = switch_mmio_map(kFusePA, 0x4000);
+        if (mapped) {
+            volatile uint8_t *expected = nullptr;
+            fuse = __atomic_compare_exchange_n(&gFuse, &expected, mapped, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)
+                       ? mapped
+                       : expected;
+        }
+    }
+    if (!car || !fuse)
         return -1;
-    if (!(switch_mmio_read32(gCar, kClkEnbH) & kHFuse) || !(switch_mmio_read32(gCar, kMiscClkEnb) & kFuseVisible))
+    if (!(switch_mmio_read32(car, kClkEnbH) & kHFuse) || !(switch_mmio_read32(car, kMiscClkEnb) & kFuseVisible))
         return -1;
-    const uint32_t lot0 = switch_mmio_read32(gFuse, kFuseLot0);
+    const uint32_t lot0 = switch_mmio_read32(fuse, kFuseLot0);
     if (!lot0)
         return -1;
     const uint8_t prefix[5] = {0x98, 0xB6, 0xE9, static_cast<uint8_t>(lot0 >> 16), static_cast<uint8_t>(lot0 >> 8)};

@@ -17,6 +17,7 @@ void bt_hci_tx_init(switch_bt_tx_queue *q, uint8_t *data, uint32_t capacity);
 void bt_hci_tx_reset(switch_bt_tx_queue *q);
 uint32_t bt_hci_tx_used(const switch_bt_tx_queue *q);
 bool bt_hci_tx_empty(const switch_bt_tx_queue *q);
+bool bt_hci_tx_can_push(const switch_bt_tx_queue *q, size_t bytes, uint32_t items);
 bool bt_hci_tx_push(switch_bt_tx_queue *q, const uint8_t *bytes, size_t length, bool is_cmd, uint16_t opcode);
 const switch_bt_tx_item *bt_hci_tx_peek(const switch_bt_tx_queue *q);
 void bt_hci_tx_copy_head(const switch_bt_tx_queue *q, uint8_t *dst);

@@ -466,17 +466,22 @@ bool TegraPcie::uphy(char *why, size_t whyLength)
     p.modify(UPHY_PLL_P0_CTL2, kCtl2CalOvrd, 0);
     p.modify(UPHY_PLL_P0_CTL8, kCtl8RcalOvrd, 0);
     IODelay(20);
+    // USB's lane and controllers read-modify-write these two registers too (SwitchPadctl.h); release across delays.
     {
-        // USB's lane and controllers read-modify-write these two registers too (SwitchPadctl.h).
         const SwitchPadctlLocked locked;
         // Lane 0 to pcie-x1 and out of IDDQ; the other lanes' functions stay as the loader set them (XUSB's).
         p.modify(PADCTL_USB3_PAD_MUX, kLane0FunctionMask, kLane0IddqDisable);
-        IODelay(1);  // Tegra X1 TRM 22.8.4 step 8: "Wait 1 μs" before the AUX clamp release
-        // AUX mux clamps off in Linux's order (aux_mux_lp0_clamp disable): CLAMP_EN, CLAMP_EN_EARLY, VCORE_DOWN.
-        for (const uint32_t bit : kAuxMuxLp0) {
+        (void)p.r32(PADCTL_USB3_PAD_MUX);
+    }
+    IODelay(1);  // Tegra X1 TRM 22.8.4 step 8: "Wait 1 μs" before the AUX clamp release
+    // AUX mux clamps off in Linux's order (aux_mux_lp0_clamp disable): CLAMP_EN, CLAMP_EN_EARLY, VCORE_DOWN.
+    for (const uint32_t bit : kAuxMuxLp0) {
+        {
+            const SwitchPadctlLocked locked;
             p.modify(PADCTL_ELPG_PROGRAM1, bit, 0);
-            IODelay(200);
+            (void)p.r32(PADCTL_ELPG_PROGRAM1);
         }
+        IODelay(200);
     }
     switch_uphy_announce(true);
     return true;

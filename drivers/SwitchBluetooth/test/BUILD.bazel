@@ -112,6 +112,10 @@ host_test(
         "//drivers/SwitchBluetooth:BlueTool/BlueTool.entitlements",
         "//drivers/SwitchBluetooth:BlueTool/BlueTool27.entitlements",
         "//drivers/SwitchBluetooth:SwitchBluetooth.cpp",
+        "//drivers/SwitchBluetooth:SwitchBluetoothHci.h",
+        "//drivers/SwitchBluetooth:SwitchBluetoothLinks.h",
+        "//drivers/SwitchBluetooth:SwitchBluetoothWorkSignal.cpp",
+        "//drivers/SwitchBluetooth:SwitchBluetoothWorkSignal.h",
     ],
 )
 

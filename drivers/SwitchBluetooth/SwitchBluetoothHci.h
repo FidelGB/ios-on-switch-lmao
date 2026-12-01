@@ -70,6 +70,17 @@ SWITCH_BT_HCI_FN bool switch_bt_tx_queue_empty(const switch_bt_tx_queue *q)
     return q->item_head == q->item_tail;
 }
 
+SWITCH_BT_HCI_FN bool switch_bt_tx_queue_can_push(const switch_bt_tx_queue *q, size_t bytes, uint32_t items)
+{
+    if (!q->data || !q->capacity)
+        return false;
+    if (SWITCH_BT_TX_ITEMS - (q->item_head - q->item_tail) < items)
+        return false;
+    if (q->capacity - (q->byte_head - q->byte_tail) < bytes)
+        return false;
+    return true;
+}
+
 SWITCH_BT_HCI_FN bool switch_bt_tx_queue_push(switch_bt_tx_queue *q, const uint8_t *bytes, size_t length, bool is_cmd,
                                               uint16_t opcode)
 {
@@ -236,9 +247,8 @@ SWITCH_BT_HCI_FN bool switch_bt_hci_seq_start_apcf(switch_bt_hci_seq *s, switch_
     memset(immediate, 0, sizeof(*immediate));
     if (s->apcf_pending)
         return false;
-    switch_le_command cmds[SWITCH_LE_MAX_COMMANDS];
-    const unsigned n = switch_le_filter_program(f, cmds, SWITCH_LE_MAX_COMMANDS);
-    if (switch_le_program_same(cmds, n, f->programmed, f->programmedCount)) {
+    const unsigned n = switch_le_filter_program(f, s->apcf_cmds, SWITCH_LE_MAX_COMMANDS);
+    if (switch_le_program_same(s->apcf_cmds, n, f->programmed, f->programmedCount)) {
         immediate->send_answer = true;
         immediate->answer_opcode = reply_opcode;
         immediate->answer_status = 0;
@@ -246,7 +256,6 @@ SWITCH_BT_HCI_FN bool switch_bt_hci_seq_start_apcf(switch_bt_hci_seq *s, switch_
         return true;
     }
     f->programmedCount = 0;
-    memcpy(s->apcf_cmds, cmds, n * sizeof(cmds[0]));
     s->apcf_pending = true;
     s->apcf_disabling = false;
     s->apcf_reply_opcode = reply_opcode;

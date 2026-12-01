@@ -8,6 +8,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
 #include <kern/clock.h>
+#include <kern/thread_call.h>
 #include <os/log.h>
 #include <stdint.h>
 #include "../SwitchBluetooth/SwitchCoex.h"
@@ -44,9 +45,10 @@ constexpr uint32_t kScanTimeoutMs = 15000;
 constexpr uint32_t kJoinTimeoutMs = 20000;
 constexpr uint32_t kRecheckMs = 50;
 constexpr uint32_t kWatchdogMs = 1000;
+constexpr uint32_t kActiveWatchdogMs = 5000;
+constexpr uint32_t kIdleWatchdogMs = 30000;
 constexpr uint32_t kFlowWaitMs = 1000;
 constexpr uint32_t kStatsMs = 5000;
-constexpr uint32_t kIdleTickMs = 5000;
 constexpr uint32_t kRetryFirstMs = 2000;
 constexpr uint32_t kRetryMaxMs = 60000;
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
@@ -246,6 +248,30 @@ public:
         uint32_t activeSessId = 0;
     };
 
+    struct ArpApplyState {
+        uint32_t ips[SWLAN_ARP_HOSTIP_MAX] = {};
+        unsigned count = 0;
+        unsigned index = 0;
+        uint32_t gen = 0;
+    };
+
+    struct SleepIoctlScope {
+        SwitchWLAN *self;
+
+        explicit SleepIoctlScope(SwitchWLAN *s) : self(s)
+        {
+            ++self->sleepIoctlDepth_;
+        }
+
+        ~SleepIoctlScope()
+        {
+            --self->sleepIoctlDepth_;
+        }
+
+        SleepIoctlScope(const SleepIoctlScope &) = delete;
+        SleepIoctlScope &operator=(const SleepIoctlScope &) = delete;
+    };
+
     struct TelemetryCache {
         swlan_sta sta = {};
         uint32_t pmDurMs = 0;
@@ -256,6 +282,8 @@ public:
     };
 
     bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    void free() override;
 
     bool systemSleep();
     void systemWake();
@@ -370,6 +398,7 @@ public:
     static void onA3ExpiryTimer(OSObject *owner, IOTimerEventSource *sender);
     static void onAwdlTimer(OSObject *owner, IOTimerEventSource *sender);
     static void onCoalesceTimer(OSObject *owner, IOTimerEventSource *sender);
+    static void onBootPublish(thread_call_param_t owner, thread_call_param_t);
     static void msiAckThunk(void *context);
 
     static void onEvent(void *context, const swlan::Event &event);
@@ -389,10 +418,14 @@ public:
     void startRadioInit();
     void finishRadioInit();
     void finishBootSuccess();
+    void cancelAllTimersLocked();
+    void detachEventSources();
+    void releaseResources();
     void disableMsi();
     void attachInterrupt();
     void serviceInterrupt(bool fromMsi);
     void exitCoalesceLocked(bool rearm);
+    uint32_t watchdogIntervalMs(bool hadTraffic) const;
     void armWatchdog();
     void watchdog();
     void lost(const char *why);
@@ -403,7 +436,10 @@ public:
     void syncTxAccept()
     {
         __atomic_store_n(&txAcceptAtomic_,
-                         (recovery_.canSubmit(up_, gone_, halted_) && status_.state == SWLAN_STA_UP) ? 1u : 0u,
+                         (sleepPhase_ == SleepPhase::kAwake && !__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE) &&
+                          recovery_.canSubmit(up_, gone_, halted_) && status_.state == SWLAN_STA_UP)
+                             ? 1u
+                             : 0u,
                          __ATOMIC_RELEASE);
     }
 
@@ -471,15 +507,20 @@ public:
     void bcnLiInitAsync();
     void setEventMaskAsync(bool awdl, IoctlDoneFn done = nullptr, void *ctx = nullptr);
     void setMpcAsync(bool enabled);
+#if DEVELOPMENT || DEBUG
     void coexBringUpAsync();
+#endif
     void coexConfigureAsync();
     void coexModeAsync();
     void coexProfileAsync(unsigned links, uint32_t freqMhz);
     void coexJoinedAsync();
     void coexApplyAsync();
     void logLinkAsync();
+    void armStatsTimerLocked();
+    void cancelStatsTimerLocked();
     void startStatsTick();
-    void startSleepFsm();
+    void startSleepFsm(const swlan_keepalive_frame *kaFrames, unsigned kaFrameCount, const swlan_tcp_keepalive *tcpKa,
+                       unsigned tcpKaCount, const uint8_t srcMac[6]);
     void wowPatternsClearAsync();
     void armWowStepTcpka();
     void armWowFinalize();
@@ -507,6 +548,12 @@ public:
     IOTimerEventSource *joinTimer_ = nullptr;
     IOTimerEventSource *a3ExpiryTimer_ = nullptr;
     IOTimerEventSource *awdlTimer_ = nullptr;
+    thread_call_t bootPublishCall_ = nullptr;
+    uint32_t stopping_ = 0;
+    bool bootPublishPending_ = false;
+    bool bootPublishAwdlReady_ = false;
+    uint8_t bootPublishMac_[6] = {};
+    uint64_t bootPublishMsis_ = 0;
     bool msiEnabled_ = false;
     bool msiCoalescing_ = false;
     uint64_t burstWindowNs_ = 0;
@@ -535,6 +582,7 @@ public:
     bool bootReadyOnce_ = false;
 
     SleepPhase sleepPhase_ = SleepPhase::kAwake;
+    unsigned sleepIoctlDepth_ = 0;
     bool sleepDone_ = true;
     bool sleptRecover_ = false;
     bool wowEnabled_ = true;
@@ -621,6 +669,7 @@ public:
     unsigned arpIpCount_ = 0;
     bool arpChanged_ = false;
     bool arpoeEnabled_ = false;
+    ArpApplyState arpApply_ = {};
     bool capEn0Offload_ = false;
     bool en0OffloadRefused_ = false;
     uint8_t hostIpv6_[SWLAN_ND_HOSTIP_MAX][16] = {};
@@ -642,7 +691,9 @@ public:
     bool staRefused_ = false;
     bool pmDurRefused_ = false;
     bool statsInFlight_ = false;
+    bool statsTimerArmed_ = false;
     uint32_t ratesFrames_ = 0;
+    uint32_t watchdogFrames_ = 0;
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
     struct Counts {
         uint32_t rx, tx, done, refused, failed, rxGroup, rxUnicast;

@@ -252,14 +252,18 @@ const char *registerClasses()
 
 }  // namespace
 
-bool swlan::net::publish(IOService *provider, IOWorkLoop *loop, const uint8_t mac[6])
+bool swlan::net::publish(IOService *provider, IOWorkLoop *, const uint8_t mac[6])
 {
     if (const char *why = registerClasses()) {
         IOLog("SwitchWLAN: no en0: %s\n", why);
         return false;
     }
     IOWorkLoop *netLoop = ensure_net_loop();
-    gLoop = netLoop ? netLoop : loop;
+    if (!netLoop) {
+        IOLog("SwitchWLAN: no en0: net work loop failed to start\n");
+        return false;
+    }
+    gLoop = netLoop;
     // IONetworkInterface's init reads its controller's provider: "built-in" makes the interface IOBuiltin, and with
     // unit 0 IOPrimaryInterface, which configd's interface namer gives en0.
     if (OSData *builtIn = OSData::withBytes("", 1)) {
@@ -288,6 +292,8 @@ bool swlan::net::publish(IOService *provider, IOWorkLoop *loop, const uint8_t ma
     IONetworkInterface *interface = nullptr;
     if (!controller->attachInterface(&interface, true)) {
         IOLog("SwitchWLAN: no en0: attachInterface failed\n");
+        controller->stop(provider);
+        controller->detach(provider);
         controller->release();
         return false;
     }

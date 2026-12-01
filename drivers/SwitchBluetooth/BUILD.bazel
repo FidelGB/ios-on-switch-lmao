@@ -34,7 +34,10 @@ kernel_headers(extra = [
 
 kernel_driver(
     name = "SwitchBluetooth",
-    srcs = ["SwitchBluetooth.cpp"],
+    srcs = [
+        "SwitchBluetooth.cpp",
+        "SwitchBluetoothWorkSignal.cpp",
+    ],
     copts = [
         "-iquote",
         "$(GENDIR)/drivers/SwitchBluetooth",

@@ -124,6 +124,7 @@
 #include <libkern/c++/OSString.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <os/log.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
@@ -150,7 +151,18 @@
 #include "../../kits/SwitchRefusal/SwitchRefusal.h"
 #include "SwitchBluetoothLinks.h"
 #include "SwitchBluetoothRxDma.h"
+#include "SwitchBluetoothWorkSignal.h"
 #include "SwitchCoex.h"
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
+#define SWITCH_BT_STATS 1
+#else
+#define SWITCH_BT_STATS 0
+#endif
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_BT_TRACE) && SWITCH_BT_TRACE
+#define SWITCH_BT_TRACE_ON 1
+#else
+#define SWITCH_BT_TRACE_ON 0
+#endif
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_BT_PROBE) && SWITCH_BT_PROBE
 #include "SwitchBluetoothProbe.h"
 #endif
@@ -352,16 +364,20 @@ enum : uint8_t {
     LE_ADV_REPORT = 0x02
 };
 
+#if SWITCH_BT_STATS
 enum : uint8_t {
     EV_FLUSH_OCCURRED = 0x11
 };  // {handle}: an ACL packet flushed after its flush timeout
 
 constexpr uint16_t OP_READ_BUFFER_SIZE = 0x1005;  // returns {ACL length, SCO length, ACL packets, SCO packets}
+#endif
 
+#if SWITCH_BT_STATS
 enum : uint8_t {
     LE_CONN_COMPLETE = 0x01,
     LE_ENH_CONN_COMPLETE = 0x0a
 };
+#endif
 
 // LE commands bluetoothd's own (Apple-chip) choices meet on this controller (BLE section in the client-mode comments).
 enum : uint16_t {
@@ -400,22 +416,22 @@ constexpr uint32_t kRetrySeconds[] = {1, 2, 4, 8};
 // still running after this has stopped for a reason the driver does not know, and says so once (watch()).
 constexpr uint32_t kStuckMs = 60000;
 constexpr uint32_t kRingBytes = 16384;
-constexpr uint32_t kStatsMs = 10000;  // the stats line: at most this often, and only after traffic (logStats)
-#if DEVELOPMENT || DEBUG
+constexpr uint32_t kDeliverMaxBytes = kRingBytes;
+constexpr unsigned kDeliverMaxRounds = 4;
+static_assert((SWITCH_BT_RX_DMA_WORDS * sizeof(uint32_t)) % SWITCH_DCACHE_LINE == 0,
+              "RX DMA buffer must be cache-line aligned for outward dc ivac");
+#if SWITCH_BT_STATS
+constexpr uint32_t kStatsMs = 10000;          // the stats line: at most this often, and only after traffic (logStats)
 constexpr uint32_t kStatsRoutineWindows = 6;  // routine LE scanning only: one line per 6 windows (a minute)
 #endif
-constexpr uint32_t kTraceEntries = 80, kTraceParams = 24, kTraceReturn = 12;
-#if DEVELOPMENT || DEBUG
+#if SWITCH_BT_TRACE_ON
+constexpr uint32_t kTraceEntries = 80, kTraceParams = 24;
 constexpr uint32_t kLinkTraceLines = 600;  // link trace lines a boot (os_log; "Links" section)
-#endif
-// Traced once a boot with their completions besides the LE and vendor commands: Read Local Supported Features, Read
-// Buffer Size (the ACL and SCO buffers every link shares), Read BD_ADDR (the address bluetoothd takes from the
-// controller), controller-to-host flow control and Host Buffer Size, Write Simple Pairing Mode, Write Secure
-// Connections Host Support, Write Class Of Device, Write Page Timeout, Write Connection Accept Timeout, Write Page
-// Scan Type, Write Inquiry Scan Type.
-#if DEVELOPMENT || DEBUG
 constexpr uint16_t kTracedSetup[] = {0x1003, 0x1005, 0x1009, 0x0c31, 0x0c33, 0x0c56,
                                      0x0c7a, 0x0c24, 0x0c18, 0x0c16, 0x0c47, 0x0c43};
+#endif
+#if SWITCH_BT_STATS || SWITCH_BT_TRACE_ON || ((DEVELOPMENT || DEBUG) && defined(SWITCH_BT_PROBE) && SWITCH_BT_PROBE)
+constexpr uint32_t kTraceReturn = 12;
 #endif
 
 inline uint16_t le16(const uint8_t *p)
@@ -498,6 +514,59 @@ struct H4Parser {
     uint8_t payload[255];
 };
 
+struct TxFrame {
+    uint8_t state, type, have, need;
+    uint8_t header[4];
+    uint32_t left;
+};
+
+size_t advanceTxFrame(TxFrame &f, bool &lost, const uint8_t *bytes, size_t length)
+{
+    if (lost)
+        return length;
+    size_t i = 0;
+    while (i < length && !lost) {
+        if (f.state == 0) {
+            f.type = bytes[i++];
+            f.need = txHeaderBytes(f.type);
+            f.have = 0;
+            if (f.need) {
+                f.state = 1;
+            } else {
+                lost = true;
+            }
+        } else if (f.state == 1) {
+            f.header[f.have++] = bytes[i++];
+            if (f.have < f.need)
+                continue;
+            f.left = f.type == H4_ACL ? le16(f.header + 2) : f.header[2];
+            f.state = f.left ? 2 : 0;
+            if (!f.state)
+                break;
+        } else {
+            const size_t skip = length - i < f.left ? length - i : f.left;
+            i += skip;
+            f.left -= static_cast<uint32_t>(skip);
+            if (!f.left) {
+                f.state = 0;
+                break;
+            }
+        }
+    }
+    return lost ? length : i;
+}
+
+enum : uint32_t {
+    kWorkDeliver = 1u << 0,
+    kWorkCoex = 1u << 1,
+    kWorkBtwake = 1u << 2,
+    kWorkRxDmaStop = 1u << 3,
+    kWorkRxFifoReset = 1u << 4,
+#if DEVELOPMENT || DEBUG
+    kWorkRomAllocDone = 1u << 5,
+#endif
+};
+
 enum State {
     kStarting,
     kBusy,
@@ -521,13 +590,19 @@ class SwitchBluetooth : public IOService {
                          *car = nullptr, *gpio = nullptr, *pinmux = nullptr;
     IOWorkLoop *loop = nullptr;
     IOCommandGate *gate = nullptr;
+    SwitchBluetoothWorkSignal *workSignal = nullptr;
     IOFilterInterruptEventSource *irq = nullptr;
     IOTimerEventSource *bringUpTimer = nullptr;
+    IOTimerEventSource *baudTimer = nullptr;
+    IOTimerEventSource *uartTimer = nullptr;
     IOTimerEventSource *injectTimer = nullptr;
     IOTimerEventSource *coexTimer = nullptr;
     IOTimerEventSource *lpmTimer = nullptr;
     IOTimerEventSource *stuckTimer = nullptr;
     IOSimpleLock *hwLock = nullptr;  // primary ISR (filter / APB DMA) <-> work loop UART registers & rings
+    bool irqEnabled = false;
+    bool hwReady = false;
+    bool tornDown = false;
     Ring rx = {}, tx = {};
     uint32_t ier = 0, baud = 0;
     bool chipOn = false;              // BT_REG_ON high; RX interrupts are only on while it is (hwLock)
@@ -535,53 +610,46 @@ class SwitchBluetooth : public IOService {
     bool rxFault = false;             // RX masked until the next flush or send: see maskRxFaultLocked (hwLock)
     bool rxFifoResetPending = false;  // PIO stuck BI/FIFOE: reset deferred from primary ISR to work loop (hwLock)
     uint32_t rxFaultRun = 0;          // break / stuck-error events since the last good byte (hwLock)
-    volatile bool txWanted = false;   // work loop waits for ring space or an empty ring
-    volatile bool actionDue = false;  // the filter asked for the action; the line stays masked until it has run
-    bool coexDirty = false;           // atomic: cross-driver wake from SwitchWLAN into action()
+    bool txWanted = false;            // work loop waits for ring space or an empty ring (hwLock)
     uint32_t pendingBaud = 0;         // client TIOCSETA baud switch waiting for TX drain (work loop)
-    bool pendingBaudSettle = false;   // host baud changed, waiting for 2-char settle before re-enabling IER
+    bool pendingBaudSettle = false;   // host baud changed, waiting for 2-char settle on baudTimer
     uint32_t irqs = 0, rxBytes = 0, txBytes = 0, lineErrors = 0, dropped = 0, resyncs = 0, hardwareErrors = 0;
     uint32_t idleIrqs = 0, rxResets = 0;  // interrupts that moved no byte; RX FIFO resets for a stuck BI/FIFOE
-    // TX by DMA (header "TX by APB DMA"), hwLock: the channel and the ring's DMA-able memory (null channel: PIO only),
-    // the bytes the transfer in flight takes from the tail (0: none), transfers done, a reason it went off (logged by
-    // checkDelivery's caller thread once).
     tegra_apbdma_channel *txDma = nullptr;
     tegra_apbdma_buffer txBuf = {};
     uint32_t txDmaBytes = 0, txDmaRuns = 0;
-    bool txDmaOff = false;
+    uint32_t txDmaIrqsAtStart = 0, txDmaGen = 0;
+    bool txDmaOff = false, txQuiesced = false;
     static void txDone(void *context);
-    void txDmaFailedLocked(uint32_t moved);
-    // RX by DMA (header "RX by APB DMA"), hwLock: the channel and its buffer of words (null channel: PIO only); DMA
-    // mode on; a transfer running from word 0 (rxDmaLength words, rxDmaTaken of them taken); off for the boot; a
-    // line-idle interrupt has delivered what moved (until then a lost one is a failed check, not a panic); the first
-    // packet after power-on was looked at; bytes seen in the FIFO at the last line-idle interrupt with the channel at
-    // rxDmaIdleMoved. Counts: transfers, ends of count taken, line-idle takes, bytes. rxDmaFailed: why it went off (the
-    // action logs it).
+    void finishTxDmaFailure(uint32_t moved);
     tegra_apbdma_channel *rxDma = nullptr;
     tegra_apbdma_buffer rxBuf = {};
     bool rxDmaOn = false, rxDmaArmed = false, rxDmaOff = false, rxDmaProven = false, rxDmaChecked = false;
     bool rxDmaIdleFull = false;
+    bool rxDmaStopPending = false, rxDmaStopKeep = false, rxDmaStopArmed = false;
     uint32_t rxDmaLength = 0, rxDmaTaken = 0, rxDmaIdleMoved = 0;
+    uint32_t rxDmaIrqsAtStart = 0, rxDmaGen = 0;
     uint32_t rxDmaTransfers = 0, rxDmaEnds = 0, rxDmaIdleTakes = 0, rxDmaBytes = 0;
     const char *rxDmaFailed = nullptr;
     char rxDmaWhy[96] = {};
-    uint64_t isrTicks = 0;  // time in the UART filter and the channels' handlers (the stats line's interrupt time)
+#if SWITCH_BT_STATS
+    uint64_t isrTicks = 0;
+#endif
     static void rxDone(void *context);
     bool takeRxDmaLocked(uint32_t movedBytes, bool ended);
     bool endRxDmaLocked();
     bool rxDmaIdleLocked(bool idle, bool lineError);
     void armRxDmaLocked();
     void enterRxDmaLocked();
-    void leaveRxDmaLocked(bool keep);
+    bool leaveRxDmaLocked(bool keep);
     void rxDmaFailedLocked(const char *why);
+    void scheduleRxDmaStop();
+    void completeRxDmaStop();
     uint32_t rxFaults = 0;  // times RX was masked for a fault
     uint32_t idleRun = 0;   // idle interrupts in a row (hwLock), the first at idleSince
     uint64_t idleSince = 0, idleStormAbs = 0;
     bool stormCleared = false;       // a storm got clearInterruptsLocked; the next one masks (hwLock)
     const char *lastFault = "none";  // what the last RX fault was, for describe() and a failed bring-up
-    // One work loop wakeup per controller packet in client mode (filter): the H4 framing of the bytes the filter puts
-    // in the ring, kept in step with frameRx's by syncFramerLocked (hwLock). Lost (a line error or dropped bytes):
-    // every interrupt wakes the work loop until the next sync. RX DMA sizes its transfers from it too.
     switch_bt_h4_frame rxFrame = {};
     bool rxPacketDone = false;  // a packet ended in the ring since the last wakeup
     bool framePackets = false;  // client mode: wake the work loop at packet ends only
@@ -604,12 +672,7 @@ class SwitchBluetooth : public IOService {
     // Client-mode HCI bookkeeping (frameRx / noteClientTx), work loop only.
     uint16_t sentCmds[kMaxPending] = {};
     uint32_t sentCount = 0;
-
-    struct {
-        uint8_t state, type, have, need;
-        uint8_t header[4];
-        uint32_t left;
-    } txFrame = {};
+    TxFrame txFrame = {};
 
     uint32_t rxPacketLeft = 0;  // bytes of the controller's packet being passed on still to go
     bool framingLost = false;   // either stream stopped parsing as H4: everything goes through untouched
@@ -625,8 +688,7 @@ class SwitchBluetooth : public IOService {
     bool takePending(uint16_t opcode);
     uint16_t takeVendor();
 
-    // BLE (client-mode comments): whole commands looked at before they go out, the answers given here, the trace and
-    // the stats line.
+    // BLE (client-mode comments): whole commands looked at before they go out, the answers given here.
     uint8_t hciVersion = 0;      // Read Local Version's HCI version at the last bring-up (0 unknown)
     uint8_t lastCredits = 1;     // the controller's Num_HCI_Command_Packets in its last completion (work loop)
     uint8_t answers[4][8] = {};  // Command Complete events made here, not yet passed on (work loop)
@@ -648,7 +710,7 @@ class SwitchBluetooth : public IOService {
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_BT_PROBE) && SWITCH_BT_PROBE
     switch_bt_probe hciProbe = {};
 #endif
-
+#if SWITCH_BT_TRACE_ON
     struct Traced {
         uint16_t opcode;
         uint8_t sub;     // 0xFCE9's sub-operation, else 0
@@ -657,10 +719,11 @@ class SwitchBluetooth : public IOService {
         uint8_t params[kTraceParams];
     } traced[kTraceEntries] = {};
 
-    uint32_t tracedCount = 0;  // cmdLock
-
+    uint32_t tracedCount = 0;
+#endif
+#if SWITCH_BT_STATS
     struct Stats {
-        uint32_t actions;                                // runs of the interrupt action (work loop wakeups)
+        uint32_t actions;                                // runs of the work loop handler
         uint32_t events, acl, sco;                       // controller packets passed to the client
         uint32_t cc, cs, nocp, le, vendor, otherEvents;  // events by code
         uint32_t leAdv, leAdvReports, leConn, leOther;   // LE meta events by sub-event
@@ -681,44 +744,60 @@ class SwitchBluetooth : public IOService {
     uint64_t isrTicksLogged = 0;
     uint64_t statsAt = 0;      // mach_absolute_time of the last stats line
     uint64_t statsWindow = 0;  // kStatsMs in absolute time units
+    void countCompletion(uint16_t opcode, uint8_t result);
+    void logStats(bool force);
+#endif
     errno_t clientCommand(uint8_t *packet, size_t size);
     bool answerHere(uint16_t opcode, const uint8_t *params, uint8_t length);
     bool fixAdvertising(uint16_t opcode, uint8_t *params, uint8_t length);
+#if SWITCH_BT_TRACE_ON
     void traceCommand(uint16_t opcode, const uint8_t *params, uint8_t length, bool answered);
     void traceCompletion(uint16_t opcode, bool status, uint8_t result, const uint8_t *ret, uint32_t retLength);
-    void countCompletion(uint16_t opcode, uint8_t result);
+#endif
     bool passAnswers();
     bool clientRoom(size_t need);
-    void logStats(bool force);
 
-    // Links ("Links" section, SwitchBluetoothLinks.h): ACL packets per connection handle (cmdLock) and the link trace.
+    // Links ("Links" section, SwitchBluetoothLinks.h).
     switch_bt_links links = {};
-    uint8_t roleAddr[6] = {};  // the last Role Change's address and role, for a link whose Connection Complete follows
+    uint8_t roleAddr[6] = {};
     uint8_t role = SWITCH_BT_ROLE_UNKNOWN;
-    uint32_t linkLines = 0;            // link trace lines logged this boot (atomic)
-    switch_bt_requests requests = {};  // incoming Connection Requests until their Accept (cmdLock)
+#if SWITCH_BT_TRACE_ON
+    uint32_t linkLines = 0;
+#endif
+    switch_bt_requests requests = {};
     bool centralLogged = false;
     bool acceptAsCentral(uint8_t *params, uint8_t length);
 
-    // Coexistence ("Coexistence" section, SwitchCoex.h): the scans and the ACL priority bluetoothd has set (cmdLock),
-    // one line per change, and a snapshot for SwitchWLAN's stats line.
+    // Coexistence ("Coexistence" section, SwitchCoex.h).
     switch_coex_bt coex = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, SWITCH_COEX_NO_HANDLE, 0};
     void coexCommand(uint16_t opcode, const uint8_t *params, uint8_t length);
-    // AFH from the Wi-Fi channel: a command of ours put into the client's stream between its commands (cmdLock: the
-    // opcode outstanding, its status and return parameters), the Wi-Fi channel the controller's classification is
-    // for (0: every channel usable, as after a reset), when to read the links' maps back, and whether it refused.
     uint16_t injectOp = 0;
     bool sleepInject = false;
     static constexpr uint8_t kInjectMax = sizeof(switch_le_command::params);
-    // Air-time evidence for the stats lines: Flush Occurred events (packets the controller dropped after the flush
-    // timeout, A2DP's 60 or 200 ms) and the controller's ACL buffers (Read Buffer Size), against which a link's most
-    // held packets in a window is read.
+#if SWITCH_BT_STATS
+    IOSimpleLock *coexLock = nullptr;  // leaf lock for lock-free SwitchWLAN coexSnapshot reads
+
+    struct CoexSnap {
+        bool valid;
+        switch_coex_bt coex;
+        unsigned acl;
+        unsigned le;
+        unsigned activeCount;
+        uint16_t active[SWITCH_BT_LINKS];
+        uint32_t held;
+        uint16_t heldBy;
+        uint16_t aclBuffers;
+        uint32_t flushes;
+    } coexSnap = {};
+
     uint32_t coexFlushes = 0, coexFlushesSeen = 0;
     uint16_t aclBuffers = 0;
-    uint16_t afhMhz = 0;                      // the Wi-Fi channel the checks below are for (0: none on 2.4 GHz)
-    uint64_t afhCheckAt = 0;                  // when to read the links' AFH maps (0: not due)
-    unsigned afhLinks = 0;                    // ACL links at the last check
-    bool afhSet = false, afhRefused = false;  // our classification is in the controller; it refused one
+    void publishCoexSnapshot();
+#endif
+    uint16_t afhMhz = 0;
+    uint64_t afhCheckAt = 0;
+    unsigned afhLinks = 0;
+    bool afhSet = false, afhRefused = false;
     uint8_t rawLeScan[7] = {}, appliedLeScan[7] = {};
     uint8_t rawLeScanLen = 0, leScanFilterDup = 0;
     bool haveRawLeScan = false, haveAppliedLeScan = false;
@@ -729,13 +808,15 @@ class SwitchBluetooth : public IOService {
     // System sleep (SwitchBluetooth.h), event-driven on the work loop; SwitchSuspend waits once on gate->commandSleep.
     bool asleep = false, slept = false;
     bool sleepDone = true, sleepHostWake = false, sleepBoundary = false, sleepDrained = true;
+    bool resumeBringUp = false, resumeBringUpInitial = false;
+    bool disconnectPendingAfterSleep = false;
     uint8_t sleepPhase = 0;
     uint16_t sleepHandles[SWITCH_BT_BUTTON_LINKS] = {};
     unsigned sleepHandleCount = 0, sleepHandleIdx = 0, sleepAsked = 0, sleepLinksDropped = 0;
     uint32_t sleepDiscBefore = 0;
     uint32_t disconnects = 0;
     IOInterruptEventSource *hostWakeIrq = nullptr;
-    uint32_t btwakeCount = 0;
+    bool btwakeOpenState = false;  // atomic: true while /dev/btwake is open (XNU d_close fires only on last close)
     uint64_t lpmLastActivityAbs = 0;
     bool lpmEnabled = false, btWakeAsserted = true, lpmTimerArmed = false;
     void startSleepOnLoop();
@@ -743,6 +824,8 @@ class SwitchBluetooth : public IOService {
     void finishSleepOnLoop();
     void onSleepCmdDone(int error);
     void wakeOnLoop();
+    void finishWakeOnLoop();
+    void finishClientDisconnect();
     void setBtWake(bool assertWake);
     void scheduleBtWakeRelease();
     static void lpmTimerFired(OSObject *owner, IOTimerEventSource *sender);
@@ -751,24 +834,26 @@ class SwitchBluetooth : public IOService {
 public:
     bool sleep();
     void wake();
-    void btwakeChange(int delta);
-
-private:
-public:
+    void setBtwakeOpen(bool open);
+#if SWITCH_BT_STATS
     bool coexSnapshot(switch_coex_bt *out, char *linksText, size_t size);
+#endif
     void awdlActiveChanged();
 
 private:
-    // Scratch for the work loop's link event and stats line, off the caller stack.
     uint8_t linkParams[255] = {};
+#if SWITCH_BT_TRACE_ON
     char linkText[200] = {};
-    switch_bt_links statsLinks = {};
-    char statsHeld[520] = {};
-    char statsLine[1024] = {};
-    void linkEvent(uint8_t code, uint32_t length);
     void linkCommand(uint16_t opcode, const uint8_t *params, uint8_t length);
     void linkCompletion(uint16_t opcode, bool status, uint8_t result);
     void linkLog(const char *direction, const char *line, const switch_bt_link *last = nullptr);
+#endif
+#if SWITCH_BT_STATS
+    switch_bt_links statsLinks = {};
+    char statsHeld[520] = {};
+    char statsLine[1024] = {};
+#endif
+    void linkEvent(uint8_t code, uint32_t length);
 
     const OSData *patch = nullptr;
     uint8_t address[6] = {};
@@ -779,6 +864,56 @@ private:
     bool stagedChecked = false;
     bool adoptStagedAddress();
     void publishAddressProperties();
+
+    // Off-workloop worker for IORegistry property updates and debug ROM dump alloc/flush (THREAD_CALL_OPTIONS_ONCE).
+    IOSimpleLock *offloadLock = nullptr;
+    thread_call_t offloadCall = nullptr;
+    bool offloadStopping = false;
+    bool offloadBringUpPropsPending = false;
+    char offloadLocalName[256] = {};
+    uint16_t offloadSubversion = 0;
+    uint8_t offloadHciVersion = 0;
+    uint32_t offloadBaud = 0;
+    bool offloadErrorPropPending = false;
+    char offloadError[128] = {};
+    bool offloadAddrPending = false;
+    uint8_t offloadAddr[6] = {};
+    void queueBringUpProperties();
+    void queueErrorProperty();
+    void queueAddressProperties();
+    void offloadWorker();
+    static void offloadCallEntry(thread_call_param_t arg, thread_call_param_t);
+
+    // Async UART reconfiguration, FIFO reset, and RX DMA stop settle stepped on uartTimer.
+    enum UartStep : uint8_t {
+        kUartIdle = 0,
+        kUartDmaStopWait,
+        kUartSetupReset,
+        kUartSetupFifo,
+        kUartSetupSettle,
+        kUartFifoResetOff,
+        kUartFifoResetOn,
+    };
+
+    enum UartDone : uint8_t {
+        kUartDoneNone = 0,
+        kUartDoneStart,
+        kUartDoneWake,
+        kUartDoneReenableRx,
+        kUartDoneSendReset,
+        kUartDoneSendPostReset,
+        kUartDoneAfterBaud,
+        kUartDoneClientConnect,
+    };
+
+    UartStep uartStep = kUartIdle;
+    UartDone uartDone = kUartDoneNone;
+    bool uartSetupRts = true;
+    uint32_t uartSetupBaud = kInitBaud;
+    bool uartFifoAfterDmaStop = false;
+    bool uartStartDone = true;
+    bool connectFlushDone = true, connectAborted = false;
+    bool wakeDone = true;
 
     enum BuPhase : uint8_t {
         kBuIdle = 0,
@@ -800,7 +935,10 @@ private:
         kBuReadName,
         kBuProbeFw,
         kBuVendorCaps,
+#if DEVELOPMENT || DEBUG
+        kBuRomDumpAllocWait,
         kBuRomDump,
+#endif
         kBuSleepMode,
         kBuWriteBdAddr,
         kBuReaddressCmd,
@@ -855,6 +993,8 @@ private:
     void onBringUpCmdDone(int error, const uint8_t *data, uint8_t length);
     void onBringUpTimer();
     static void bringUpTimerFired(OSObject *owner, IOTimerEventSource *sender);
+    static void baudTimerFired(OSObject *owner, IOTimerEventSource *sender);
+    static void uartTimerFired(OSObject *owner, IOTimerEventSource *sender);
     bool startDeliveryGrace(const char *what, BuPhase returnPhase);
     void finishDeliveryGrace();
 
@@ -888,39 +1028,33 @@ private:
         return (switch_mmio_read32(gpio, portReg(p, reg)) & (1u << (p & 7))) != 0u;
     }
 
+    void setIrqEnabled(bool on);
     void setupPins();
+    void power(bool on);
+    uint32_t readLsrLocked();
+    bool txBusy() const;
+    bool txHasRoomOrWait(uint32_t need);
+    bool txDrainedOrWait(bool armWait);
+    void clearTxWanted();
 
-    // BT_REG_ON. RX interrupts follow the core's power: an unpowered core leaves RX on its pull-down, a break that keeps
-    // the line-status interrupt asserted on CPU0 (r6k: bluetoothd's re-bring-up spun 30 s in the flush after power-on).
-    // The flush after power-on turns them back on.
-    void power(bool on)
-    {
-        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
-        chipOn = on;
-        if (!on) {
-            leaveRxDmaLocked(false);  // what an unpowered core sends is noise; the flush after power-on starts it again
-            ier &= ~IER_RX;
-            rxStalled = false;
-            rxFifoResetPending = false;
-            switch_mmio_write32(uart, IER, ier);
-        }
-        IOSimpleLockUnlockEnableInterrupt(hwLock, s);
-        setPin(PH4, GPIO_OUT, on);
-    }
-
-    void resetRxFifo();
+    void beginResetRxFifo(UartDone done);
+    void beginFlushRx(UartDone done);
+    void finishFlushRx();
+    void beginSetupUart(bool rts, uint32_t rate, UartDone done);
+    void stepUartTimer();
+    void cancelUartOps(bool restoreFifo);
     void maskRxFaultLocked(const char *what);
     bool rxFaultEventLocked(const char *what);
     void clearInterruptsLocked();
-    void setupUart(bool rts = true);
     void setBaudLocked(uint32_t rate);
     void beginHostBaud(uint32_t rate);
     void finishHostBaud();
-    void describe(char *buffer, size_t size);
+    void describe(char *buffer, size_t size, bool readLsr = false);
 
     // Interrupt path.
     static bool filter(OSObject *owner, IOFilterInterruptEventSource *sender);
-    static void action(OSObject *owner, IOInterruptEventSource *sender, int count);
+    static void irqAction(OSObject *owner, IOInterruptEventSource *sender, int count);
+    static void workHandler(void *context, uint32_t bits);
     bool drainRx(uint32_t &budget, bool stallWhenSpent);
     bool resumeRx();
     bool fillTx();
@@ -943,6 +1077,11 @@ private:
     bool romDumpReady = false;
     RomDumpSlot romDump[SWITCH_BT_ROM_DUMP_REGIONS] = {};
     RomDumpSlot buRomSlots[SWITCH_BT_ROM_DUMP_REGIONS] = {};
+    bool offloadRomAllocPending = false;
+    bool offloadRomAllocDone = false;
+    bool offloadRomAllocOk = false;
+    RomDumpSlot offloadRomAllocSlots[SWITCH_BT_ROM_DUMP_REGIONS] = {};
+    bool offloadRomFlushPending = false;
     size_t buRomRegion = 0;
     uint32_t buRomOffset = 0;
     uint8_t buRomChunkLen = 0;
@@ -950,14 +1089,14 @@ private:
     bool buRomAnyProbeStop = false;
     bool buRomVerifyCmd = false;
     bool startRomDumpIfRequested();
+    void onRomDumpAllocDone();
     void sendNextRomDumpCmd();
     void onRomDumpCmdDone(int error, const uint8_t *data, uint8_t length);
     void finishRomDump(bool stalled);
 #endif
 
-    // Work loop mode/flush helpers.
-    void flushRx();
     void setMode(Mode m);
+    void teardown();
 
     // Kernel control.
     static errno_t ctlConnect(kern_ctl_ref ref, struct sockaddr_ctl *sac, void **unitinfo);
@@ -970,6 +1109,8 @@ private:
 
 public:
     bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    void free() override;
     void run();
 #if DEVELOPMENT || DEBUG
     void flushRomDump();
@@ -1038,15 +1179,29 @@ OSDefineMetaClassAndStructors(SwitchBluetooth, IOService)
 #endif
 
     // The staged address (see the header, "BD address"), looked for once Data is mounted, before launchd
-    // (switch_bluetooth_data_mounted): kStagedNone until then and when there is none, kStagedFound with it in gStaged.
+    // (switch_bluetooth_data_mounted): atomic CAS kStagedUnread -> kStagedReading -> kStagedFound/kStagedNone.
     enum {
         kStagedUnread,
+        kStagedReading,
         kStagedNone,
-        kStagedFound
+        kStagedFound,
     };
 
     int gStagedState = kStagedUnread;  // atomic; gStaged is written before kStagedFound is stored (release)
     uint8_t gStaged[6];
+
+    // Single cached CAR mapping shared between publishAddress() and SwitchBluetooth::start().
+    volatile uint8_t *mapCar()
+    {
+        static volatile uint8_t *gCar = nullptr;
+        volatile uint8_t *mapped = __atomic_load_n(&gCar, __ATOMIC_ACQUIRE);
+        if (mapped)
+            return mapped;
+        mapped = switch_mmio_map(kCarPA, 0x1000);
+        if (mapped)
+            __atomic_store_n(&gCar, mapped, __ATOMIC_RELEASE);
+        return mapped;
+    }
 
     // Leaf lock guarding gRailKeys between SwitchJoyConRail workloops and SwitchBluetooth's workloop.
     IOSimpleLock *gRailKeyLock = nullptr;
@@ -1102,6 +1257,27 @@ OSDefineMetaClassAndStructors(SwitchBluetooth, IOService)
         return true;
     }
 
+    int ensureStagedAddressLoaded(bool *loadedHere = nullptr)
+    {
+        if (loadedHere)
+            *loadedHere = false;
+        int expected = kStagedUnread;
+        if (__atomic_compare_exchange_n(&gStagedState, &expected, kStagedReading, false, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE)) {
+            uint8_t staged[6];
+            if (readStagedAddress(staged)) {
+                memcpy(gStaged, staged, sizeof(gStaged));
+                __atomic_store_n(&gStagedState, kStagedFound, __ATOMIC_RELEASE);
+                if (loadedHere)
+                    *loadedHere = true;
+                return kStagedFound;
+            }
+            __atomic_store_n(&gStagedState, kStagedNone, __ATOMIC_RELEASE);
+            return kStagedNone;
+        }
+        return expected;
+    }
+
     // Where bluetoothd (/arm-io/bluetooth local-mac-address) and MobileGestalt (/chosen mac-address-bluetooth0) read
     // the address.
     void publishAddressBytes(const uint8_t bytes[6])
@@ -1133,16 +1309,12 @@ OSDefineMetaClassAndStructors(SwitchBluetooth, IOService)
 
     // The unit's own BD address, as U-Boot derives device_bt_mac (switchroot board/nintendo/switch/nintendo-switch.c
     // generate_and_set_serial): Nintendo's OUI 98:B6:E9, bits 23:16 and 15:8 of FUSE_OPT_LOT_CODE_0, its low byte + 1
-    // (+2 is Wi-Fi's). It replaces the packager's shared fallback where bluetoothd (/arm-io/bluetooth
-    // local-mac-address) and MobileGestalt (/chosen mac-address-bluetooth0) read it. Runs in switch_bluetooth_start,
-    // ahead of launchd and of anything that can sleep, and so (the board thread's first step, seconds before the Data
-    // mount) ahead of a staged address, which it never replaces. Left alone when the fuses cannot be read safely or
-    // are blank.
+    // (+2 is Wi-Fi's).
     void publishAddress()
     {
         if (__atomic_load_n(&gStagedState, __ATOMIC_ACQUIRE) == kStagedFound)
             return;
-        volatile uint8_t *car = switch_mmio_map(kCarPA, 0x1000);
+        volatile uint8_t *car = mapCar();
         if (!car || !(switch_mmio_read32(car, CLK_OUT_ENB_H) & kFuseClock) ||
             !(switch_mmio_read32(car, MISC_CLK_ENB) & kFuseVisible))
             return;
@@ -1159,42 +1331,138 @@ OSDefineMetaClassAndStructors(SwitchBluetooth, IOService)
         publishAddressBytes(unit);
         gAddressFromFuses = true;
     }
+
+    constexpr uint32_t kFifoResetFcr = FCR_RX_TRIG_16 | FCR_TX_TRIG_16;
 }
 
 // ---- Setup -------------------------------------------------------------------------------------------------------
+
+void SwitchBluetooth::setIrqEnabled(bool on)
+{
+    if (!irq || irqEnabled == on)
+        return;
+    if (on)
+        irq->enable();
+    else
+        irq->disable();
+    irqEnabled = on;
+}
+
+uint32_t SwitchBluetooth::readLsrLocked()
+{
+    const uint32_t lsr = switch_mmio_read32(uart, LSR);
+    if (lsr & LSR_ERRORS) {
+        ++lineErrors;
+        if (rxDmaOn)
+            rxFrame.lost = true;
+    }
+    return lsr;
+}
+
+bool SwitchBluetooth::txBusy() const
+{
+    return (tx.used() != 0u) || (__atomic_load_n(&txDmaBytes, __ATOMIC_ACQUIRE) != 0u);
+}
+
+bool SwitchBluetooth::txHasRoomOrWait(uint32_t need)
+{
+    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
+    const bool ok = tx.space() >= need;
+    if (!ok)
+        txWanted = true;
+    IOSimpleLockUnlockEnableInterrupt(hwLock, s);
+    return ok;
+}
+
+bool SwitchBluetooth::txDrainedOrWait(bool armWait)
+{
+    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
+    const bool drained = (tx.used() == 0u) && (__atomic_load_n(&txDmaBytes, __ATOMIC_RELAXED) == 0u);
+    if (drained) {
+        txWanted = false;
+    } else if (armWait) {
+        txWanted = true;
+    }
+    IOSimpleLockUnlockEnableInterrupt(hwLock, s);
+    return drained;
+}
+
+void SwitchBluetooth::clearTxWanted()
+{
+    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
+    txWanted = false;
+    IOSimpleLockUnlockEnableInterrupt(hwLock, s);
+}
+
+void SwitchBluetooth::power(bool on)
+{
+    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
+    chipOn = on;
+    bool leftDma = false;
+    if (!on) {
+        leftDma = leaveRxDmaLocked(false);
+        ier &= ~IER_RX;
+        __atomic_store_n(&rxStalled, false, __ATOMIC_RELEASE);
+        rxFifoResetPending = false;
+        switch_mmio_write32(uart, IER, ier);
+    }
+    IOSimpleLockUnlockEnableInterrupt(hwLock, s);
+    setPin(PH4, GPIO_OUT, on);
+    if (leftDma && !asleep)
+        scheduleRxDmaStop();
+}
 
 bool SwitchBluetooth::start(IOService *provider)
 {
     if (!IOService::start(provider))
         return false;
     uart = switch_mmio_map(kUartPA, 0x1000);
-    car = switch_mmio_map(kCarPA, 0x1000);
+    if (uart)
+        uart += kUartD;
+    car = mapCar();
     gpio = switch_mmio_map(kGpioPA, 0x1000);
     pinmux = switch_mmio_map(kPinmuxPA, 0x1000);
     hwLock = IOSimpleLockAlloc();
-    rx.data = static_cast<uint8_t *>(IOMalloc(kRingBytes));
-    tx.data = tegra_apbdma_alloc(kRingBytes, &txBuf) ? txBuf.va : static_cast<uint8_t *>(IOMalloc(kRingBytes));
-    clientTxData = static_cast<uint8_t *>(IOMalloc(kClientTxBytes));
+    offloadLock = IOSimpleLockAlloc();
+#if SWITCH_BT_STATS
+    coexLock = IOSimpleLockAlloc();
+#endif
+    offloadCall = thread_call_allocate_with_options(&SwitchBluetooth::offloadCallEntry, this,
+                                                    THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+    rx.data = static_cast<uint8_t *>(IOMallocData(kRingBytes));
+    tx.data = tegra_apbdma_alloc(kRingBytes, &txBuf) ? txBuf.va : static_cast<uint8_t *>(IOMallocData(kRingBytes));
+    clientTxData = static_cast<uint8_t *>(IOMallocData(kClientTxBytes));
     if (clientTxData)
         switch_bt_tx_queue_init(&clientTx, clientTxData, kClientTxBytes);
     loop = IOWorkLoop::workLoop();
     gate = loop ? IOCommandGate::commandGate(this) : nullptr;
+    workSignal = SwitchBluetoothWorkSignal::withHandler(this, &SwitchBluetooth::workHandler, this);
     bringUpTimer = IOTimerEventSource::timerEventSource(this, &SwitchBluetooth::bringUpTimerFired);
+    baudTimer = IOTimerEventSource::timerEventSource(this, &SwitchBluetooth::baudTimerFired);
+    uartTimer = IOTimerEventSource::timerEventSource(this, &SwitchBluetooth::uartTimerFired);
     injectTimer = IOTimerEventSource::timerEventSource(this, &SwitchBluetooth::injectTimerFired);
     coexTimer = IOTimerEventSource::timerEventSource(this, &SwitchBluetooth::coexTimerFired);
     lpmTimer = IOTimerEventSource::timerEventSource(this, &SwitchBluetooth::lpmTimerFired);
     stuckTimer = IOTimerEventSource::timerEventSource(this, &SwitchBluetooth::stuckTimerFired);
     nanoseconds_to_absolutetime(kIdleStormNs, &idleStormAbs);
+#if SWITCH_BT_STATS
     nanoseconds_to_absolutetime(static_cast<uint64_t>(kStatsMs) * 1000000ULL, &statsWindow);
-    if (!uart || !car || !gpio || !pinmux || !hwLock || !rx.data || !tx.data || !clientTxData || !loop || !gate ||
-        !bringUpTimer || !injectTimer || !coexTimer || !lpmTimer || !stuckTimer ||
-        loop->addEventSource(gate) != kIOReturnSuccess || loop->addEventSource(bringUpTimer) != kIOReturnSuccess ||
-        loop->addEventSource(injectTimer) != kIOReturnSuccess || loop->addEventSource(coexTimer) != kIOReturnSuccess ||
-        loop->addEventSource(lpmTimer) != kIOReturnSuccess || loop->addEventSource(stuckTimer) != kIOReturnSuccess) {
+#endif
+    if (!uart || !car || !gpio || !pinmux || !hwLock || !offloadLock || !offloadCall ||
+#if SWITCH_BT_STATS
+        !coexLock ||
+#endif
+        !rx.data || !tx.data || !clientTxData || !loop || !gate || !workSignal || !bringUpTimer || !baudTimer ||
+        !uartTimer || !injectTimer || !coexTimer || !lpmTimer || !stuckTimer ||
+        loop->addEventSource(gate) != kIOReturnSuccess || loop->addEventSource(workSignal) != kIOReturnSuccess ||
+        loop->addEventSource(bringUpTimer) != kIOReturnSuccess || loop->addEventSource(baudTimer) != kIOReturnSuccess ||
+        loop->addEventSource(uartTimer) != kIOReturnSuccess || loop->addEventSource(injectTimer) != kIOReturnSuccess ||
+        loop->addEventSource(coexTimer) != kIOReturnSuccess || loop->addEventSource(lpmTimer) != kIOReturnSuccess ||
+        loop->addEventSource(stuckTimer) != kIOReturnSuccess) {
         IOLog("SwitchBluetooth: out of memory or mappings\n");
+        teardown();
         return false;
     }
-    uart += kUartD;
 
     // The packager's /arm-io/bluetooth node (it is also the IOService bluetoothd finds by name). The patch must be
     // whole Write_RAM records ending in Launch_RAM before the chip ever sees it.
@@ -1219,11 +1487,19 @@ bool SwitchBluetooth::start(IOService *provider)
     }
 
     setupPins();
-    setupUart();
+    hwReady = true;
+    gate->runAction([](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+        auto *self = static_cast<SwitchBluetooth *>(owner);
+        self->uartStartDone = false;
+        self->beginSetupUart(true, kInitBaud, kUartDoneStart);
+        while (!self->uartStartDone)
+            self->gate->commandSleep(&self->uartStartDone, THREAD_UNINT);
+        return kIOReturnSuccess;
+    });
 
     // UART-D's level interrupt (switch_interrupt_nub sleeps until ArmCpu has the GIC up).
     IOService *nub = switch_interrupt_nub(kIntid, false);
-    irq = nub ? IOFilterInterruptEventSource::filterInterruptEventSource(this, &SwitchBluetooth::action,
+    irq = nub ? IOFilterInterruptEventSource::filterInterruptEventSource(this, &SwitchBluetooth::irqAction,
                                                                          &SwitchBluetooth::filter, nub, 0)
               : nullptr;
     if (!irq || loop->addEventSource(irq) != kIOReturnSuccess) {
@@ -1232,8 +1508,8 @@ bool SwitchBluetooth::start(IOService *provider)
         panic("SwitchBluetooth: cannot attach the UART-D interrupt (INTID %u): %s", kIntid, gic);
     }
     // RX interrupts stay off: setupPins left the core unpowered (see power()); the first flush after power-on enables them.
-    irq->enable();
-    if (IOService *wakeNub = tegra_gpio_interrupt_nub(PH5, TEGRA_GPIO_EDGE_FALLING)) {
+    setIrqEnabled(true);
+    if (IOService *wakeNub = tegra_gpio_interrupt_nub(PH5, TEGRA_GPIO_EDGE_BOTH)) {
         hostWakeIrq = IOInterruptEventSource::interruptEventSource(this, &SwitchBluetooth::hostWakeAction, wakeNub, 0);
         if (hostWakeIrq && loop->addEventSource(hostWakeIrq) == kIOReturnSuccess)
             hostWakeIrq->enable();
@@ -1248,8 +1524,12 @@ bool SwitchBluetooth::start(IOService *provider)
         IOLog("SwitchBluetooth: TX DMA off (%s): TX by THR-empty interrupt\n", why);
     // RX by DMA (header "RX by APB DMA"): PIO without it. DMA mode starts at the first flush after power-on.
     char rxWhy[128] = "no DMA-able memory for its buffer";
-    if (tegra_apbdma_alloc(SWITCH_BT_RX_DMA_WORDS * 4, &rxBuf))
+    if (tegra_apbdma_alloc(SWITCH_BT_RX_DMA_WORDS * 4, &rxBuf)) {
+        switch_dcache_invalidate(rxBuf.va, rxBuf.size);
         rxDma = tegra_apbdma_open(TEGRA_APBDMA_CH_UARTD_RX, loop, &SwitchBluetooth::rxDone, this, rxWhy, sizeof(rxWhy));
+        if (!rxDma)
+            tegra_apbdma_free(&rxBuf);
+    }
     if (!rxDma)
         IOLog("SwitchBluetooth: RX DMA off (%s): RX by interrupt per FIFO trigger\n", rxWhy);
 
@@ -1258,6 +1538,204 @@ bool SwitchBluetooth::start(IOService *provider)
     tio.c_ispeed = tio.c_ospeed = kFastBaud;
     registerService();
     return true;
+}
+
+void SwitchBluetooth::teardown()
+{
+    if (__atomic_exchange_n(&tornDown, true, __ATOMIC_ACQ_REL))
+        return;
+    SwitchBluetooth *expected = this;
+    (void)__atomic_compare_exchange_n(&gDriver, &expected, static_cast<SwitchBluetooth *>(nullptr), false,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    if (control) {
+        (void)ctl_deregister(control);
+        control = nullptr;
+    }
+    bool needRxDmaStop = false;
+    if (loop && gate && gate->getWorkLoop() == loop) {
+        onLoop([&] {
+            if (bringUpTimer)
+                bringUpTimer->cancelTimeout();
+            if (baudTimer)
+                baudTimer->cancelTimeout();
+            if (uartTimer)
+                uartTimer->cancelTimeout();
+            if (injectTimer)
+                injectTimer->cancelTimeout();
+            if (coexTimer)
+                coexTimer->cancelTimeout();
+            if (lpmTimer)
+                lpmTimer->cancelTimeout();
+            if (stuckTimer)
+                stuckTimer->cancelTimeout();
+            lpmTimerArmed = false;
+            if (hostWakeIrq)
+                hostWakeIrq->disable();
+            setIrqEnabled(false);
+            if (workSignal)
+                workSignal->disable();
+            if (hwReady && uart && gpio && hwLock) {
+                asleep = true;
+                power(false);
+                const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
+                txQuiesced = true;
+                ier = 0;
+                switch_mmio_write32(uart, IER, 0);
+                needRxDmaStop = rxDmaStopPending;
+                rxDmaOn = rxDmaArmed = rxDmaStopPending = rxDmaStopKeep = rxDmaStopArmed = false;
+                __atomic_store_n(&txDmaBytes, 0u, __ATOMIC_RELEASE);
+                IOSimpleLockUnlockEnableInterrupt(hwLock, s);
+            }
+            if (offloadLock) {
+                const IOInterruptState s = IOSimpleLockLockDisableInterrupt(offloadLock);
+                offloadStopping = true;
+                offloadBringUpPropsPending = false;
+                offloadErrorPropPending = false;
+                offloadAddrPending = false;
+#if DEVELOPMENT || DEBUG
+                offloadRomAllocPending = false;
+                offloadRomFlushPending = false;
+#endif
+                IOSimpleLockUnlockEnableInterrupt(offloadLock, s);
+            }
+            uartStep = kUartIdle;
+            uartDone = kUartDoneNone;
+            uartFifoAfterDmaStop = false;
+            if (!sleepDone) {
+                sleepDone = true;
+                gate->commandWakeup(&sleepDone, true);
+            }
+            if (!uartStartDone) {
+                uartStartDone = true;
+                gate->commandWakeup(&uartStartDone, true);
+            }
+            if (!connectFlushDone) {
+                connectAborted = true;
+                connectFlushDone = true;
+                gate->commandWakeup(&connectFlushDone, true);
+            }
+            if (!wakeDone) {
+                wakeDone = true;
+                gate->commandWakeup(&wakeDone, true);
+            }
+        });
+    } else if (offloadLock) {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(offloadLock);
+        offloadStopping = true;
+        offloadBringUpPropsPending = false;
+        offloadErrorPropPending = false;
+        offloadAddrPending = false;
+#if DEVELOPMENT || DEBUG
+        offloadRomAllocPending = false;
+        offloadRomFlushPending = false;
+#endif
+        IOSimpleLockUnlockEnableInterrupt(offloadLock, s);
+    }
+    if (offloadCall) {
+        (void)thread_call_cancel_wait(offloadCall);
+        thread_call_free(offloadCall);
+        offloadCall = nullptr;
+    }
+    if (rxDma) {
+        if (needRxDmaStop)
+            delay_for_interval_with_leeway(kRxDmaSettleUs, 4, NSEC_PER_USEC);
+        tegra_apbdma_stop(rxDma);
+        rxDma = nullptr;
+    }
+    if (txDma) {
+        tegra_apbdma_stop(txDma);
+        txDma = nullptr;
+    }
+    auto detach = [this](auto *&src) {
+        if (!src)
+            return;
+        if (loop && src->getWorkLoop() == loop)
+            loop->removeEventSource(src);
+        OSSafeReleaseNULL(src);
+    };
+    auto detachTimer = [&](IOTimerEventSource *&t) {
+        if (t)
+            t->cancelTimeout();
+        detach(t);
+    };
+    if (irq) {
+        setIrqEnabled(false);
+        detach(irq);
+    }
+    if (hostWakeIrq) {
+        hostWakeIrq->disable();
+        detach(hostWakeIrq);
+    }
+    detachTimer(bringUpTimer);
+    detachTimer(baudTimer);
+    detachTimer(uartTimer);
+    detachTimer(injectTimer);
+    detachTimer(coexTimer);
+    detachTimer(lpmTimer);
+    detachTimer(stuckTimer);
+    if (workSignal) {
+        workSignal->disable();
+        detach(workSignal);
+    }
+    detach(gate);
+    OSSafeReleaseNULL(loop);
+    if (rxBuf.memory)
+        tegra_apbdma_free(&rxBuf);
+    if (txBuf.memory) {
+        tegra_apbdma_free(&txBuf);
+        tx.data = nullptr;
+    } else if (tx.data) {
+        IOFreeData(tx.data, kRingBytes);
+        tx.data = nullptr;
+    }
+    if (rx.data) {
+        IOFreeData(rx.data, kRingBytes);
+        rx.data = nullptr;
+    }
+    if (clientTxData) {
+        IOFreeData(clientTxData, kClientTxBytes);
+        clientTxData = nullptr;
+    }
+    OSSafeReleaseNULL(patch);
+#if DEVELOPMENT || DEBUG
+    for (size_t i = 0; i < SWITCH_BT_ROM_DUMP_REGIONS; ++i) {
+        if (romDump[i].data)
+            IOFreeData(romDump[i].data, romDump[i].capacity);
+        romDump[i] = {};
+        if (buRomSlots[i].data)
+            IOFreeData(buRomSlots[i].data, buRomSlots[i].capacity);
+        buRomSlots[i] = {};
+        if (offloadRomAllocSlots[i].data)
+            IOFreeData(offloadRomAllocSlots[i].data, offloadRomAllocSlots[i].capacity);
+        offloadRomAllocSlots[i] = {};
+    }
+#endif
+#if SWITCH_BT_STATS
+    if (coexLock) {
+        IOSimpleLockFree(coexLock);
+        coexLock = nullptr;
+    }
+#endif
+    if (offloadLock) {
+        IOSimpleLockFree(offloadLock);
+        offloadLock = nullptr;
+    }
+    if (hwLock) {
+        IOSimpleLockFree(hwLock);
+        hwLock = nullptr;
+    }
+}
+
+void SwitchBluetooth::stop(IOService *provider)
+{
+    teardown();
+    IOService::stop(provider);
+}
+
+void SwitchBluetooth::free()
+{
+    teardown();
+    IOService::free();
 }
 
 // UART pads to the UART (GPIO CNF 0 = special function), BT_WAKE asserted (low) and BT_REG_ON low (core off),
@@ -1279,40 +1757,163 @@ void SwitchBluetooth::setupPins()
     (void)switch_mmio_read32(gpio, portReg(PH4, GPIO_OUT));
 }
 
-// Reset and clock UART-D, then hekate uart_init's order with Linux tegra_uart_hw_init's FIFO setup: 8N1, FIFOs on
-// (RX trigger 16, TX trigger 16), 115200, hardware flow control. Interrupts stay off until the event source is up.
-//
-// RX trigger (r15-offload): above 16 bytes, Linux serial-tegra's choice for RX by PIO (UART_FCR_R_TRIG_11), not 8. A
-// controller packet then takes about a third fewer interrupts (the host model in test/switch_bluetooth_rx_test.cpp: a
-// Joy-Con's 59-byte HID report 6 -> 4, an LE advertising report 5 -> 3, a 300-byte ACL burst 18 -> 9.5). A packet's
-// last bytes below the trigger still come by the RX timeout, 4 characters (13 us at 3 Mbaud) after the last one, as
-// before for any packet that did not end on a trigger: no byte waits longer than that timeout plus the interrupt's own
-// latency (19 us in the model, the same worst case as at 8). The FIFO's other 15 bytes are 50 us at 3 Mbaud; past
-// that RTS holds the chip (MCR RTS_EN), as when the ring is full, so nothing is lost.
-void SwitchBluetooth::setupUart(bool rts)
+// Reset and clock UART-D asynchronously on uartTimer: 8N1, FIFOs on (RX trigger 16, TX trigger 16), target baud,
+// hardware flow control.
+void SwitchBluetooth::beginSetupUart(bool rts, uint32_t rate, UartDone done)
 {
+    uartTimer->cancelTimeout();
+    uartSetupRts = rts;
+    uartSetupBaud = rate;
+    uartDone = done;
+    uartFifoAfterDmaStop = false;
+    uartStep = kUartSetupReset;
     switch_mmio_write32(car, RST_DEV_U_SET, kUartDBit);
     switch_mmio_write32(car, CLK_ENB_U_SET, kUartDBit);
     switch_mmio_write32(car, CLK_SOURCE_UARTD, 0);
-    IODelay(10);
-    switch_mmio_write32(car, RST_DEV_U_CLR, kUartDBit);
-    (void)switch_mmio_read32(car, RST_DEVICES_U);
+    uartTimer->setTimeoutUS(10);
+}
 
-    IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
-    switch_mmio_write32(uart, IER, 0);
-    switch_mmio_write32(uart, LCR, LCR_8N1);
-    switch_mmio_write32(uart, IRDA_CSR, 0);  // no line inversion left behind
-    switch_mmio_write32(uart, FCR, FCR_ENABLE);
-    (void)switch_mmio_read32(uart, SPR);
-    IOSimpleLockUnlockEnableInterrupt(hwLock, s);
-    IODelay(20);
-    s = IOSimpleLockLockDisableInterrupt(hwLock);
-    setBaudLocked(kInitBaud);
-    switch_mmio_write32(uart, FCR, FCR_ENABLE | FCR_CLEAR_RX | FCR_CLEAR_TX | FCR_RX_TRIG_16 | FCR_TX_TRIG_16);
-    switch_mmio_write32(uart, MCR, rts ? MCR_CTS_EN | MCR_RTS_EN | MCR_RTS : MCR_CTS_EN);
-    (void)switch_mmio_read32(uart, SPR);
-    IOSimpleLockUnlockEnableInterrupt(hwLock, s);
-    IODelay(100);
+void SwitchBluetooth::cancelUartOps(bool restoreFifo)
+{
+    uartTimer->cancelTimeout();
+    if (restoreFifo && uartStep == kUartFifoResetOff && hwLock) {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
+        switch_mmio_write32(uart, FCR, kFifoResetFcr | FCR_ENABLE);
+        (void)switch_mmio_read32(uart, SPR);
+        IOSimpleLockUnlockEnableInterrupt(hwLock, s);
+    }
+    uartStep = kUartIdle;
+    uartDone = kUartDoneNone;
+    uartFifoAfterDmaStop = false;
+    if (!connectFlushDone) {
+        client = 0;
+        connectAborted = true;
+        connectFlushDone = true;
+        gate->commandWakeup(&connectFlushDone, true);
+    }
+}
+
+void SwitchBluetooth::uartTimerFired(OSObject *owner, IOTimerEventSource *)
+{
+    static_cast<SwitchBluetooth *>(owner)->stepUartTimer();
+}
+
+void SwitchBluetooth::stepUartTimer()
+{
+    switch (uartStep) {
+    case kUartIdle:
+        return;
+    case kUartDmaStopWait:
+        completeRxDmaStop();
+        return;
+    case kUartSetupReset: {
+        switch_mmio_write32(car, RST_DEV_U_CLR, kUartDBit);
+        (void)switch_mmio_read32(car, RST_DEVICES_U);
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
+        switch_mmio_write32(uart, IER, 0);
+        switch_mmio_write32(uart, LCR, LCR_8N1);
+        switch_mmio_write32(uart, IRDA_CSR, 0);
+        switch_mmio_write32(uart, FCR, FCR_ENABLE);
+        (void)switch_mmio_read32(uart, SPR);
+        IOSimpleLockUnlockEnableInterrupt(hwLock, s);
+        uartStep = kUartSetupFifo;
+        uartTimer->setTimeoutUS(20);
+        return;
+    }
+    case kUartSetupFifo: {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
+        setBaudLocked(uartSetupBaud);
+        switch_mmio_write32(uart, FCR, FCR_ENABLE | FCR_CLEAR_RX | FCR_CLEAR_TX | FCR_RX_TRIG_16 | FCR_TX_TRIG_16);
+        switch_mmio_write32(uart, MCR, uartSetupRts ? MCR_CTS_EN | MCR_RTS_EN | MCR_RTS : MCR_CTS_EN);
+        (void)switch_mmio_read32(uart, SPR);
+        IOSimpleLockUnlockEnableInterrupt(hwLock, s);
+        uartStep = kUartSetupSettle;
+        uartTimer->setTimeoutUS(100);
+        return;
+    }
+    case kUartSetupSettle: {
+        uartStep = kUartIdle;
+        const UartDone done = uartDone;
+        uartDone = kUartDoneNone;
+        if (done == kUartDoneStart) {
+            uartStartDone = true;
+            gate->commandWakeup(&uartStartDone, true);
+        } else if (done == kUartDoneWake) {
+            if (slept) {
+                finishFlushRx();
+                const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
+                switch_mmio_write32(uart, MCR, MCR_CTS_EN | MCR_RTS_EN | MCR_RTS);
+                IOSimpleLockUnlockEnableInterrupt(hwLock, s);
+                setBtWake(true);
+                switch_power_journal("SwitchBluetooth: wake: UART-D at %u baud again, awake LPM %s", baud,
+                                     lpmEnabled ? "on" : "off");
+            }
+            finishWakeOnLoop();
+            wakeDone = true;
+            gate->commandWakeup(&wakeDone, true);
+        }
+        return;
+    }
+    case kUartFifoResetOff: {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
+        switch_mmio_write32(uart, FCR, kFifoResetFcr | FCR_CLEAR_RX);
+        switch_mmio_write32(uart, FCR, kFifoResetFcr | FCR_ENABLE);
+        (void)switch_mmio_read32(uart, SPR);
+        IOSimpleLockUnlockEnableInterrupt(hwLock, s);
+        uartStep = kUartFifoResetOn;
+        uartTimer->setTimeoutUS(20);
+        return;
+    }
+    case kUartFifoResetOn: {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
+        switch_mmio_write32(uart, IER, ier);
+        IOSimpleLockUnlockEnableInterrupt(hwLock, s);
+        uartStep = kUartIdle;
+        const UartDone done = uartDone;
+        uartDone = kUartDoneNone;
+        if (done == kUartDoneReenableRx) {
+            const IOInterruptState s2 = IOSimpleLockLockDisableInterrupt(hwLock);
+            if (chipOn && !__atomic_load_n(&rxFault, __ATOMIC_RELAXED) &&
+                !__atomic_load_n(&rxStalled, __ATOMIC_RELAXED) && !asleep) {
+                ier |= IER_RX;
+                switch_mmio_write32(uart, IER, ier);
+            }
+            IOSimpleLockUnlockEnableInterrupt(hwLock, s2);
+        } else if (done == kUartDoneSendReset) {
+            finishFlushRx();
+            if (!asleep && state == kBusy && buPhase == kBuResetCmd)
+                sendKernelCmd(OP_RESET, nullptr, 0, kCommandMs, kBuResetCmd);
+        } else if (done == kUartDoneSendPostReset) {
+            finishFlushRx();
+            if (!asleep && state == kBusy && buPhase == kBuPostResetCmd)
+                sendKernelCmd(OP_RESET, nullptr, 0, kCommandMs, kBuPostResetCmd);
+        } else if (done == kUartDoneAfterBaud) {
+            finishFlushRx();
+            if (!asleep && state == kBusy && buPhase == kBuBaudSettle) {
+                const BuPhase next = buAfterBaud;
+                buAfterBaud = kBuIdle;
+                if (next == kBuResetCmd) {
+                    sendKernelCmd(OP_RESET, nullptr, 0, kCommandMs, kBuResetCmd);
+                } else if (next == kBuPostResetCmd) {
+                    sendKernelCmd(OP_RESET, nullptr, 0, kCommandMs, kBuPostResetCmd);
+                } else if (next == kBuFastSettle) {
+                    sendKernelCmd(OP_READ_VERSION, nullptr, 0, kCommandMs, kBuFastVerify);
+                } else if (next == kBuFastVerify) {
+                    finishFastSwitch(false);
+                }
+            }
+        } else if (done == kUartDoneClientConnect) {
+            finishFlushRx();
+            if (!asleep && client != 0)
+                setMode(kClient);
+            else
+                connectAborted = true;
+            connectFlushDone = true;
+            gate->commandWakeup(&connectFlushDone, true);
+        }
+        return;
+    }
+    }
 }
 
 // hekate clock_uart_use_src_div + uart_init. 3 M and 1 M come from PLLP through the fractional divider (8.5 ->
@@ -1354,32 +1955,23 @@ void SwitchBluetooth::finishHostBaud()
     IOSimpleLockUnlockEnableInterrupt(hwLock, s);
 }
 
+void SwitchBluetooth::baudTimerFired(OSObject *owner, IOTimerEventSource *)
+{
+    auto *self = static_cast<SwitchBluetooth *>(owner);
+    if (!self->pendingBaudSettle)
+        return;
+    self->pendingBaudSettle = false;
+    self->finishHostBaud();
+}
+
 // ---- Interrupt path ----------------------------------------------------------------------------------------------
 
-// Primary interrupt context on CPU0 (every SPI targets it). Services the UART until IIR reports nothing pending, so
-// the level line drops; returns true when the work loop has something to deliver or a writer to wake. RX is bounded
-// to kIrqRxBudget bytes per interrupt: once that is spent (or the ring fills) drainRx masks the RX interrupts and
-// rxStalled is set, so the level line drops and this cannot be re-entered until deliver() drains the ring and
-// re-enables RX. A real producer/consumer hand-off, no re-fire storm, no polling: CPU0 is never pinned here, so the
-// GPU fence interrupt it shares CPU0 with is not starved. Nor by a condition that no read clears: that masks RX (and,
-// should something else be left, every source) before the filter returns, so the line drops either way.
-//
-// Received bytes wake the work loop once per controller packet in client mode, not at every RX FIFO trigger (16 bytes,
-// ~53 us at 3 Mbaud: about 60 wakeups for one 1021-byte ACL packet of an A2DP stream): the filter frames the H4
-// stream it puts in the ring (frameByteLocked) and wakes the work loop when a packet has ended there, when the line
-// went idle (RX timeout: the controller paused, a packet's last bytes below the FIFO trigger come this way anyway), and
-// for whatever the work loop must see at once (RX stalled, a fault, a line error, framing it could not follow). Bytes
-// in the middle of a packet stay in the ring until its end, which is the earliest the client could use them: no packet
-// reaches bluetoothd later than before. frameRx's framing is the reference, and deliver() puts the filter's back in step
-// with it whenever the ring is empty (syncFramerLocked). The kernel's own HCI (bring-up) keeps a wakeup per interrupt.
-//
-// DMA mode (header "RX by APB DMA"): a receive condition (EORD, RX timeout, line status) masks the RX sources as
-// serial-tegra's tegra_uart_isr does (RDI written on, then every RX source off: that clears EORD); once IIR is clear
-// what the channel moved is taken (rxDmaIdleLocked) and the sources come back.
+// Primary interrupt context on CPU0 (every SPI targets it). Always returns false so GIC INTID 122 stays enabled
+// across workloop dispatch; wakes the workloop through the lock-free SwitchBluetoothWorkSignal.
 bool SwitchBluetooth::filter(OSObject *owner, IOFilterInterruptEventSource *)
 {
     auto *self = static_cast<SwitchBluetooth *>(owner);
-#if DEVELOPMENT || DEBUG
+#if SWITCH_BT_STATS
     const uint64_t entered = mach_absolute_time();
 #endif
     bool work = false;
@@ -1417,8 +2009,6 @@ bool SwitchBluetooth::filter(OSObject *owner, IOFilterInterruptEventSource *)
                     ++self->lineErrors;
                     dmaLineError = true;
                 }
-                // T210's BI/FIFOE that stays with the FIFO empty (drainRx): PIO's FIFO reset and fault counting take
-                // it.
                 dmaStuck |= ((lsr & LSR_DR) == 0u) && ((lsr & (LSR_BI | LSR_FIFOE)) != 0u);
             }
             continue;
@@ -1439,36 +2029,32 @@ bool SwitchBluetooth::filter(OSObject *owner, IOFilterInterruptEventSource *)
             (void)switch_mmio_read32(self->uart, MSR);
             break;
         default:
-            break;  // 5 and 7: T210's break indications (serial-tegra), receive side like the line status
+            break;
         }
-        // RX masked (budget spent, ring full, or a fault): the work loop drains and, but for a fault, re-enables it.
-        if (self->rxStalled || self->rxFault)
+        if (__atomic_load_n(&self->rxStalled, __ATOMIC_RELAXED) || __atomic_load_n(&self->rxFault, __ATOMIC_RELAXED))
             done = true;
     }
     if (dmaRx)
         rxWork |= self->rxDmaIdleLocked(idle, dmaLineError);
     if (dmaStuck) {
-        self->leaveRxDmaLocked(true);  // PIO until the next flush; its next interrupt resets the FIFO (drainRx)
+        (void)self->leaveRxDmaLocked(true);
         rxWork = true;
     }
-    // The middle of a packet: its end wakes the work loop (above).
-    if (rxWork && self->framePackets && !self->rxFrame.lost && !self->rxPacketDone && !idle && !self->rxStalled &&
-        !self->rxFault && self->lineErrors == errorsBefore)
+    const bool stalled = __atomic_load_n(&self->rxStalled, __ATOMIC_RELAXED);
+    const bool faulted = __atomic_load_n(&self->rxFault, __ATOMIC_RELAXED);
+    if (rxWork && self->framePackets && !self->rxFrame.lost && !self->rxPacketDone && !idle && !stalled && !faulted &&
+        self->lineErrors == errorsBefore)
         rxWork = false;
     if (rxWork)
         self->rxPacketDone = false;
     work |= rxWork;
     if (!done) {
-        // kFilterRounds conditions and IIR still reports one. All but THRE and modem status (both cleared above) are
-        // receive conditions, so RX goes off; anything left after that takes every source with it.
         self->maskRxFaultLocked("an IIR condition no read clears");
         if (!(switch_mmio_read32(self->uart, IIR) & IIR_NO_INT)) {
             self->ier = 0;
             switch_mmio_write32(self->uart, IER, 0);
         }
     }
-    // Counted for describe(): a steady rate of these is an interrupt source the loop above does not clear. kIdleStorm
-    // of them in a row within kIdleStormNs is the line re-firing with nothing to clear: RX goes off, then every source.
     if (self->rx.head == rxBefore && self->tx.tail == txBefore && self->rxResets == resetsBefore &&
         self->rxFaults == faultsBefore) {
         ++self->idleIrqs;
@@ -1477,10 +2063,10 @@ bool SwitchBluetooth::filter(OSObject *owner, IOFilterInterruptEventSource *)
             self->idleSince = now;
         if (self->idleRun >= kIdleStorm) {
             if (now - self->idleSince < self->idleStormAbs) {
-                if (!self->stormCleared) {  // serial-tegra's way to drop latched interrupts first
+                if (!self->stormCleared) {
                     self->clearInterruptsLocked();
                     self->stormCleared = true;
-                } else if (!self->rxFault) {
+                } else if (!__atomic_load_n(&self->rxFault, __ATOMIC_RELAXED)) {
                     self->maskRxFaultLocked("an interrupt storm with IIR clear");
                 } else {
                     self->ier = 0;
@@ -1493,24 +2079,27 @@ bool SwitchBluetooth::filter(OSObject *owner, IOFilterInterruptEventSource *)
         self->idleRun = 0;
         self->stormCleared = false;
     }
-    work |= self->rxFaults != faultsBefore;  // the work loop runs once more; RX comes back at a flush or a send
-    work |= self->rxDmaFailed != nullptr;    // its one line
-#if DEVELOPMENT || DEBUG
+    work |= self->rxFaults != faultsBefore;
+    work |= __atomic_load_n(&self->rxDmaFailed, __ATOMIC_ACQUIRE) != nullptr;
+    uint32_t workBits = work ? kWorkDeliver : 0u;
+    if (self->rxDmaStopPending)
+        workBits |= kWorkRxDmaStop;
+    if (self->rxFifoResetPending)
+        workBits |= kWorkRxFifoReset;
+#if SWITCH_BT_STATS
     self->isrTicks += mach_absolute_time() - entered;
 #endif
     IOSimpleLockUnlock(self->hwLock);
-    if (work)
-        self->actionDue = true;
-    return work;
+    if (workBits && self->workSignal)
+        self->workSignal->trigger(workBits);
+    return false;
 }
 
+void SwitchBluetooth::irqAction(OSObject *, IOInterruptEventSource *, int)
+{}
+
 // hwLock held. Reading LSR clears its error bits, so they are counted here; a byte with an error is still kept
-// (H4 resynchronises on the next packet type). The FIFO is drained until it empties, the ring fills, or this
-// interrupt's byte budget is spent. In the latter two cases the RX interrupts are masked and rxStalled is set: the
-// rest stays in the FIFO, where RTS holds the chip, and deliver() drains the ring and re-enables RX. Bounding the
-// batch keeps one interrupt short so CPU0 is not pinned by a sender that outruns the slow UART MMIO. With
-// stallWhenSpent false (resumeRx) a spent budget just stops the drain and RX stays on: only a full ring stalls.
-// A break character, or a stuck BI/FIFOE that the FIFO reset does not cure, is a fault event (rxFaultEventLocked).
+// (H4 resynchronises on the next packet type).
 bool SwitchBluetooth::drainRx(uint32_t &budget, bool stallWhenSpent)
 {
     uint32_t head = rx.head;
@@ -1524,28 +2113,27 @@ bool SwitchBluetooth::drainRx(uint32_t &budget, bool stallWhenSpent)
             if (head - tail == kRingBytes || stallWhenSpent) {
                 ier &= ~IER_RX;
                 switch_mmio_write32(uart, IER, ier);
-                rxStalled = true;
+                __atomic_store_n(&rxStalled, true, __ATOMIC_RELEASE);
             }
             break;
         }
         const uint8_t byte = static_cast<uint8_t>(switch_mmio_read32(uart, THR));
         rx.data[head++ & (kRingBytes - 1)] = byte;
         if (lsr & LSR_ERRORS)
-            rxFrame.lost = true;  // the byte may not be the one sent: framing unknown till the sync
+            rxFrame.lost = true;
         frameByteLocked(byte);
         --budget;
         any = true;
-        if (lsr & LSR_BI) {  // the line was low for a whole character: nothing drives it
+        if (lsr & LSR_BI) {
             if (rxFaultEventLocked("the line held low (break)"))
                 break;
         } else if (!(lsr & LSR_ERRORS)) {
-            rxFaultRun = 0;  // a good byte: what came before was a glitch
+            rxFaultRun = 0;
         }
     }
-    // T210 (serial-tegra tegra_uart_decode_rx_error): a break, or an errored character, can leave BI or FIFOE set with
-    // the FIFO empty, and the line-status interrupt then stays asserted until the RX FIFO is reset. Defer the reset to
-    // the work loop so the primary ISR never spins with interrupts disabled.
-    if (!rxFault && !(lsr & LSR_DR) && (lsr & (LSR_BI | LSR_FIFOE)) && !rxFaultEventLocked("a stuck BI/FIFOE")) {
+    // T210 (serial-tegra tegra_uart_decode_rx_error): defer RX FIFO reset for stuck BI/FIFOE to the work loop.
+    if (!__atomic_load_n(&rxFault, __ATOMIC_RELAXED) && !(lsr & LSR_DR) && (lsr & (LSR_BI | LSR_FIFOE)) &&
+        !rxFaultEventLocked("a stuck BI/FIFOE")) {
         ier &= ~IER_RX;
         switch_mmio_write32(uart, IER, ier);
         rxFifoResetPending = true;
@@ -1553,19 +2141,16 @@ bool SwitchBluetooth::drainRx(uint32_t &budget, bool stallWhenSpent)
     }
     rxBytes += head - rx.head;
     __atomic_store_n(&rx.head, head, __ATOMIC_RELEASE);
-    return any || rxStalled || rxFault || rxFifoResetPending;
+    return any || __atomic_load_n(&rxStalled, __ATOMIC_RELAXED) || __atomic_load_n(&rxFault, __ATOMIC_RELAXED) ||
+           rxFifoResetPending;
 }
 
-// hwLock held. One more byte of the controller's H4 stream in the ring (filter): rxPacketDone when it ends a packet.
-// Anything that is not an H4 packet type loses the framing until the next sync.
 void SwitchBluetooth::frameByteLocked(uint8_t byte)
 {
     if (switch_bt_h4_frame_byte(&rxFrame, byte))
         rxPacketDone = true;
 }
 
-// hwLock held, work loop, client mode, the ring empty: the filter's framing set to frameRx's, the reference. Between
-// packets, or in the payload of one with rxPacketLeft bytes still to come; lost while frameRx's is.
 void SwitchBluetooth::syncFramerLocked()
 {
     rxFrame = {};
@@ -1577,7 +2162,6 @@ void SwitchBluetooth::syncFramerLocked()
     }
 }
 
-// hwLock held. One break or stuck-error event; true when it masked RX: kFaultRun of them with no good byte between.
 bool SwitchBluetooth::rxFaultEventLocked(const char *what)
 {
     if (++rxFaultRun < kFaultRun)
@@ -1586,26 +2170,18 @@ bool SwitchBluetooth::rxFaultEventLocked(const char *what)
     return true;
 }
 
-// hwLock held. The receiver reports a condition no read or FIFO reset clears: the line held low (a core that is not
-// driving its TX, e.g. not yet up or gone), an IIR condition the filter cannot clear, or a line that re-fires with
-// none. Left enabled, its level line re-fires the moment the filter returns and pins CPU0, and with it whatever thread
-// ran there: a flush or the work loop thread, either holding the work-loop gate, so every later runAction (bring-up,
-// connect) waits for good. RX stays off until the next flush (every bring-up step, every connect) or send (kickTx);
-// ctlConnect brings the chip up again if it faulted since. checkDelivery sees RX disabled: no lost interrupt.
 void SwitchBluetooth::maskRxFaultLocked(const char *what)
 {
-    leaveRxDmaLocked(true);  // DMA mode too ends here; the next flush starts it again
+    (void)leaveRxDmaLocked(true);
     ier &= ~IER_RX;
     switch_mmio_write32(uart, IER, ier);
-    if (!rxFault)
+    if (!__atomic_load_n(&rxFault, __ATOMIC_RELAXED))
         ++rxFaults;
-    rxFault = true;
+    __atomic_store_n(&rxFault, true, __ATOMIC_RELEASE);
     rxFaultRun = 0;
     lastFault = what;
 }
 
-// hwLock held. serial-tegra's tegra_uart_set_termios before it changes the configuration: "Clear all interrupts" by
-// writing IER with RDI set, then 0, reading each back; IER as it was afterwards.
 void SwitchBluetooth::clearInterruptsLocked()
 {
     switch_mmio_write32(uart, IER, ier | IER_RDI);
@@ -1615,13 +2191,12 @@ void SwitchBluetooth::clearInterruptsLocked()
     switch_mmio_write32(uart, IER, ier);
 }
 
-// hwLock held. Tops the TX FIFO up from the ring; THRI stays enabled while the ring has bytes. With TX DMA (header): a
-// transfer in flight owns the tail (nothing to do until txDone); from an aligned tail, whole 16-byte bursts up to the
-// ring's end start one; otherwise PIO takes the bytes up to the next 4-byte boundary, or the last ones below 16.
 bool SwitchBluetooth::fillTx()
 {
-    if (txDmaBytes) {
-        if (ier & IER_THRI) {  // the FIFO stays below the trigger while the channel fills it
+    if (txQuiesced)
+        return false;
+    if (__atomic_load_n(&txDmaBytes, __ATOMIC_RELAXED) != 0u) {
+        if (ier & IER_THRI) {
             ier &= ~IER_THRI;
             switch_mmio_write32(uart, IER, ier);
         }
@@ -1634,20 +2209,24 @@ bool SwitchBluetooth::fillTx()
         const uint32_t at = tail & (kRingBytes - 1);
         const uint32_t run = head - tail < kRingBytes - at ? head - tail : kRingBytes - at;
         if (!(at & 3) && run >= 16) {
-            txDmaBytes = run & ~15u;
-            switch_dcache_clean(tx.data + at, txDmaBytes);
+            const uint32_t bytes = run & ~15u;
+            __atomic_store_n(&txDmaBytes, bytes, __ATOMIC_RELEASE);
+            switch_dcache_clean(tx.data + at, bytes);
             if (ier & IER_THRI) {
                 ier &= ~IER_THRI;
                 switch_mmio_write32(uart, IER, ier);
             }
+            // Snapshot interrupts before start (so fast CPU0 completion is never masked) and generation after.
+            txDmaIrqsAtStart = tegra_apbdma_interrupts(txDma);
             tegra_apbdma_start_once(txDma, static_cast<uint32_t>(kUartPA + kUartD + THR), TEGRA_APBDMA_REQ_UARTD,
-                                    txBuf.pa + at, txDmaBytes);
+                                    txBuf.pa + at, bytes);
+            txDmaGen = tegra_apbdma_generation(txDma);
             return txWanted;
         }
-        const uint32_t piece = (at & 3) ? 4 - (at & 3) : run;  // to the boundary, or the short rest of the run
+        const uint32_t piece = (at & 3) ? 4 - (at & 3) : run;
         stop = tail + (piece < run ? piece : run);
     }
-    while (tail != stop && !(switch_mmio_read32(uart, LSR) & LSR_TXFIFO_FULL))
+    while (tail != stop && !(readLsrLocked() & LSR_TXFIFO_FULL))
         switch_mmio_write32(uart, THR, tx.data[tail++ & (kRingBytes - 1)]);
     txBytes += tail - tx.tail;
     __atomic_store_n(&tx.tail, tail, __ATOMIC_RELEASE);
@@ -1658,22 +2237,20 @@ bool SwitchBluetooth::fillTx()
     return txWanted;
 }
 
-// Thread context: starts transmission of what was just queued and arms THRI for the rest. RX masked for a fault comes
-// back here too: what is sent now gets an answer, and reading it is what clears a receiver left waiting on data. The
-// fault, if it is still there, masks RX again within an interrupt or two (one more fault per send at most).
 void SwitchBluetooth::kickTx()
 {
     setBtWake(true);
     const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
     (void)fillTx();
     uint32_t want = ier;
-    if (tx.used() && !txDmaBytes)
-        want |= IER_THRI;  // a DMA transfer in flight ends by its own interrupt (txDone)
-    if (rxFault && chipOn && !rxStalled) {
-        want |= IER_RX;
-        rxFault = false;
+    if (tx.used() && __atomic_load_n(&txDmaBytes, __ATOMIC_RELAXED) == 0u)
+        want |= IER_THRI;
+    if (__atomic_load_n(&rxFault, __ATOMIC_RELAXED) && chipOn && !__atomic_load_n(&rxStalled, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&rxFault, false, __ATOMIC_RELEASE);
         rxFaultRun = 0;
         stormCleared = false;
+        if (!rxDmaStopPending && !rxFifoResetPending && uartStep == kUartIdle)
+            want |= IER_RX;
     }
     if (want != ier) {
         ier = want;
@@ -1682,62 +2259,69 @@ void SwitchBluetooth::kickTx()
     IOSimpleLockUnlockEnableInterrupt(hwLock, s);
 }
 
-// Primary interrupt context, CPU0 (TegraAPBDMA.h): channel 2's end of count. The transfer's bytes leave the ring, what
-// follows starts (the next transfer or PIO with THRI), and a waiting writer is woken through the work loop.
 void SwitchBluetooth::txDone(void *context)
 {
     auto *self = static_cast<SwitchBluetooth *>(context);
-#if DEVELOPMENT || DEBUG
+#if SWITCH_BT_STATS
     const uint64_t entered = mach_absolute_time();
 #endif
     IOSimpleLockLock(self->hwLock);
-    if (self->txDmaBytes) {
-        __atomic_store_n(&self->tx.tail, self->tx.tail + self->txDmaBytes, __ATOMIC_RELEASE);
-        self->txBytes += self->txDmaBytes;
-        self->txDmaBytes = 0;
-        ++self->txDmaRuns;
+    const uint32_t inFlight = __atomic_load_n(&self->txDmaBytes, __ATOMIC_RELAXED);
+    const bool completed = inFlight != 0u && tegra_apbdma_generation(self->txDma) == self->txDmaGen &&
+                           tegra_apbdma_interrupts(self->txDma) != self->txDmaIrqsAtStart &&
+                           !tegra_apbdma_running(self->txDma);
+    if (!completed) {
+#if SWITCH_BT_STATS
+        self->isrTicks += mach_absolute_time() - entered;
+#endif
+        IOSimpleLockUnlock(self->hwLock);
+        return;
     }
-    (void)self->fillTx();
-    if (self->tx.used() && !self->txDmaBytes && !(self->ier & IER_THRI)) {
-        self->ier |= IER_THRI;
-        switch_mmio_write32(self->uart, IER, self->ier);
+    __atomic_store_n(&self->tx.tail, self->tx.tail + inFlight, __ATOMIC_RELEASE);
+    self->txBytes += inFlight;
+    __atomic_store_n(&self->txDmaBytes, 0u, __ATOMIC_RELEASE);
+    ++self->txDmaRuns;
+    if (!self->txQuiesced) {
+        (void)self->fillTx();
+        if (self->tx.used() && __atomic_load_n(&self->txDmaBytes, __ATOMIC_RELAXED) == 0u && !(self->ier & IER_THRI)) {
+            self->ier |= IER_THRI;
+            switch_mmio_write32(self->uart, IER, self->ier);
+        }
     }
     const bool wake = self->txWanted;
-#if DEVELOPMENT || DEBUG
+#if SWITCH_BT_STATS
     self->isrTicks += mach_absolute_time() - entered;
 #endif
     IOSimpleLockUnlock(self->hwLock);
-    if (wake) {
-        self->actionDue = true;
-        self->irq->signalInterrupt();
-    }
+    if (wake && self->workSignal)
+        self->workSignal->trigger(kWorkDeliver);
 }
 
-// hwLock held: a never-booted check failed (header "TX by APB DMA"): the channel stopped, the bytes it moved off the
-// ring, PIO (THRI) for the rest of the boot. The caller logs it, unlocked.
-void SwitchBluetooth::txDmaFailedLocked(uint32_t moved)
+// Called on work loop OUTSIDE hwLock after marking txDmaOff and masking IER_THRI under hwLock.
+void SwitchBluetooth::finishTxDmaFailure(uint32_t moved)
 {
     tegra_apbdma_stop(txDma);
-    if (moved > txDmaBytes)
-        moved = txDmaBytes;
-    __atomic_store_n(&tx.tail, tx.tail + moved, __ATOMIC_RELEASE);
-    txBytes += moved;
-    txDmaBytes = 0;
-    txDmaOff = true;
-    (void)fillTx();
-    if (tx.used() && !(ier & IER_THRI)) {
-        ier |= IER_THRI;
-        switch_mmio_write32(uart, IER, ier);
+    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
+    const uint32_t inFlight = __atomic_load_n(&txDmaBytes, __ATOMIC_RELAXED);
+    if (inFlight != 0u) {
+        const bool completed = tegra_apbdma_interrupts(txDma) != txDmaIrqsAtStart;
+        const uint32_t adv = completed ? inFlight : (moved < inFlight ? moved : inFlight);
+        __atomic_store_n(&tx.tail, tx.tail + adv, __ATOMIC_RELEASE);
+        txBytes += adv;
+        __atomic_store_n(&txDmaBytes, 0u, __ATOMIC_RELEASE);
     }
+    if (!txQuiesced) {
+        (void)fillTx();
+        if (tx.used() && !(ier & IER_THRI)) {
+            ier |= IER_THRI;
+            switch_mmio_write32(uart, IER, ier);
+        }
+    }
+    IOSimpleLockUnlockEnableInterrupt(hwLock, s);
 }
 
 // ---- RX by APB DMA (header "RX by APB DMA") -------------------------------------------------------------------------
 
-// hwLock held, DMA mode. What the transfer shows written since the last take (cache lines invalidated first: the
-// channel does not snoop), a byte a word, into the ring and framing as drainRx puts them. True when bytes were taken. A
-// ring with no room for all of it stalls RX: the rest stays in rxBuf for resumeRx and no transfer starts meanwhile, so
-// the FIFO fills and RTS holds the chip. The first packet after power-on is looked at once a boot (never booted: it is
-// the controller's answer to HCI Reset, an event); a failure marks DMA off, which the caller then leaves.
 bool SwitchBluetooth::takeRxDmaLocked(uint32_t movedBytes, bool ended)
 {
     const uint32_t visible = switch_bt_rx_dma_visible(rxDmaLength, movedBytes, ended, rxDmaTaken);
@@ -1748,8 +2332,14 @@ bool SwitchBluetooth::takeRxDmaLocked(uint32_t movedBytes, bool ended)
     const uint32_t room = kRingBytes - (head - __atomic_load_n(&rx.tail, __ATOMIC_ACQUIRE));
     const uint32_t n = count < room ? count : room;
     if (n) {
+        // rxBuf is DMA-RX-only; outward line alignment guarantees pure dc ivac with no dirty writeback.
+        const size_t startByte = static_cast<size_t>(rxDmaTaken) * sizeof(uint32_t);
+        const size_t alignedStart = startByte & ~(static_cast<size_t>(SWITCH_DCACHE_LINE) - 1);
+        const size_t endByte = startByte + static_cast<size_t>(n) * sizeof(uint32_t);
+        const size_t alignedEnd = (endByte + SWITCH_DCACHE_LINE - 1) & ~(static_cast<size_t>(SWITCH_DCACHE_LINE) - 1);
+        switch_dcache_invalidate_lines(rxBuf.va + alignedStart, alignedEnd - alignedStart);
+        switch_dcache_sync();
         const uint32_t *words = reinterpret_cast<const uint32_t *>(rxBuf.va) + rxDmaTaken;
-        switch_dcache_clean_invalidate(words, static_cast<size_t>(n) * sizeof(*words));
         if (!rxDmaChecked && !rxFrame.lost) {
             rxDmaChecked = true;
             const uint8_t type = static_cast<uint8_t>(words[0]);
@@ -1760,7 +2350,7 @@ bool SwitchBluetooth::takeRxDmaLocked(uint32_t movedBytes, bool ended)
                 snprintf(rxDmaWhy, sizeof(rxDmaWhy), "the first bytes by DMA after power-on were %02x %02x at word %u",
                          type, n > 1 ? static_cast<uint8_t>(words[1]) : 0, rxDmaTaken);
                 rxDmaOff = true;
-                rxDmaFailed = rxDmaWhy;
+                __atomic_store_n(&rxDmaFailed, rxDmaWhy, __ATOMIC_RELEASE);
             }
         }
         for (uint32_t i = 0; i < n; ++i) {
@@ -1773,27 +2363,24 @@ bool SwitchBluetooth::takeRxDmaLocked(uint32_t movedBytes, bool ended)
         rxDmaBytes += n;
         __atomic_store_n(&rx.head, head, __ATOMIC_RELEASE);
     }
-    if (n < count && !rxStalled) {
-        rxStalled = true;
+    if (n < count && !__atomic_load_n(&rxStalled, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&rxStalled, true, __ATOMIC_RELEASE);
         ier &= ~(IER_RX | IER_EORD);
         switch_mmio_write32(uart, IER, ier);
     }
     return n != 0;
 }
 
-// hwLock held, DMA mode, RX sources masked (filter): a line-idle (EORD, RX timeout) or line-status interrupt. What
-// moved is taken, the never-booted FIFO check runs (header), the sources come back unless RX stalled. True when the
-// work loop has something.
 bool SwitchBluetooth::rxDmaIdleLocked(bool idle, bool lineError)
 {
     if (lineError)
-        rxFrame.lost = true;  // an errored byte somewhere in what moved: framing unknown till the sync
+        rxFrame.lost = true;
     bool took = false;
     bool ended = false;
     const uint32_t moved = rxDmaArmed ? tegra_apbdma_moved(rxDma, &ended) : 0;
-    if (rxDmaArmed && ended) {
-        // Ended, its end of count not taken yet: done here, so what waits in the FIFO moves on now (UART-D's INTID is
-        // below the channel's, and its RX timeout would come back first for as long as those bytes waited).
+    const bool completed =
+        rxDmaArmed && (ended || ((tegra_apbdma_interrupts(rxDma) != rxDmaIrqsAtStart) && !tegra_apbdma_running(rxDma)));
+    if (completed) {
         took = endRxDmaLocked();
         if (idle)
             ++rxDmaIdleTakes;
@@ -1803,9 +2390,7 @@ bool SwitchBluetooth::rxDmaIdleLocked(bool idle, bool lineError)
             ++rxDmaIdleTakes;
             if (took)
                 rxDmaProven = true;
-            // Bytes in the FIFO 4 characters after the line went quiet, the transfer running and not moving: the
-            // channel does not serve the UART. Twice in a row with no progress (one that landed just now is not that).
-            const bool waiting = (switch_mmio_read32(uart, LSR) & LSR_DR) != 0u;
+            const bool waiting = (readLsrLocked() & LSR_DR) != 0u;
             if (waiting && rxDmaIdleFull && moved == rxDmaIdleMoved)
                 rxDmaFailedLocked("bytes waited in the FIFO across two line-idle interrupts and the channel took none");
             rxDmaIdleFull = waiting;
@@ -1813,29 +2398,25 @@ bool SwitchBluetooth::rxDmaIdleLocked(bool idle, bool lineError)
         }
     }
     if (rxDmaOff && rxDmaOn)
-        leaveRxDmaLocked(true);
-    if (rxDmaOn && !rxStalled)
+        (void)leaveRxDmaLocked(true);
+    if (rxDmaOn && !__atomic_load_n(&rxStalled, __ATOMIC_RELAXED))
         switch_mmio_write32(uart, IER, ier);
-    return took || lineError || rxStalled || (rxDmaFailed != nullptr);
+    return took || lineError || __atomic_load_n(&rxStalled, __ATOMIC_RELAXED) ||
+           (__atomic_load_n(&rxDmaFailed, __ATOMIC_ACQUIRE) != nullptr);
 }
 
-// hwLock held: the running transfer ended (its end of count, or seen ended first by the UART filter or resumeRx): taken
-// whole, the next one started unless RX stalled. A start clears an end of count the channel's filter has not taken yet
-// (TegraAPBDMA stopLocked), which then finds nothing.
 bool SwitchBluetooth::endRxDmaLocked()
 {
     rxDmaArmed = false;
     ++rxDmaEnds;
     const bool took = takeRxDmaLocked(rxDmaLength * 4, true);
     if (rxDmaOff)
-        leaveRxDmaLocked(true);
-    if (!rxStalled)
+        (void)leaveRxDmaLocked(true);
+    if (!__atomic_load_n(&rxStalled, __ATOMIC_RELAXED))
         armRxDmaLocked();
     return took;
 }
 
-// hwLock held: the next transfer, from word 0 (everything before it taken), as long as the framing says
-// (SwitchBluetoothRxDma.h switch_bt_rx_dma_length).
 void SwitchBluetooth::armRxDmaLocked()
 {
     if (!rxDmaOn || rxDmaArmed)
@@ -1843,207 +2424,325 @@ void SwitchBluetooth::armRxDmaLocked()
     rxDmaLength = switch_bt_rx_dma_length(&rxFrame);
     rxDmaTaken = 0;
     rxDmaIdleFull = false;
+    rxDmaIrqsAtStart = tegra_apbdma_interrupts(rxDma);
     tegra_apbdma_start_rx_words(rxDma, static_cast<uint32_t>(kUartPA + kUartD + THR), TEGRA_APBDMA_REQ_UARTD, rxBuf.pa,
                                 rxDmaLength);
+    rxDmaGen = tegra_apbdma_generation(rxDma);
     rxDmaArmed = true;
     ++rxDmaTransfers;
 }
 
-// Primary interrupt context, CPU0 (TegraAPBDMA.h): channel 3's end of count. The transfer is taken whole and the next
-// one starts at once (bytes that land meanwhile wait in the FIFO, in order); the work loop wakes for a packet end.
 void SwitchBluetooth::rxDone(void *context)
 {
     auto *self = static_cast<SwitchBluetooth *>(context);
-#if DEVELOPMENT || DEBUG
+#if SWITCH_BT_STATS
     const uint64_t entered = mach_absolute_time();
 #endif
     IOSimpleLockLock(self->hwLock);
     bool work = false;
-    if (self->rxDmaOn && self->rxDmaArmed) {
+    bool stopPending = false;
+    if (self->rxDmaOn && self->rxDmaArmed && tegra_apbdma_generation(self->rxDma) == self->rxDmaGen &&
+        tegra_apbdma_interrupts(self->rxDma) != self->rxDmaIrqsAtStart && !tegra_apbdma_running(self->rxDma)) {
         const bool took = self->endRxDmaLocked();
-        work = (took && (!self->framePackets || self->rxPacketDone || self->rxFrame.lost)) || self->rxStalled ||
-               (self->rxDmaFailed != nullptr);
+        work = (took && (!self->framePackets || self->rxPacketDone || self->rxFrame.lost)) ||
+               __atomic_load_n(&self->rxStalled, __ATOMIC_RELAXED) ||
+               (__atomic_load_n(&self->rxDmaFailed, __ATOMIC_ACQUIRE) != nullptr);
         if (work)
             self->rxPacketDone = false;
+        stopPending = self->rxDmaStopPending;
     }
-#if DEVELOPMENT || DEBUG
+#if SWITCH_BT_STATS
     self->isrTicks += mach_absolute_time() - entered;
 #endif
     IOSimpleLockUnlock(self->hwLock);
-    if (work) {
-        self->actionDue = true;
-        self->irq->signalInterrupt();
-    }
+    const uint32_t workBits = (work ? kWorkDeliver : 0u) | (stopPending ? kWorkRxDmaStop : 0u);
+    if (workBits && self->workSignal)
+        self->workSignal->trigger(workBits);
 }
 
-// hwLock held: DMA mode on, if the channel is there and nothing keeps RX off. What the FIFO holds goes by PIO first,
-// with DMA select still off; from the FCR write on the channel is the FIFO's only reader.
 void SwitchBluetooth::enterRxDmaLocked()
 {
-    if (!rxDma || rxDmaOff || rxDmaOn || !chipOn || rxFault)
+    if (!rxDma || rxDmaOff || rxDmaOn || rxDmaStopPending || !chipOn || __atomic_load_n(&rxFault, __ATOMIC_RELAXED))
         return;
     uint32_t budget = kFifoBytes;
     (void)drainRx(budget, false);
-    if (rxFault)
-        return;  // the drain found a fault (maskRxFaultLocked): RX stays off until the next flush or send
-    switch_mmio_write32(uart, FCR, FCR_ENABLE | FCR_DMA | FCR_RX_TRIG_1 | FCR_TX_TRIG_16);
+    if (__atomic_load_n(&rxFault, __ATOMIC_RELAXED))
+        return;
     rxDmaOn = true;
     rxDmaArmed = false;
     rxDmaLength = rxDmaTaken = 0;
-    if (!rxStalled)
+    const bool stalled = __atomic_load_n(&rxStalled, __ATOMIC_RELAXED);
+    if (!stalled)
         armRxDmaLocked();
-    ier = (ier & IER_THRI) | (rxStalled ? 0 : IER_RX_DMA);
+    switch_mmio_write32(uart, FCR, FCR_ENABLE | FCR_DMA | FCR_RX_TRIG_1 | FCR_TX_TRIG_16);
+    ier = (ier & IER_THRI) | (stalled ? 0 : IER_RX_DMA);
     switch_mmio_write32(uart, IER, ier);
 }
 
-// hwLock held: back to PIO (RX interrupt per FIFO trigger). DMA select off first, then the read the channel may have
-// started lands (kRxDmaSettleUs), then what moved is taken (keep) and the channel stops: PIO sees the rest in order.
-void SwitchBluetooth::leaveRxDmaLocked(bool keep)
+// hwLock held: clears FCR_DMA and masks RX; defers the 4 us settle and channel stop off-IRQ onto uartTimer.
+bool SwitchBluetooth::leaveRxDmaLocked(bool keep)
 {
-    if (!rxDmaOn)
-        return;
-    switch_mmio_write32(uart, FCR, FCR_ENABLE | FCR_RX_TRIG_16 | FCR_TX_TRIG_16);
-    (void)switch_mmio_read32(uart, LSR);
-    IODelay(kRxDmaSettleUs);
-    if (keep) {
-        bool ended = !rxDmaArmed;
-        const uint32_t moved = rxDmaArmed ? tegra_apbdma_moved(rxDma, &ended) : rxDmaLength * 4;
-        (void)takeRxDmaLocked(moved, ended);
-        const uint32_t left = switch_bt_rx_dma_visible(rxDmaLength, moved, ended, rxDmaTaken) - rxDmaTaken;
-        if (left) {  // no room in the ring for them: gone, and the framing with them
-            dropped += left;
-            rxFrame.lost = true;
-        }
+    if (!rxDmaOn) {
+        if (!keep)
+            rxDmaStopKeep = false;
+        return rxDmaStopPending;
     }
-    tegra_apbdma_stop(rxDma);
-    rxDmaOn = rxDmaArmed = false;
-    ier = (ier & IER_THRI) | (chipOn && !rxFault && !rxStalled ? IER_RX : 0);
+    switch_mmio_write32(uart, FCR, FCR_ENABLE | FCR_RX_TRIG_16 | FCR_TX_TRIG_16);
+    (void)switch_mmio_read32(uart, SPR);
+    rxDmaOn = false;
+    rxDmaStopArmed = rxDmaArmed;
+    rxDmaArmed = false;
+    rxDmaStopPending = true;
+    rxDmaStopKeep = keep;
+    ier &= ~(IER_RX | IER_EORD);
     switch_mmio_write32(uart, IER, ier);
+    return true;
 }
 
-// hwLock held: a never-booted check failed (header "RX by APB DMA"): PIO for the boot; the action logs `why` once.
 void SwitchBluetooth::rxDmaFailedLocked(const char *why)
 {
     if (rxDmaOff)
         return;
     snprintf(rxDmaWhy, sizeof(rxDmaWhy), "%s", why);
     rxDmaOff = true;
-    rxDmaFailed = rxDmaWhy;
-    leaveRxDmaLocked(true);
+    __atomic_store_n(&rxDmaFailed, rxDmaWhy, __ATOMIC_RELEASE);
+    (void)leaveRxDmaLocked(true);
 }
 
-void SwitchBluetooth::action(OSObject *owner, IOInterruptEventSource *, int)
+void SwitchBluetooth::scheduleRxDmaStop()
 {
-    auto *self = static_cast<SwitchBluetooth *>(owner);
-    self->actionDue = false;  // IOKit unmasks the line when this returns
-    ++self->st.actions;
-    if (const char *why = __atomic_exchange_n(&self->rxDmaFailed, nullptr, __ATOMIC_ACQ_REL)) {
-        char dma[320];
-        tegra_apbdma_describe(self->rxDma, dma, sizeof(dma));
-        IOLog("SwitchBluetooth: RX DMA off for this boot (%s): RX by interrupt per FIFO trigger; %s\n", why, dma);
+    if (asleep || uartStep != kUartIdle)
+        return;
+    uartStep = kUartDmaStopWait;
+    uartTimer->setTimeoutUS(kRxDmaSettleUs);
+}
+
+void SwitchBluetooth::completeRxDmaStop()
+{
+    bool took = false;
+    {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
+        const bool keep = rxDmaStopKeep;
+        const bool armed = rxDmaStopArmed;
+        rxDmaStopKeep = false;
+        rxDmaStopArmed = false;
+        if (keep && rxDma) {
+            bool ended = !armed;
+            const uint32_t moved = armed ? tegra_apbdma_moved(rxDma, &ended) : rxDmaLength * 4;
+            const bool completed = ended || (armed && (tegra_apbdma_interrupts(rxDma) != rxDmaIrqsAtStart) &&
+                                             !tegra_apbdma_running(rxDma));
+            took = takeRxDmaLocked(moved, completed);
+            const uint32_t left = switch_bt_rx_dma_visible(rxDmaLength, moved, completed, rxDmaTaken) - rxDmaTaken;
+            if (left) {
+                dropped += left;
+                rxFrame.lost = true;
+            }
+        }
+        IOSimpleLockUnlockEnableInterrupt(hwLock, s);
     }
+    if (rxDma)
+        tegra_apbdma_stop(rxDma);
+    bool startFifoReset = false;
+    {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
+        rxDmaStopPending = false;
+        if (uartFifoAfterDmaStop) {
+            uartFifoAfterDmaStop = false;
+            switch_mmio_write32(uart, IER, 0);
+            switch_mmio_write32(uart, FCR, kFifoResetFcr);
+            startFifoReset = true;
+        } else if (!asleep && chipOn && !__atomic_load_n(&rxFault, __ATOMIC_RELAXED) &&
+                   !__atomic_load_n(&rxStalled, __ATOMIC_RELAXED) && !rxFifoResetPending) {
+            ier = (ier & IER_THRI) | IER_RX;
+            switch_mmio_write32(uart, IER, ier);
+            uint32_t budget = kFifoBytes;
+            took |= drainRx(budget, false);
+        }
+        IOSimpleLockUnlockEnableInterrupt(hwLock, s);
+    }
+    if (startFifoReset) {
+        if (took)
+            deliver();
+        uartStep = kUartFifoResetOff;
+        uartTimer->setTimeoutUS(60);
+        return;
+    }
+    uartStep = kUartIdle;
     bool needReset = false;
     {
-        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(self->hwLock);
-        needReset = self->rxFifoResetPending;
-        self->rxFifoResetPending = false;
-        IOSimpleLockUnlockEnableInterrupt(self->hwLock, s);
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
+        if (rxFifoResetPending && !asleep) {
+            needReset = true;
+            rxFifoResetPending = false;
+        }
+        IOSimpleLockUnlockEnableInterrupt(hwLock, s);
     }
-    if (needReset) {
-        self->resetRxFifo();
+    if (needReset)
+        beginResetRxFifo(kUartDoneReenableRx);
+    if (took)
+        deliver();
+}
+
+void SwitchBluetooth::workHandler(void *context, uint32_t bits)
+{
+    auto *self = static_cast<SwitchBluetooth *>(context);
+#if SWITCH_BT_STATS
+    ++self->st.actions;
+#endif
+    if (__atomic_load_n(&self->rxDmaFailed, __ATOMIC_ACQUIRE) != nullptr) {
+        if (const char *why = __atomic_exchange_n(&self->rxDmaFailed, nullptr, __ATOMIC_ACQ_REL)) {
+            char dma[320];
+            tegra_apbdma_describe(self->rxDma, dma, sizeof(dma));
+            IOLog("SwitchBluetooth: RX DMA off for this boot (%s): RX by interrupt per FIFO trigger; %s\n", why, dma);
+        }
+    }
+    bool needDmaStop = false;
+    bool needReset = false;
+    if (bits & (kWorkRxDmaStop | kWorkRxFifoReset)) {
         const IOInterruptState s = IOSimpleLockLockDisableInterrupt(self->hwLock);
-        if (self->chipOn && !self->rxFault && !self->rxStalled) {
-            self->ier |= IER_RX;
-            switch_mmio_write32(self->uart, IER, self->ier);
+        needDmaStop = self->rxDmaStopPending;
+        if (self->rxFifoResetPending && !self->asleep) {
+            needReset = true;
+            self->rxFifoResetPending = false;
         }
         IOSimpleLockUnlockEnableInterrupt(self->hwLock, s);
     }
-    if (__atomic_exchange_n(&self->coexDirty, false, __ATOMIC_ACQ_REL))
+    if (needReset && !self->asleep) {
+        if (self->uartStep == kUartIdle) {
+            self->beginResetRxFifo(kUartDoneReenableRx);
+        } else if (self->uartStep == kUartDmaStopWait) {
+            self->uartFifoAfterDmaStop = true;
+            if (self->uartDone == kUartDoneNone)
+                self->uartDone = kUartDoneReenableRx;
+        }
+    } else if (needDmaStop && !self->asleep) {
+        self->scheduleRxDmaStop();
+    }
+    if (bits & kWorkBtwake) {
+        if (__atomic_load_n(&self->btwakeOpenState, __ATOMIC_ACQUIRE)) {
+            if (!self->asleep && self->chipOn) {
+                self->setBtWake(true);
+                if (self->lpmTimerArmed) {
+                    self->lpmTimerArmed = false;
+                    self->lpmTimer->cancelTimeout();
+                }
+            }
+        } else {
+            self->scheduleBtWakeRelease();
+        }
+    }
+    if (bits & kWorkCoex)
         self->coexSync();
-    self->deliver();
+#if DEVELOPMENT || DEBUG
+    if (bits & kWorkRomAllocDone)
+        self->onRomDumpAllocDone();
+#endif
+    if (bits & (kWorkDeliver | kWorkRxDmaStop | kWorkRxFifoReset))
+        self->deliver();
 }
 
 // Work loop. Received bytes go to the kernel's HCI parser during a bring-up, to the client once connected
 // (as much as its socket takes; the rest when it reads, ctlRcvd), and are dropped otherwise.
 void SwitchBluetooth::deliver()
 {
-    if (pendingBaud && !tx.used() && !txDmaBytes) {
+    if (!asleep && pendingBaud && txDrainedOrWait(false)) {
         const uint32_t rate = pendingBaud;
         pendingBaud = 0;
         pendingBaudSettle = true;
         beginHostBaud(rate);
-        bringUpTimer->setTimeoutMS(2);
+        baudTimer->setTimeoutMS(2);
     }
-    if (sleepPhase == 5 && !tx.used() && !txDmaBytes) {
-        txWanted = false;
+    if (sleepPhase == 5 && txDrainedOrWait(false))
         advanceSleepOnLoop();
-    }
-again:
-    // Completions made here (answerHere) go out between the controller's packets.
-    if (mode == kClient && !framingLost && !rxPacketLeft)
-        (void)passAnswers();
-    for (uint32_t avail = 0; (avail = rx.used());) {
-        const uint32_t tail = rx.tail;
-        const uint32_t at = tail & (kRingBytes - 1);
-        uint32_t chunk = avail < kRingBytes - at ? avail : kRingBytes - at;
-        if (mode == kKernel) {
-            parse(rx.data + at, chunk);
-        } else if (mode == kClient) {
-            // One controller packet at a time (frameRx); a completion waits here until it has all arrived.
-            if (!framingLost && !rxPacketLeft && (!passAnswers() || !frameRx(avail)))
+    uint32_t budget = kDeliverMaxBytes;
+    unsigned round = 0;
+    bool capped = false;
+    for (;;) {
+        if (mode == kClient && !framingLost && !rxPacketLeft)
+            (void)passAnswers();
+        for (uint32_t avail = 0; (avail = rx.used());) {
+            if (budget == 0) {
+                capped = true;
                 break;
-            if (!framingLost && chunk > rxPacketLeft)
-                chunk = rxPacketLeft;
-            if (!framingLost && rxDrop) {  // a completion the client did not ask for (frameRx): taken, not passed on
-                rxPacketLeft -= chunk;
-                rxDrop = rxPacketLeft != 0;
-                __atomic_store_n(&rx.tail, tail + chunk, __ATOMIC_RELEASE);
-                continue;
             }
-            size_t room = 0;
-            if (ctl_getenqueuespace(control, client, &room) != 0)
-                room = chunk;  // client gone: drop below
-            if (room < chunk)
-                chunk = static_cast<uint32_t>(room);
-            if (!chunk) {
-                if (clientRoom(1))
+            const uint32_t tail = rx.tail;
+            const uint32_t at = tail & (kRingBytes - 1);
+            uint32_t chunk = avail < kRingBytes - at ? avail : kRingBytes - at;
+            if (chunk > budget)
+                chunk = budget;
+            if (mode == kKernel) {
+                parse(rx.data + at, chunk);
+            } else if (mode == kClient) {
+                if (!framingLost && !rxPacketLeft && (!passAnswers() || !frameRx(avail)))
+                    break;
+                if (!framingLost && chunk > rxPacketLeft)
+                    chunk = rxPacketLeft;
+                if (!framingLost && rxDrop) {
+                    rxPacketLeft -= chunk;
+                    rxDrop = rxPacketLeft != 0;
+                    budget -= chunk;
+                    __atomic_store_n(&rx.tail, tail + chunk, __ATOMIC_RELEASE);
                     continue;
+                }
+                if (client == 0) {
+                    dropped += chunk;
+                } else {
+                    size_t room = 0;
+                    if (ctl_getenqueuespace(control, client, &room) != 0)
+                        room = chunk;
+                    if (room < chunk)
+                        chunk = static_cast<uint32_t>(room);
+                    if (!chunk) {
+                        if (clientRoom(1))
+                            continue;
+                        break;
+                    }
+                    if (ctl_enqueuedata(control, client, rx.data + at, chunk, 0) != 0)
+                        dropped += chunk;
+                }
+                if (!framingLost)
+                    rxPacketLeft -= chunk;
+            } else {
+                dropped += chunk;
+            }
+            budget -= chunk;
+            __atomic_store_n(&rx.tail, tail + chunk, __ATOMIC_RELEASE);
+        }
+        if (__atomic_load_n(&rxStalled, __ATOMIC_ACQUIRE) && rx.space() >= kRingBytes / 2) {
+            if (budget == 0 || ++round >= kDeliverMaxRounds) {
+                capped = true;
                 break;
             }
-            if (ctl_enqueuedata(control, client, rx.data + at, chunk, 0) != 0)
-                dropped += chunk;
-            if (!framingLost)
-                rxPacketLeft -= chunk;
-        } else {
-            dropped += chunk;
+            if (resumeRx())
+                continue;
         }
-        __atomic_store_n(&rx.tail, tail + chunk, __ATOMIC_RELEASE);
+        break;
     }
-    if (rxStalled && rx.space() >= kRingBytes / 2 && resumeRx())
-        goto again;
+    if (capped)
+        signalDeliver();
     if (mode == kClient) {
         pumpTx();
         if (!framingLost && !rxPacketLeft)
             (void)passAnswers();
         const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
         if (!rx.used())
-            syncFramerLocked();  // nothing in the ring: frameRx's framing is the filter's (filter)
+            syncFramerLocked();
         IOSimpleLockUnlockEnableInterrupt(hwLock, s);
-#if DEVELOPMENT || DEBUG
+#if SWITCH_BT_STATS
+        publishCoexSnapshot();
         logStats(false);
 #endif
     }
     scheduleBtWakeRelease();
 }
 
-// Work loop: whether the client's socket takes `need` bytes now. If not, ctlRcvd is asked to run deliver() again once it
-// reads; a read between the space query and that flag would not have seen the flag, so the space is asked once more
-// after raising it, or the client and the ring would wait on each other with RX masked.
 bool SwitchBluetooth::clientRoom(size_t need)
 {
+    if (client == 0)
+        return true;
     size_t room = 0;
     if (ctl_getenqueuespace(control, client, &room) != 0 || room >= need)
-        return true;  // gone: the enqueue drops
+        return true;
     __atomic_store_n(&clientBlocked, true, __ATOMIC_SEQ_CST);
     if (ctl_getenqueuespace(control, client, &room) == 0 && room >= need) {
         __atomic_store_n(&clientBlocked, false, __ATOMIC_SEQ_CST);
@@ -2134,7 +2833,10 @@ void SwitchBluetooth::resetClientFraming()
     switch_coex_bt_reset(&coex);  // and none of its scans or priorities
     injectOp = 0;
     sleepInject = false;
+#if SWITCH_BT_STATS
     coexFlushesSeen = __atomic_load_n(&coexFlushes, __ATOMIC_RELAXED);
+    publishCoexSnapshot();
+#endif
     afhMhz = 0;
     afhCheckAt = 0;
     afhLinks = 0;
@@ -2244,8 +2946,6 @@ bool SwitchBluetooth::frameRx(uint32_t avail)
         const uint8_t code = at(1);
         const bool status = code == EV_COMMAND_STATUS;  // Status: status, credits, opcode; Complete: credits, opcode
         const bool completion = status ? at(2) >= 4 : code == EV_COMMAND_COMPLETE && at(2) >= 3;
-        // A completion is looked at whole; an LE meta event once its sub-event and report count (bytes 3, 4) are in,
-        // and whole if it is a connection complete; a link event ("Links") whole.
         if (code == EV_LE_META && avail < (total < 5 ? total : 5))
             return false;
         const bool linked = !completion && switch_bt_event_wanted(code, code == EV_LE_META && at(2) ? at(3) : 0);
@@ -2253,6 +2953,7 @@ bool SwitchBluetooth::frameRx(uint32_t avail)
             return false;
         if (linked)
             linkEvent(code, at(2));
+#if SWITCH_BT_STATS
         ++st.events;
         switch (code) {
         case EV_COMMAND_COMPLETE:
@@ -2267,7 +2968,7 @@ bool SwitchBluetooth::frameRx(uint32_t avail)
         case EV_VENDOR:
             ++st.vendor;
             break;
-        case EV_FLUSH_OCCURRED:  // a packet the controller gave up on after the flush timeout ("Coexistence")
+        case EV_FLUSH_OCCURRED:
             __atomic_fetch_add(&coexFlushes, 1, __ATOMIC_RELAXED);
             ++st.otherEvents;
             break;
@@ -2288,6 +2989,7 @@ bool SwitchBluetooth::frameRx(uint32_t avail)
             ++st.otherEvents;
             break;
         }
+#endif
         if (!completion)
             break;
         const uint8_t credits = status ? at(4) : at(3);
@@ -2338,16 +3040,20 @@ bool SwitchBluetooth::frameRx(uint32_t avail)
         }
         const unsigned was = statusByte ? *statusByte : 0;
         if (!stray) {
+#if SWITCH_BT_STATS || SWITCH_BT_TRACE_ON || ((DEVELOPMENT || DEBUG) && defined(SWITCH_BT_PROBE) && SWITCH_BT_PROBE)
             uint8_t ret[kTraceReturn];
             uint32_t retLength = 0;
             if (!status && at(2) > 4)
                 retLength = at(2) - 4u < kTraceReturn ? at(2) - 4u : kTraceReturn;
             for (uint32_t i = 0; i < retLength; ++i)
                 ret[i] = at(7 + i);
+#endif
+#if SWITCH_BT_STATS
             countCompletion(opcode, static_cast<uint8_t>(was));
             if (opcode == OP_READ_BUFFER_SIZE && !was && retLength >= 5)
                 aclBuffers = le16(ret + 3);
-#if DEVELOPMENT || DEBUG
+#endif
+#if SWITCH_BT_TRACE_ON
             traceCompletion(opcode, status, static_cast<uint8_t>(was), ret, retLength);
             linkCompletion(opcode, status, static_cast<uint8_t>(was));
 #endif
@@ -2386,13 +3092,12 @@ bool SwitchBluetooth::frameRx(uint32_t avail)
         if (avail < 5)
             return false;
         total = 5u + (at(3) | static_cast<uint32_t>(at(4)) << 8);
-        // A Nintendo controller's Home and Capture are the console's Home button and screenshot key, and its Home
-        // wakes the console (../SwitchSuspend/SwitchWake.h): the packet's start (ACL, L2CAP and HIDP headers, the
-        // button bytes) is looked at once it is in the ring; the packet goes on unchanged.
         const uint32_t peek = 1u + SWITCH_WAKE_BT_PEEK < total ? 1u + SWITCH_WAKE_BT_PEEK : total;
         if (avail < peek)
             return false;
+#if SWITCH_BT_STATS
         ++st.acl;
+#endif
         const uint8_t header[2] = {at(1), at(2)};
         switch_bt_link_rx(&links, switch_bt_acl_handle(header));
         uint8_t acl[SWITCH_WAKE_BT_PEEK];
@@ -2405,7 +3110,9 @@ bool SwitchBluetooth::frameRx(uint32_t avail)
         if (avail < 4)
             return false;
         total = 4u + at(3);
+#if SWITCH_BT_STATS
         ++st.sco;
+#endif
         break;
     default:
         framingLost = true;
@@ -2415,13 +3122,10 @@ bool SwitchBluetooth::frameRx(uint32_t avail)
     return true;
 }
 
-// Client thread (ctlSend): one whole command of the client's, `size` bytes from its H4 type byte, in a buffer of ours.
 void SwitchBluetooth::signalDeliver()
 {
-    if (irq) {
-        actionDue = true;
-        irq->signalInterrupt();
-    }
+    if (workSignal)
+        workSignal->trigger(kWorkDeliver);
 }
 
 void SwitchBluetooth::finishInjectResult(const switch_bt_hci_done &done)
@@ -2458,12 +3162,15 @@ void SwitchBluetooth::finishInjectResult(const switch_bt_hci_done &done)
     }
     if (done.afh_withdrawn) {
         afhSet = false;
+#if SWITCH_BT_TRACE_ON
         os_log(OS_LOG_DEFAULT,
                "SwitchBluetooth: coex: AFH host classification withdrawn (Wi-Fi %u MHz): %u "
                "channels usable, status %#04x",
                done.afh_want_mhz, done.afh_usable, done.afh_status);
+#endif
     }
     if (done.afh_reads_done) {
+#if SWITCH_BT_TRACE_ON
         char text[200];
         size_t at = 0;
         text[0] = 0;
@@ -2480,8 +3187,9 @@ void SwitchBluetooth::finishInjectResult(const switch_bt_hci_done &done)
             }
             at += k > 0 ? static_cast<size_t>(k) : 0;
         }
-        bool startSet = false;
         const bool alreadySet = afhSet;
+#endif
+        bool startSet = false;
         afhCheckAt = 0;
         if (done.afh_on_wifi && !afhSet && !afhRefused && afhMhz == done.afh_mhz) {
             uint8_t map[10];
@@ -2491,8 +3199,10 @@ void SwitchBluetooth::finishInjectResult(const switch_bt_hci_done &done)
             switch_bt_hci_seq_start_afh_set(&hciSeq, afhMhz, map, first, last, usable);
             startSet = true;
         }
+#if SWITCH_BT_TRACE_ON
         os_log(OS_LOG_DEFAULT, "SwitchBluetooth: coex: AFH maps with Wi-Fi at %u MHz (Bluetooth channels %u-%u)%s: %s",
                done.afh_mhz, done.afh_first, done.afh_last, alreadySet ? ", our classification set" : "", text);
+#endif
         if (startSet)
             pumpTx();
     }
@@ -2501,16 +3211,18 @@ void SwitchBluetooth::finishInjectResult(const switch_bt_hci_done &done)
             afhRefused = true;
             IOLog("SwitchBluetooth: coex: AFH host channel classification refused (status %#04x)\n", done.afh_status);
         } else {
+            afhSet = true;
+#if SWITCH_BT_TRACE_ON
             uint64_t settle = 0;
             nanoseconds_to_absolutetime(5000000000ULL, &settle);
             const uint64_t nextCheck = mach_absolute_time() + settle;
-            afhSet = true;
             afhCheckAt = nextCheck;
             scheduleCoex(nextCheck);
             os_log(OS_LOG_DEFAULT,
                    "SwitchBluetooth: coex: AFH host channel classification set: channels %u-%u bad (Wi-Fi %u "
                    "MHz), %u usable",
                    done.afh_first, done.afh_last, done.afh_mhz, done.afh_usable);
+#endif
         }
     }
 }
@@ -2549,11 +3261,7 @@ void SwitchBluetooth::pumpTx()
         if (!sentActive && !injActive && atBoundary && !hciSeq.active && switch_bt_hci_seq_has_work(&hciSeq)) {
             switch_le_command c = {};
             const uint32_t need = 4u + sizeof(c.params);
-            bool room = tx.space() >= need;
-            if (!room) {
-                __atomic_store_n(&txWanted, true, __ATOMIC_SEQ_CST);
-                room = tx.space() >= need;
-            }
+            const bool room = tx.space() >= need || txHasRoomOrWait(need);
             if (room && switch_bt_hci_seq_next(&hciSeq, &c)) {
                 uint8_t packet[4 + sizeof(c.params)];
                 packet[0] = H4_COMMAND;
@@ -2579,11 +3287,8 @@ void SwitchBluetooth::pumpTx()
             if (item->is_cmd && injActive)
                 break;
             const uint32_t len = item->length;
-            if (tx.space() < len) {
-                __atomic_store_n(&txWanted, true, __ATOMIC_SEQ_CST);
-                if (tx.space() < len)
-                    break;
-            }
+            if (tx.space() < len && !txHasRoomOrWait(len))
+                break;
             if (item->is_cmd)
                 noteCommand(item->opcode);
             uint32_t head = tx.head;
@@ -2595,8 +3300,9 @@ void SwitchBluetooth::pumpTx()
             switch_bt_tx_queue_pop(&clientTx);
             kicked = true;
         }
-        if (switch_bt_tx_queue_empty(&clientTx) && (!switch_bt_hci_seq_has_work(&hciSeq) || injActive))
-            txWanted = false;
+        if (!pendingBaud && sleepPhase != 5 && switch_bt_tx_queue_empty(&clientTx) &&
+            (!switch_bt_hci_seq_has_work(&hciSeq) || injActive))
+            clearTxWanted();
     }
     if (kicked) {
         kickTx();
@@ -2604,26 +3310,35 @@ void SwitchBluetooth::pumpTx()
     }
 }
 
-// Answered here (answerHere), or queued after fixAdvertising; traced and counted either way (BLE section).
+// Answered here (answerHere), or queued after fixAdvertising. Capacity is verified before mutating any state.
 errno_t SwitchBluetooth::clientCommand(uint8_t *packet, size_t size)
 {
+    if (!switch_bt_tx_queue_can_push(&clientTx, size, 1)) {
+        pumpTx();
+        if (!switch_bt_tx_queue_can_push(&clientTx, size, 1))
+            return ENOBUFS;
+    }
     const uint16_t opcode = le16(packet + 1);
     uint8_t *const params = packet + 4;
     const uint8_t length = packet[3];
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_BT_PROBE) && SWITCH_BT_PROBE
     const switch_bt_probe_command issued = switch_bt_probe_issue(&hciProbe, opcode, params, length);
 #endif
+#if SWITCH_BT_STATS
     ++st.commands;
     if ((opcode >> 10) == kOgfLe)
         ++st.leCommands;
     if ((opcode >> 10) == kOgfVendor)
         ++st.vendorCommands;
+#endif
     const bool fwOffload = __atomic_load_n(&fwOffloadActive, __ATOMIC_RELAXED);
     if (opcode == OP_LE_SET_SCAN_ENABLE && length) {
+#if SWITCH_BT_STATS
         if (params[0])
             ++st.scanOn;
         else
             ++st.scanOff;
+#endif
         if (length >= 2)
             leScanFilterDup = params[1];
         leScanning = params[0] != 0;
@@ -2645,7 +3360,7 @@ errno_t SwitchBluetooth::clientCommand(uint8_t *packet, size_t size)
             injectOp = 0;
     }
     if (!fwOffload && answerHere(opcode, params, length)) {
-#if DEVELOPMENT || DEBUG
+#if SWITCH_BT_TRACE_ON
         traceCommand(opcode, params, length, true);
 #endif
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_BT_PROBE) && SWITCH_BT_PROBE
@@ -2658,8 +3373,11 @@ errno_t SwitchBluetooth::clientCommand(uint8_t *packet, size_t size)
 #endif
         return 0;
     }
-    if (!fwOffload && fixAdvertising(opcode, params, length))
+    if (!fwOffload && fixAdvertising(opcode, params, length)) {
+#if SWITCH_BT_STATS
         ++st.advFixed;
+#endif
+    }
     if (opcode == SWITCH_COEX_OP_LE_SCAN_PARAMS && length >= 5 && length <= sizeof(rawLeScan)) {
         const unsigned clamp = switch_coex_le_scan_clamp_mode(swlan_awdl_active() != 0, swlan_awdl_infra_freq());
         memcpy(rawLeScan, params, length);
@@ -2672,16 +3390,19 @@ errno_t SwitchBluetooth::clientCommand(uint8_t *packet, size_t size)
         const unsigned clamp = switch_coex_le_scan_clamp_mode(swlan_awdl_active() != 0, swlan_awdl_infra_freq());
         switch_coex_le_scan_shape_mode(clamp, opcode, params, length);
     }
-    if (opcode == OP_ACCEPT_CONNECTION && acceptAsCentral(params, length))
+    if (opcode == OP_ACCEPT_CONNECTION && acceptAsCentral(params, length)) {
+#if SWITCH_BT_STATS
         ++st.central;
+#endif
+    }
     if (opcode == OP_LINK_KEY_REPLY && patchRailLinkKey(params, length)) {
-#if DEVELOPMENT || DEBUG
+#if SWITCH_BT_TRACE_ON
         char a[18];
         switch_bt_format_addr(a, params);
         os_log(OS_LOG_DEFAULT, "SwitchBluetooth: substituted current rail link key for %s", a);
 #endif
     }
-#if DEVELOPMENT || DEBUG
+#if SWITCH_BT_TRACE_ON
     traceCommand(opcode, params, length, false);
     linkCommand(opcode, params, length);
 #endif
@@ -2700,9 +3421,6 @@ errno_t SwitchBluetooth::clientCommand(uint8_t *packet, size_t size)
     return queued ? 0 : ENOBUFS;
 }
 
-// Work loop: true when the command is answered here, not sent (BLE section): a filtering command
-// switch_le_filter_take translates (programmed asynchronously by hciSeq), or 0xFCE9 with a sub-operation in
-// kRefusedLeMeta, with Unknown HCI Command.
 bool SwitchBluetooth::answerHere(uint16_t opcode, const uint8_t *params, uint8_t length)
 {
     const uint32_t queued = answerHead - answerTail;
@@ -2751,16 +3469,20 @@ bool SwitchBluetooth::answer(uint16_t opcode, uint8_t status, int sub)
         e[5] = static_cast<uint8_t>(opcode >> 8);
         e[6] = status;
         e[7] = static_cast<uint8_t>(sub);
+#if SWITCH_BT_STATS
         ++st.answered;
+#endif
     }
     return room;
 }
 
-// Work loop, client mode, at a packet boundary of the controller's stream: the completions answerHere made, passed on.
-// False while the client's socket has no room for the next (ctlRcvd brings deliver() back).
 bool SwitchBluetooth::passAnswers()
 {
     constexpr uint32_t kSlots = sizeof(answers) / sizeof(answers[0]);
+    if (client == 0) {
+        answerTail = answerHead;
+        return true;
+    }
     while (answerHead != answerTail) {
         const uint8_t *const e = answers[answerTail % kSlots];
         const size_t length = 3u + e[2];
@@ -2773,9 +3495,6 @@ bool SwitchBluetooth::passAnswers()
     return true;
 }
 
-// Client thread: a scannable or non-connectable advertising interval below what a controller older than Core 5.0
-// takes, raised to it (BLE section); 0xFD4A {instance, min, max, type, ...} and 0x2006 {min, max, type, ...}. True if
-// it changed the command.
 bool SwitchBluetooth::fixAdvertising(uint16_t opcode, uint8_t *params, uint8_t length)
 {
     uint8_t *interval = nullptr;
@@ -2809,7 +3528,7 @@ bool SwitchBluetooth::fixAdvertising(uint16_t opcode, uint8_t *params, uint8_t l
     return true;
 }
 
-#if DEVELOPMENT || DEBUG
+#if SWITCH_BT_TRACE_ON
 namespace {
 void hex(char *out, size_t size, const uint8_t *bytes, uint32_t count)
 {
@@ -2818,14 +3537,12 @@ void hex(char *out, size_t size, const uint8_t *bytes, uint32_t count)
     for (uint32_t i = 0; i < count && at + 3 < size; ++i)
         at += static_cast<size_t>(snprintf(out + at, size - at, "%02x", bytes[i]));
 }
-}
-#endif
+}  // namespace
 
-#if DEVELOPMENT || DEBUG
 void SwitchBluetooth::traceCommand(uint16_t opcode, const uint8_t *params, uint8_t length, bool answered)
 {
     const uint16_t ogf = opcode >> 10;
-    bool setup = false;  // the controller settings that shape every link (Links), and what it reports of itself
+    bool setup = false;
     for (const uint16_t op : kTracedSetup)
         setup |= opcode == op;
     if (ogf != kOgfLe && ogf != kOgfVendor && opcode != OP_SET_EVENT_MASK && opcode != OP_SET_EVENT_MASK_2 &&
@@ -2849,9 +3566,7 @@ void SwitchBluetooth::traceCommand(uint16_t opcode, const uint8_t *params, uint8
     hex(p, sizeof(p), t.params, t.length < kTraceParams ? t.length : kTraceParams);
     os_log(OS_LOG_DEFAULT, "SwitchBluetooth: HCI %04x/%02x %u bytes [%s] -> answered here", opcode, sub, t.length, p);
 }
-#endif
 
-#if DEVELOPMENT || DEBUG
 void SwitchBluetooth::traceCompletion(uint16_t opcode, bool status, uint8_t result, const uint8_t *ret,
                                       uint32_t retLength)
 {
@@ -2873,71 +3588,95 @@ void SwitchBluetooth::traceCompletion(uint16_t opcode, bool status, uint8_t resu
 void SwitchBluetooth::coexCommand(uint16_t opcode, const uint8_t *params, uint8_t length)
 {
     const unsigned changed = switch_coex_bt_command(&coex, opcode, params, length);
+#if SWITCH_BT_TRACE_ON
     if (!(changed & (static_cast<unsigned>(SWITCH_COEX_LE_PARAMS) | SWITCH_COEX_CLASSIC_SCAN | SWITCH_COEX_PRIORITY)))
         return;
     char text[160];
     switch_coex_describe(&coex, text, sizeof(text));
     os_log(OS_LOG_DEFAULT, "SwitchBluetooth: coex: %s", text);
+#else
+    (void)changed;
+#endif
 }
 
-// Any thread: the state above and the ACL links ("3 ACL, 1 active: 000b"), false without a client.
-bool SwitchBluetooth::coexSnapshot(switch_coex_bt *out, char *linksText, size_t size)
+#if SWITCH_BT_STATS
+void SwitchBluetooth::publishCoexSnapshot()
 {
-    bool ok = false;
-    uint16_t active[SWITCH_BT_LINKS];
-    unsigned acl = 0;
-    unsigned le = 0;
-    unsigned activeCount = 0;
-    uint32_t held = 0;
-    uint16_t heldBy = 0;
-    uint32_t flushed = 0;
-    onLoop([&] {
-        if (mode != kClient)
-            return;
-        ok = true;
-        *out = coex;
+    if (!coexLock)
+        return;
+    CoexSnap next = {};
+    if (mode == kClient) {
+        next.valid = true;
+        next.coex = coex;
         for (switch_bt_link &l : links.link) {
             if (l.kind == SWITCH_BT_LINK_LE)
-                ++le;
+                ++next.le;
             if (l.kind == SWITCH_BT_LINK_FREE)
                 continue;
-            if (l.window > held) {
-                held = l.window;
-                heldBy = l.handle;
+            if (l.window > next.held) {
+                next.held = l.window;
+                next.heldBy = l.handle;
             }
             l.window = l.tx - l.done;
             if (l.kind != SWITCH_BT_LINK_ACL)
                 continue;
-            ++acl;
-            if (l.mode == 0)
-                active[activeCount++] = l.handle;
+            ++next.acl;
+            if (l.mode == 0 && next.activeCount < SWITCH_BT_LINKS)
+                next.active[next.activeCount++] = l.handle;
         }
-        const uint32_t flushes = __atomic_load_n(&coexFlushes, __ATOMIC_RELAXED);
-        flushed = flushes - coexFlushesSeen;
-        coexFlushesSeen = flushes;
-    });
-    if (!ok)
+        next.aclBuffers = aclBuffers;
+        next.flushes = __atomic_load_n(&coexFlushes, __ATOMIC_RELAXED);
+    }
+    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(coexLock);
+    if (next.valid && coexSnap.valid && coexSnap.held > next.held) {
+        next.held = coexSnap.held;
+        next.heldBy = coexSnap.heldBy;
+    }
+    coexSnap = next;
+    IOSimpleLockUnlockEnableInterrupt(coexLock, s);
+}
+
+// Any thread (leaf IOSimpleLock, never nests work loop gates across drivers).
+bool SwitchBluetooth::coexSnapshot(switch_coex_bt *out, char *linksText, size_t size)
+{
+    if (!coexLock)
         return false;
+    CoexSnap snap = {};
+    uint32_t flushed = 0;
+    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(coexLock);
+    snap = coexSnap;
+    if (snap.valid) {
+        flushed = snap.flushes - coexFlushesSeen;
+        coexFlushesSeen = snap.flushes;
+        coexSnap.held = 0;
+        coexSnap.heldBy = 0;
+    }
+    IOSimpleLockUnlockEnableInterrupt(coexLock, s);
+    if (!snap.valid)
+        return false;
+    *out = snap.coex;
     if (!size)
         return true;
-    int n = snprintf(linksText, size, "%u ACL", acl);
+    int n = snprintf(linksText, size, "%u ACL", snap.acl);
     size_t at = n > 0 ? static_cast<size_t>(n) : 0;
-    if (at < size && le) {
-        n = snprintf(linksText + at, size - at, ", %u LE", le);
+    if (at < size && snap.le) {
+        n = snprintf(linksText + at, size - at, ", %u LE", snap.le);
         at += n > 0 ? static_cast<size_t>(n) : 0;
     }
-    for (unsigned i = 0; i < activeCount && at < size; ++i) {
-        n = snprintf(linksText + at, size - at, "%s%04x", i ? " " : ", active ", active[i]);
+    for (unsigned i = 0; i < snap.activeCount && at < size; ++i) {
+        n = snprintf(linksText + at, size - at, "%s%04x", i ? " " : ", active ", snap.active[i]);
         at += n > 0 ? static_cast<size_t>(n) : 0;
     }
-    if (at < size && held) {
-        n = snprintf(linksText + at, size - at, ", held at most %u of %u (%04x)", held, aclBuffers, heldBy);
+    if (at < size && snap.held) {
+        n = snprintf(linksText + at, size - at, ", held at most %u of %u (%04x)", snap.held, snap.aclBuffers,
+                     snap.heldBy);
         at += n > 0 ? static_cast<size_t>(n) : 0;
     }
     if (at < size && flushed)
         snprintf(linksText + at, size - at, ", %u flushed", flushed);
     return true;
 }
+#endif
 
 void SwitchBluetooth::scheduleCoex(uint64_t deadline)
 {
@@ -3028,16 +3767,21 @@ void SwitchBluetooth::coexSync()
 
 void SwitchBluetooth::awdlActiveChanged()
 {
-    __atomic_store_n(&coexDirty, true, __ATOMIC_RELEASE);
-    signalDeliver();
+    if (workSignal)
+        workSignal->trigger(kWorkCoex);
 }
 
 extern "C" bool switch_bluetooth_coex(struct switch_coex_bt *state, char *links, size_t size)
 {
-    SwitchBluetooth *self = gDriver;
     if (size)
         links[0] = 0;
+#if SWITCH_BT_STATS
+    SwitchBluetooth *self = __atomic_load_n(&gDriver, __ATOMIC_ACQUIRE);
     return (self != nullptr) && self->coexSnapshot(state, links, size);
+#else
+    (void)state;
+    return false;
+#endif
 }
 
 extern "C" void switch_bluetooth_awdl_changed(void)
@@ -3048,20 +3792,8 @@ extern "C" void switch_bluetooth_awdl_changed(void)
 }
 
 // ---- Links -------------------------------------------------------------------------------------------------------
-//
-// What every connection does, for a controller that holds several at once (two Joy-Cons and AirPods: two classic HID
-// links in sniff and an A2DP one). The table (SwitchBluetoothLinks.h, cmdLock) follows each connection handle from its
-// Connection Complete to its Disconnection Complete: the ACL packets each way, the controller's completions for them
-// (the credit accounting bluetoothd does across all links from Read Buffer Size's total), the most ever outstanding, the
-// role and sniff mode; the stats line carries it. The link trace (os_log, kLinkTraceLines a boot) logs every command
-// that makes, accepts, secures, shapes or ends a link, with its Command Status or Complete, and every link event:
-// connection request and complete, role and mode changes, link key and IO capability requests, authentication,
-// encryption, disconnection (with the link's counts), max slots, supervision timeout, Hardware Error and Data Buffer
-// Overflow. A Link Key Request Reply is logged without its key.
 
-#if DEVELOPMENT || DEBUG
-// Any thread: one link trace line ("->" to the controller, "<-" from it), with a closed link's counts; the last line of
-// the budget says the rest are not logged.
+#if SWITCH_BT_TRACE_ON
 void SwitchBluetooth::linkLog(const char *direction, const char *line, const switch_bt_link *last)
 {
     const uint32_t n = __atomic_fetch_add(&linkLines, 1, __ATOMIC_RELAXED);
@@ -3078,10 +3810,7 @@ void SwitchBluetooth::linkLog(const char *direction, const char *line, const swi
         os_log(OS_LOG_DEFAULT, "SwitchBluetooth: link %s %s", direction, line);
     }
 }
-#endif
 
-#if DEVELOPMENT || DEBUG
-// Client thread (clientCommand): a link command on its way to the controller.
 void SwitchBluetooth::linkCommand(uint16_t opcode, const uint8_t *params, uint8_t length)
 {
     if (!switch_bt_link_command_name(opcode))
@@ -3090,10 +3819,7 @@ void SwitchBluetooth::linkCommand(uint16_t opcode, const uint8_t *params, uint8_
     switch_bt_describe_command(line, sizeof(line), opcode, params, length);
     linkLog("->", line);
 }
-#endif
 
-#if DEVELOPMENT || DEBUG
-// Work loop (frameRx): the Command Status or Complete of a link command.
 void SwitchBluetooth::linkCompletion(uint16_t opcode, bool status, uint8_t result)
 {
     const char *name = switch_bt_link_command_name(opcode);
@@ -3105,8 +3831,6 @@ void SwitchBluetooth::linkCompletion(uint16_t opcode, bool status, uint8_t resul
 }
 #endif
 
-// Work loop (frameRx): a whole link event at the ring's tail (`length` parameter bytes after its 3-byte H4 header),
-// into the table and the trace. Number Of Completed Packets is only counted.
 void SwitchBluetooth::linkEvent(uint8_t code, uint32_t length)
 {
     uint8_t *const p = linkParams;
@@ -3189,13 +3913,14 @@ void SwitchBluetooth::linkEvent(uint8_t code, uint32_t length)
         if (code == SWITCH_BT_EV_CONNECTION_COMPLETE || code == SWITCH_BT_EV_DISCONNECTION_COMPLETE)
             scheduleCoex();
     }
-#if DEVELOPMENT || DEBUG
+#if SWITCH_BT_TRACE_ON
     if (code == SWITCH_BT_EV_NUM_COMPLETED)
         return;
     switch_bt_describe_event(linkText, sizeof(linkText), code, p, length);
     linkLog("<-", linkText, wasOpen ? &closed : nullptr);
 #else
     (void)wasOpen;
+    (void)closed;
 #endif
 }
 
@@ -3215,7 +3940,7 @@ bool SwitchBluetooth::acceptAsCentral(uint8_t *params, uint8_t length)
     return changed;
 }
 
-// Work loop: a completion with a non-zero status, counted by opcode and status for the stats line.
+#if SWITCH_BT_STATS
 void SwitchBluetooth::countCompletion(uint16_t opcode, uint8_t result)
 {
     if (!result)
@@ -3230,7 +3955,7 @@ void SwitchBluetooth::countCompletion(uint16_t opcode, uint8_t result)
             slot = &f;
     }
     if (!slot)
-        return;  // eight kinds already; the stats line shows those
+        return;
     if (!slot->count) {
         slot->opcode = opcode;
         slot->status = result;
@@ -3238,42 +3963,37 @@ void SwitchBluetooth::countCompletion(uint16_t opcode, uint8_t result)
     ++slot->count;
 }
 
-#if DEVELOPMENT || DEBUG
-// Work loop, client mode: one line for what changed since the last, at most every kStatsMs and only when something
-// did (force: whatever the time, as the client goes). os_log only, never the console.
 void SwitchBluetooth::logStats(bool force)
 {
     const uint64_t now = mach_absolute_time();
     if (!force && now - statsAt < statsWindow)
         return;
     Stats n = st;
-    n.commands = __atomic_load_n(&st.commands, __ATOMIC_RELAXED);
-    n.leCommands = __atomic_load_n(&st.leCommands, __ATOMIC_RELAXED);
-    n.vendorCommands = __atomic_load_n(&st.vendorCommands, __ATOMIC_RELAXED);
-    n.answered = __atomic_load_n(&st.answered, __ATOMIC_RELAXED);
-    n.advFixed = __atomic_load_n(&st.advFixed, __ATOMIC_RELAXED);
-    n.scanOn = __atomic_load_n(&st.scanOn, __ATOMIC_RELAXED);
-    n.scanOff = __atomic_load_n(&st.scanOff, __ATOMIC_RELAXED);
-    n.central = __atomic_load_n(&st.central, __ATOMIC_RELAXED);
-    const uint32_t irqsNow = irqs;
-    const uint32_t rxNow = rxBytes;
-    const uint32_t txNow = txBytes;
-    const uint32_t rxDmaBytesNow = rxDmaBytes;
-    const uint32_t rxDmaTransfersNow = rxDmaTransfers;
-    const uint32_t rxDmaEndsNow = rxDmaEnds;
-    const uint32_t rxDmaIdleTakesNow = rxDmaIdleTakes;
-    const uint32_t txDmaRunsNow = txDmaRuns;
-    const uint64_t isrTicksNow = __atomic_load_n(&isrTicks, __ATOMIC_RELAXED);
+    uint32_t irqsNow = 0, rxNow = 0, txNow = 0;
+    uint32_t rxDmaBytesNow = 0, rxDmaTransfersNow = 0, rxDmaEndsNow = 0, rxDmaIdleTakesNow = 0, txDmaRunsNow = 0;
+    uint64_t isrTicksNow = 0;
+    bool snapRxDmaOn = false, snapRxDmaOff = false;
+    {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
+        irqsNow = irqs;
+        rxNow = rxBytes;
+        txNow = txBytes;
+        rxDmaBytesNow = rxDmaBytes;
+        rxDmaTransfersNow = rxDmaTransfers;
+        rxDmaEndsNow = rxDmaEnds;
+        rxDmaIdleTakesNow = rxDmaIdleTakes;
+        txDmaRunsNow = txDmaRuns;
+        isrTicksNow = isrTicks;
+        snapRxDmaOn = rxDmaOn;
+        snapRxDmaOff = rxDmaOff;
+        IOSimpleLockUnlockEnableInterrupt(hwLock, s);
+    }
     const Stats &o = stLogged;
     if (n.events == o.events && n.acl == o.acl && n.sco == o.sco && n.commands == o.commands &&
         n.answered == o.answered) {
         statsAt = now;
         return;
     }
-    // r16-idle: a window of routine LE scanning only (advertising reports, the LE commands that turn the scan on and
-    // off, and their completions: bluetoothd's duty-cycled scan on an idle Home Screen, ~20 reports a second) is
-    // logged once a minute with its counts carried over; anything else (ACL, SCO, a vendor command, a connection,
-    // another event, a command answered here or failed) at once, as before.
     bool failedMoved = false;
     for (uint32_t i = 0; i < sizeof(failed) / sizeof(failed[0]); ++i)
         failedMoved |= failed[i].count != failedLogged[i].count;
@@ -3291,14 +4011,12 @@ void SwitchBluetooth::logStats(bool force)
         at += static_cast<size_t>(snprintf(fails + at, sizeof(fails) - at, " %04x=%#04x x%u", failed[i].opcode,
                                            failed[i].status, failed[i].count - failedLogged[i].count));
     }
-    // The links as they are now (totals since each came up; "Links" section): tx - done is what each holds of the
-    // controller's ACL buffers.
     switch_bt_links &snapshot = statsLinks;
     snapshot = links;
     char *const held = statsHeld;
     constexpr size_t kHeld = sizeof(statsHeld);
     held[0] = '\0';
-    size_t used = 0;  // what is in `held`; an entry that would not fit ends it (snprintf returns what it wanted)
+    size_t used = 0;
     for (const switch_bt_link &l : snapshot.link) {
         if (l.kind == SWITCH_BT_LINK_FREE)
             continue;
@@ -3327,8 +4045,7 @@ void SwitchBluetooth::logStats(bool force)
     uint64_t isrNs = 0;
     absolutetime_to_nanoseconds(now - statsAt, &ns);
     absolutetime_to_nanoseconds(isrTicksNow - isrTicksLogged, &isrNs);
-    const uint32_t isrBasis =
-        ns ? static_cast<uint32_t>(isrNs * 10000 / ns) : 0;  // hundredths of a percent of one core
+    const uint32_t isrBasis = ns ? static_cast<uint32_t>(isrNs * 10000 / ns) : 0;
     char *const line = statsLine;
     snprintf(
         line, sizeof(statsLine),
@@ -3346,17 +4063,15 @@ void SwitchBluetooth::logStats(bool force)
         n.answered - o.answered, n.advFixed - o.advFixed, n.scanOn - o.scanOn, n.scanOff - o.scanOff,
         n.central - o.central, at ? fails : " none", held[0] ? held : " none");
     os_log(OS_LOG_DEFAULT, "%s", line);
-    // The transport's own line (headers "TX by APB DMA", "RX by APB DMA"): what each path moved, the interrupts it
-    // took, and the time spent in them (the UART filter and both channels' handlers, all on CPU0).
     os_log(OS_LOG_DEFAULT,
            "SwitchBluetooth: transport %llu ms: rx %u B (%u by DMA in %u transfers: %u ends of count, %u line-idle "
            "takes; DMA %s), tx %u B (%u DMA transfers), %u UART interrupts, interrupt time %llu us = %u.%02u%% of CPU0",
            (unsigned long long)(ns / 1000000), rxNow - rxBytesLogged, rxDmaBytesNow - rxDmaBytesLogged,
            rxDmaTransfersNow - rxDmaTransfersLogged, rxDmaEndsNow - rxDmaEndsLogged,
            rxDmaIdleTakesNow - rxDmaIdleTakesLogged,
-           !rxDma || rxDmaOff ? "off"
-           : rxDmaOn          ? "on"
-                              : "pio now",
+           !rxDma || snapRxDmaOff ? "off"
+           : snapRxDmaOn          ? "on"
+                                  : "pio now",
            txNow - txBytesLogged, txDmaRunsNow - txDmaRunsLogged, irqsNow - irqsLogged,
            (unsigned long long)(isrNs / 1000), isrBasis / 100, isrBasis % 100);
     stLogged = n;
@@ -3374,66 +4089,64 @@ void SwitchBluetooth::logStats(bool force)
 }
 #endif
 
-// Work loop, RX masked (rxStalled) and room in the ring again: RX interrupts back on, then what the FIFO already
-// holds is taken here, bounded like one interrupt. A residue below the RX trigger (8) whose character timeout ran
-// out while RX was masked raises neither RDI nor the RX timeout once unmasked: the 7 bytes left of a 71-byte
-// Command Complete (Read Local Supported Commands, 64 taken by the budget) sat in the FIFO and bluetoothd's stack
-// waited on them for good. At most one FIFO's worth is taken, without masking RX again: that is every byte that was in
-// the FIFO when RX came back on; later ones raise RDI or the RX timeout themselves. So deliver() passes these on and
-// returns. (It used to loop here while each drain spent a 64-byte budget, holding the work-loop gate for as long as
-// the controller kept sending; a bring-up's runAction then waited on it for good.) True when bytes were taken.
-//
-// DMA mode (header "RX by APB DMA"): what the stall left in rxBuf is taken, the next transfer starts if the last has
-// ended, and the RX sources come back; what the FIFO gathered meanwhile the channel then reads, in order.
 bool SwitchBluetooth::resumeRx()
 {
-    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
-    rxStalled = false;
     bool took = false;
-    if (rxDmaOn) {
-        bool ended = false;
-        const uint32_t moved = rxDmaArmed ? tegra_apbdma_moved(rxDma, &ended) : 0;
-        if (rxDmaArmed && ended) {
-            took = endRxDmaLocked();
-        } else {
-            took = takeRxDmaLocked(rxDmaArmed ? moved : rxDmaLength * 4, !rxDmaArmed);  // the stall's rest in rxBuf
-        }
-        if (rxDmaOff) {
-            leaveRxDmaLocked(true);
-        } else if (!rxStalled) {
-            armRxDmaLocked();
-            ier = (ier & IER_THRI) | IER_RX_DMA;
+    bool needDmaStop = false;
+    {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
+        __atomic_store_n(&rxStalled, false, __ATOMIC_RELEASE);
+        if (rxDmaOn) {
+            bool ended = false;
+            const uint32_t moved = rxDmaArmed ? tegra_apbdma_moved(rxDma, &ended) : 0;
+            const bool completed =
+                rxDmaArmed &&
+                (ended || ((tegra_apbdma_interrupts(rxDma) != rxDmaIrqsAtStart) && !tegra_apbdma_running(rxDma)));
+            if (completed) {
+                took = endRxDmaLocked();
+            } else {
+                took = takeRxDmaLocked(rxDmaArmed ? moved : rxDmaLength * 4, !rxDmaArmed);
+            }
+            if (rxDmaOff) {
+                needDmaStop = leaveRxDmaLocked(true);
+            } else if (!__atomic_load_n(&rxStalled, __ATOMIC_RELAXED)) {
+                armRxDmaLocked();
+                ier = (ier & IER_THRI) | IER_RX_DMA;
+                switch_mmio_write32(uart, IER, ier);
+            }
+        } else if (chipOn && !__atomic_load_n(&rxFault, __ATOMIC_RELAXED) && !rxDmaStopPending && !rxFifoResetPending &&
+                   uartStep == kUartIdle) {
+            ier |= IER_RX;
             switch_mmio_write32(uart, IER, ier);
+            const uint32_t before = rx.head;
+            uint32_t budget = kFifoBytes;
+            (void)drainRx(budget, false);
+            took = rx.head != before;
         }
-    } else if (chipOn && !rxFault) {  // power() and a fault mask RX until a flush (the one after power-on) enables it
-        ier |= IER_RX;
-        switch_mmio_write32(uart, IER, ier);
-        const uint32_t before = rx.head;
-        uint32_t budget = kFifoBytes;
-        (void)drainRx(budget, false);
-        took = rx.head != before;
+        IOSimpleLockUnlockEnableInterrupt(hwLock, s);
     }
-    IOSimpleLockUnlockEnableInterrupt(hwLock, s);
+    if (needDmaStop)
+        scheduleRxDmaStop();
     return took;
 }
 
-// After a command wait timed out: if TX DMA, RX DMA, or UART PIO shows a condition an interrupt should service
-// within microseconds, arm a single non-blocking kGraceMs timer and re-check in finishDeliveryGrace().
 bool SwitchBluetooth::startDeliveryGrace(const char *what, BuPhase returnPhase)
 {
     graceTxCheck = graceRxCheck = graceUartCheck = false;
     const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
-    const uint32_t lsr = switch_mmio_read32(uart, LSR);
+    const uint32_t lsr = readLsrLocked();
     const uint32_t msr = switch_mmio_read32(uart, MSR);
-    if (txDma && txDmaBytes) {
+    const uint32_t inFlight = __atomic_load_n(&txDmaBytes, __ATOMIC_RELAXED);
+    if (txDma && inFlight) {
         bool ended = false;
         (void)tegra_apbdma_moved(txDma, &ended);
         if (ended || ((lsr & LSR_THRE) && (msr & MSR_CTS))) {
             graceTxCheck = true;
-            graceTxInFlight = txDmaBytes;
+            graceTxInFlight = inFlight;
         }
     }
-    if (rxDma && rxDmaOn && rxDmaArmed && !rxStalled) {
+    const bool stalled = __atomic_load_n(&rxStalled, __ATOMIC_RELAXED);
+    if (rxDma && rxDmaOn && rxDmaArmed && !stalled) {
         bool ended = false;
         const uint32_t moved = tegra_apbdma_moved(rxDma, &ended);
         if (ended || switch_bt_rx_dma_visible(rxDmaLength, moved, false, rxDmaTaken) > rxDmaTaken) {
@@ -3443,8 +4156,8 @@ bool SwitchBluetooth::startDeliveryGrace(const char *what, BuPhase returnPhase)
         }
     }
     const uint32_t enabled = ier;
-    if (!actionDue && ((((lsr & LSR_DR) != 0u) && ((enabled & IER_RDI) != 0u) && !rxStalled) ||
-                       ((tx.used() != 0u) && ((enabled & IER_THRI) != 0u) && ((lsr & LSR_THRE) != 0u)))) {
+    if ((((lsr & LSR_DR) != 0u) && ((enabled & IER_RDI) != 0u) && !stalled) ||
+        ((tx.used() != 0u) && ((enabled & IER_THRI) != 0u) && ((lsr & LSR_THRE) != 0u))) {
         graceUartCheck = true;
         graceUartSeen = irqs;
     }
@@ -3465,15 +4178,28 @@ void SwitchBluetooth::finishDeliveryGrace()
     buGraceReturn = kBuIdle;
     buPhase = retPhase;
     if (graceTxCheck && txDma) {
-        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
-        bool ended = false;
-        const uint32_t inFlight = txDmaBytes;
-        const uint32_t moved = inFlight ? tegra_apbdma_moved(txDma, &ended) : 0;
-        const uint32_t lsr = switch_mmio_read32(uart, LSR);
-        const uint32_t msr = switch_mmio_read32(uart, MSR);
-        if (inFlight && !ended && !moved && (lsr & LSR_THRE) && (msr & MSR_CTS)) {
-            txDmaFailedLocked(0);
+        bool txFailed = false;
+        bool txLost = false;
+        uint32_t inFlight = 0;
+        {
+            const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
+            bool ended = false;
+            inFlight = __atomic_load_n(&txDmaBytes, __ATOMIC_RELAXED);
+            const uint32_t moved = inFlight ? tegra_apbdma_moved(txDma, &ended) : 0;
+            const uint32_t lsr = readLsrLocked();
+            const uint32_t msr = switch_mmio_read32(uart, MSR);
+            if (inFlight && !ended && !moved && (lsr & LSR_THRE) && (msr & MSR_CTS)) {
+                ier &= ~IER_THRI;
+                switch_mmio_write32(uart, IER, ier);
+                txDmaOff = true;
+                txFailed = true;
+            } else if (inFlight && ended) {
+                txLost = true;
+            }
             IOSimpleLockUnlockEnableInterrupt(hwLock, s);
+        }
+        if (txFailed) {
+            finishTxDmaFailure(0);
             char dma[320];
             tegra_apbdma_describe(txDma, dma, sizeof(dma));
             IOLog(
@@ -3483,8 +4209,7 @@ void SwitchBluetooth::finishDeliveryGrace()
             onBringUpCmdDone(ETIMEDOUT, nullptr, 0);
             return;
         }
-        IOSimpleLockUnlockEnableInterrupt(hwLock, s);
-        if (inFlight && ended) {
+        if (txLost) {
             char dma[320];
             tegra_apbdma_describe(txDma, dma, sizeof(dma));
             panic("SwitchBluetooth: UART-D TX DMA end-of-count interrupt lost during %s: %u bytes, %s", what, inFlight,
@@ -3492,53 +4217,103 @@ void SwitchBluetooth::finishDeliveryGrace()
         }
     }
     if (graceRxCheck && rxDma) {
-        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
-        bool ended = false;
-        bool pending = false;
-        uint32_t moved = 0;
-        if (rxDmaOn && rxDmaArmed && !rxStalled) {
-            moved = tegra_apbdma_moved(rxDma, &ended);
-            pending = ended || switch_bt_rx_dma_visible(rxDmaLength, moved, false, rxDmaTaken) > rxDmaTaken;
-        }
-        const uint32_t seen = irqs + tegra_apbdma_interrupts(rxDma);
-        if (pending && seen == graceRxSeen && moved == graceRxMoved) {
-            if (!ended && !rxDmaProven) {
-                rxDmaFailedLocked("bytes the channel moved raised no line-idle interrupt (EORD)");
-                IOSimpleLockUnlockEnableInterrupt(hwLock, s);
-            } else {
-                const uint32_t taken = rxDmaTaken;
-                const uint32_t length = rxDmaLength;
-                IOSimpleLockUnlockEnableInterrupt(hwLock, s);
-                char dma[320];
-                tegra_apbdma_describe(rxDma, dma, sizeof(dma));
-                panic("SwitchBluetooth: UART-D RX DMA %s interrupt lost during %s: %u of %u words taken, %u moved, %s",
-                      ended ? "end-of-count" : "line-idle (EORD)", what, taken, length, moved / 4, dma);
+        bool rxStopNeeded = false;
+        {
+            const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
+            bool ended = false;
+            bool pending = false;
+            uint32_t moved = 0;
+            if (rxDmaOn && rxDmaArmed && !__atomic_load_n(&rxStalled, __ATOMIC_RELAXED)) {
+                moved = tegra_apbdma_moved(rxDma, &ended);
+                pending = ended || switch_bt_rx_dma_visible(rxDmaLength, moved, false, rxDmaTaken) > rxDmaTaken;
             }
-        } else {
-            IOSimpleLockUnlockEnableInterrupt(hwLock, s);
+            const uint32_t seen = irqs + tegra_apbdma_interrupts(rxDma);
+            if (pending && seen == graceRxSeen && moved == graceRxMoved) {
+                if (!ended && !rxDmaProven) {
+                    rxDmaFailedLocked("bytes the channel moved raised no line-idle interrupt (EORD)");
+                    rxStopNeeded = rxDmaStopPending;
+                    IOSimpleLockUnlockEnableInterrupt(hwLock, s);
+                } else {
+                    const uint32_t taken = rxDmaTaken;
+                    const uint32_t length = rxDmaLength;
+                    IOSimpleLockUnlockEnableInterrupt(hwLock, s);
+                    char dma[320];
+                    tegra_apbdma_describe(rxDma, dma, sizeof(dma));
+                    panic("SwitchBluetooth: UART-D RX DMA %s interrupt lost during %s: %u of %u words taken, %u moved, "
+                          "%s",
+                          ended ? "end-of-count" : "line-idle (EORD)", what, taken, length, moved / 4, dma);
+                }
+            } else {
+                IOSimpleLockUnlockEnableInterrupt(hwLock, s);
+            }
+        }
+        if (rxStopNeeded) {
+            scheduleRxDmaStop();
+            signalDeliver();
         }
     }
     if (graceUartCheck) {
         const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
-        const uint32_t lsr = switch_mmio_read32(uart, LSR);
+        const uint32_t lsr = readLsrLocked();
         const uint32_t enabled = ier;
         const uint32_t seen = irqs;
         const bool pending =
-            !actionDue && ((((lsr & LSR_DR) != 0u) && ((enabled & IER_RDI) != 0u) && !rxStalled) ||
-                           ((tx.used() != 0u) && ((enabled & IER_THRI) != 0u) && ((lsr & LSR_THRE) != 0u)));
+            (((lsr & LSR_DR) != 0u) && ((enabled & IER_RDI) != 0u) && !__atomic_load_n(&rxStalled, __ATOMIC_RELAXED)) ||
+            ((tx.used() != 0u) && ((enabled & IER_THRI) != 0u) && ((lsr & LSR_THRE) != 0u));
         IOSimpleLockUnlockEnableInterrupt(hwLock, s);
         if (pending && seen == graceUartSeen) {
             char line[400];
-            describe(line, sizeof(line));
+            describe(line, sizeof(line), true);
             panic("SwitchBluetooth: UART-D interrupt lost during %s: %s", what, line);
         }
     }
     onBringUpCmdDone(ETIMEDOUT, nullptr, 0);
 }
 
-// One line for a panic or a failed bring-up: UART, pins, clock, counters and the GIC's view of INTID 122.
-void SwitchBluetooth::describe(char *buffer, size_t size)
+// One line for a panic, failed bring-up, or connect/disconnect: snapshots hwLock-owned UART registers & counters
+// atomically; only performs the destructive LSR read when `readLsr` is true (error/panic paths).
+void SwitchBluetooth::describe(char *buffer, size_t size, bool readLsr)
 {
+    uint32_t snapLsr = 0, snapMsr = 0, snapMcr = 0, snapLcr = 0, snapIer = 0, snapBaud = 0;
+    uint32_t snapRxBytes = 0, snapTxBytes = 0, snapTxUsed = 0, snapTxDmaBytes = 0, snapTxDmaRuns = 0;
+    uint32_t snapRxDmaTaken = 0, snapRxDmaLength = 0, snapRxDmaTransfers = 0, snapRxDmaEnds = 0, snapRxDmaIdleTakes = 0;
+    uint32_t snapIrqs = 0, snapIdleIrqs = 0, snapLineErrors = 0, snapRxResets = 0, snapRxFaults = 0;
+    uint32_t snapDropped = 0;
+    bool snapTxDmaOff = false, snapRxDmaOn = false, snapRxDmaArmed = false, snapRxDmaOff = false, snapRxFault = false;
+    const char *snapLastFault = "none";
+    {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
+        if (readLsr)
+            snapLsr = readLsrLocked();
+        snapMsr = switch_mmio_read32(uart, MSR);
+        snapMcr = switch_mmio_read32(uart, MCR);
+        snapLcr = switch_mmio_read32(uart, LCR);
+        snapIer = ier;
+        snapBaud = baud;
+        snapRxBytes = rxBytes;
+        snapTxBytes = txBytes;
+        snapTxUsed = tx.used();
+        snapTxDmaBytes = __atomic_load_n(&txDmaBytes, __ATOMIC_RELAXED);
+        snapTxDmaRuns = txDmaRuns;
+        snapTxDmaOff = txDmaOff;
+        snapRxDmaOn = rxDmaOn;
+        snapRxDmaArmed = rxDmaArmed;
+        snapRxDmaOff = rxDmaOff;
+        snapRxDmaTaken = rxDmaTaken;
+        snapRxDmaLength = rxDmaLength;
+        snapRxDmaTransfers = rxDmaTransfers;
+        snapRxDmaEnds = rxDmaEnds;
+        snapRxDmaIdleTakes = rxDmaIdleTakes;
+        snapIrqs = irqs;
+        snapIdleIrqs = idleIrqs;
+        snapLineErrors = lineErrors;
+        snapRxResets = rxResets;
+        snapRxFaults = rxFaults;
+        snapLastFault = lastFault;
+        snapRxFault = __atomic_load_n(&rxFault, __ATOMIC_RELAXED);
+        snapDropped = dropped;
+        IOSimpleLockUnlockEnableInterrupt(hwLock, s);
+    }
     char gic[160];
     switch_interrupt_describe(kIntid, gic, sizeof(gic));
     const uint32_t port = portReg(PH4, 0);
@@ -3546,21 +4321,24 @@ void SwitchBluetooth::describe(char *buffer, size_t size)
         return switch_mmio_read32(pinmux, o) & PM_LOW;
     };
     const char *rxDmaState = "pio";
-    if (rxDmaOn)
-        rxDmaState = rxDmaArmed ? "armed" : "idle";
-    if (!rxDma || rxDmaOff)
+    if (snapRxDmaOn)
+        rxDmaState = snapRxDmaArmed ? "armed" : "idle";
+    if (!rxDma || snapRxDmaOff)
         rxDmaState = "off";
+    char lsrBuf[16] = "n/a";
+    if (readLsr)
+        snprintf(lsrBuf, sizeof(lsrBuf), "%#x", snapLsr);
     snprintf(buffer, size,
-             "lsr %#x msr %#x (cts %u) ier %#x mcr %#x lcr %#x baud %u; rx %u tx %u queued %u (dma %u, %u done%s) "
+             "lsr %s msr %#x (cts %u) ier %#x mcr %#x lcr %#x baud %u; rx %u tx %u queued %u (dma %u, %u done%s) "
              "rx-dma %s %u/%u words, %u transfers %u ends %u idle takes; irqs %u (idle %u) "
              "errors %u rx-resets %u rx-faults %u (last %s)%s dropped %u resyncs %u hw-errors %u fixes %u strays %u; "
              "gpio H cnf/oe/out/in "
              "%02x/%02x/%02x/%02x; pinmux %x/%x/%x/%x %x/%x/%x; car clk %u rst %u src %#x; %s",
-             switch_mmio_read32(uart, LSR), switch_mmio_read32(uart, MSR), flag(switch_mmio_read32(uart, MSR), MSR_CTS),
-             ier, switch_mmio_read32(uart, MCR), switch_mmio_read32(uart, LCR), baud, rxBytes, txBytes, tx.used(),
-             txDmaBytes, txDmaRuns, txDma && !txDmaOff ? "" : " off", rxDmaState, rxDmaTaken, rxDmaLength,
-             rxDmaTransfers, rxDmaEnds, rxDmaIdleTakes, irqs, idleIrqs, lineErrors, rxResets, rxFaults, lastFault,
-             rxFault ? " RX off" : "", dropped, resyncs, hardwareErrors, completionFixes, strayDrops,
+             lsrBuf, snapMsr, flag(snapMsr, MSR_CTS), snapIer, snapMcr, snapLcr, snapBaud, snapRxBytes, snapTxBytes,
+             snapTxUsed, snapTxDmaBytes, snapTxDmaRuns, txDma && !snapTxDmaOff ? "" : " off", rxDmaState,
+             snapRxDmaTaken, snapRxDmaLength, snapRxDmaTransfers, snapRxDmaEnds, snapRxDmaIdleTakes, snapIrqs,
+             snapIdleIrqs, snapLineErrors, snapRxResets, snapRxFaults, snapLastFault, snapRxFault ? " RX off" : "",
+             snapDropped, resyncs, hardwareErrors, completionFixes, strayDrops,
              switch_mmio_read32(gpio, port + GPIO_CNF) & 0xff, switch_mmio_read32(gpio, port + GPIO_OE) & 0xff,
              switch_mmio_read32(gpio, port + GPIO_OUT) & 0xff, switch_mmio_read32(gpio, port + GPIO_IN) & 0xff,
              mux(0x114), mux(0x118), mux(0x11c), mux(0x120), mux(0x1c0), mux(0x1c4), mux(0x1c8),
@@ -3588,7 +4366,7 @@ void SwitchBluetooth::stuckTimerFired(OSObject *owner, IOTimerEventSource *)
         return;
     said = true;
     char line[400];
-    self->describe(line, sizeof(line));
+    self->describe(line, sizeof(line), true);
     IOLog("SwitchBluetooth: %s still running after %u s: [%s]\n", self->stuckWhat, kStuckMs / 1000, line);
 }
 
@@ -3700,39 +4478,246 @@ void SwitchBluetooth::sendKernelCmd(uint16_t opcode, const uint8_t *params, uint
     bringUpTimer->setTimeoutMS(timeoutMs);
 }
 
-#if DEVELOPMENT || DEBUG
-namespace {
-void romDumpFlushThread(void *arg, wait_result_t)
+void SwitchBluetooth::queueBringUpProperties()
 {
-    static_cast<SwitchBluetooth *>(arg)->flushRomDump();
+    if (!offloadLock || !offloadCall)
+        return;
+    bool enter = false;
+    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(offloadLock);
+    if (!offloadStopping) {
+        strlcpy(offloadLocalName, buLocalName, sizeof(offloadLocalName));
+        offloadSubversion = buSubversion;
+        offloadHciVersion = buHciVersion;
+        offloadBaud = baud;
+        offloadBringUpPropsPending = true;
+        enter = true;
+    }
+    IOSimpleLockUnlockEnableInterrupt(offloadLock, s);
+    if (enter)
+        thread_call_enter(offloadCall);
 }
-}  // namespace
 
+void SwitchBluetooth::queueErrorProperty()
+{
+    if (!offloadLock || !offloadCall)
+        return;
+    bool enter = false;
+    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(offloadLock);
+    if (!offloadStopping) {
+        strlcpy(offloadError, buWhy, sizeof(offloadError));
+        offloadErrorPropPending = true;
+        enter = true;
+    }
+    IOSimpleLockUnlockEnableInterrupt(offloadLock, s);
+    if (enter)
+        thread_call_enter(offloadCall);
+}
+
+void SwitchBluetooth::queueAddressProperties()
+{
+    if (!offloadLock || !offloadCall)
+        return;
+    bool enter = false;
+    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(offloadLock);
+    if (!offloadStopping) {
+        memcpy(offloadAddr, address, sizeof(offloadAddr));
+        offloadAddrPending = true;
+        enter = true;
+    }
+    IOSimpleLockUnlockEnableInterrupt(offloadLock, s);
+    if (enter)
+        thread_call_enter(offloadCall);
+}
+
+void SwitchBluetooth::offloadCallEntry(thread_call_param_t arg, thread_call_param_t)
+{
+    static_cast<SwitchBluetooth *>(arg)->offloadWorker();
+}
+
+void SwitchBluetooth::offloadWorker()
+{
+    for (;;) {
+        bool doProps = false;
+        char localName[256] = {};
+        uint16_t subver = 0;
+        uint8_t hciVer = 0;
+        uint32_t curBaud = 0;
+
+        bool doError = false;
+        char errText[128] = {};
+
+        bool doAddr = false;
+        uint8_t addr[6] = {};
+
+#if DEVELOPMENT || DEBUG
+        bool doRomAlloc = false;
+        bool doRomFlush = false;
+#endif
+        {
+            const IOInterruptState s = IOSimpleLockLockDisableInterrupt(offloadLock);
+            if (offloadStopping) {
+                IOSimpleLockUnlockEnableInterrupt(offloadLock, s);
+                return;
+            }
+            if (offloadBringUpPropsPending) {
+                offloadBringUpPropsPending = false;
+                doProps = true;
+                strlcpy(localName, offloadLocalName, sizeof(localName));
+                subver = offloadSubversion;
+                hciVer = offloadHciVersion;
+                curBaud = offloadBaud;
+            }
+            if (offloadErrorPropPending) {
+                offloadErrorPropPending = false;
+                doError = true;
+                strlcpy(errText, offloadError, sizeof(errText));
+            }
+            if (offloadAddrPending) {
+                offloadAddrPending = false;
+                doAddr = true;
+                memcpy(addr, offloadAddr, sizeof(addr));
+            }
+#if DEVELOPMENT || DEBUG
+            if (offloadRomAllocPending) {
+                offloadRomAllocPending = false;
+                doRomAlloc = true;
+            }
+            if (offloadRomFlushPending) {
+                offloadRomFlushPending = false;
+                doRomFlush = true;
+            }
+#endif
+            IOSimpleLockUnlockEnableInterrupt(offloadLock, s);
+        }
+
+        bool didWork = false;
+        if (doProps) {
+            didWork = true;
+            setProperty("local-name", localName);
+            setProperty("lmp-subversion", subver, 16);
+            setProperty("hci-version", hciVer, 8);
+            setProperty("baud", curBaud, 32);
+        }
+        if (doError) {
+            didWork = true;
+            setProperty("error", errText);
+        }
+        if (doAddr) {
+            didWork = true;
+            publishAddressBytes(addr);
+        }
+#if DEVELOPMENT || DEBUG
+        if (doRomAlloc) {
+            didWork = true;
+            size_t count = 0;
+            const switch_bt_dump_region_spec *plan = switch_bt_dump_plan(&count);
+            RomDumpSlot slots[SWITCH_BT_ROM_DUMP_REGIONS] = {};
+            bool allocOk = true;
+            for (size_t i = 0; i < count; ++i) {
+                const uint32_t cap = switch_bt_dump_region_max_len(&plan[i]);
+                slots[i].data = static_cast<uint8_t *>(IOMallocData(cap));
+                slots[i].capacity = slots[i].data ? cap : 0u;
+                if (!slots[i].data)
+                    allocOk = false;
+            }
+            if (!allocOk) {
+                for (size_t i = 0; i < count; ++i) {
+                    if (slots[i].data)
+                        IOFreeData(slots[i].data, slots[i].capacity);
+                    slots[i] = {};
+                }
+            }
+            bool stopping = false;
+            {
+                const IOInterruptState s = IOSimpleLockLockDisableInterrupt(offloadLock);
+                stopping = offloadStopping;
+                if (!stopping) {
+                    for (size_t i = 0; i < SWITCH_BT_ROM_DUMP_REGIONS; ++i)
+                        offloadRomAllocSlots[i] = slots[i];
+                    offloadRomAllocOk = allocOk;
+                    offloadRomAllocDone = true;
+                }
+                IOSimpleLockUnlockEnableInterrupt(offloadLock, s);
+            }
+            if (stopping) {
+                for (size_t i = 0; i < SWITCH_BT_ROM_DUMP_REGIONS; ++i) {
+                    if (slots[i].data)
+                        IOFreeData(slots[i].data, slots[i].capacity);
+                }
+                return;
+            }
+            if (workSignal)
+                workSignal->trigger(kWorkRomAllocDone);
+        }
+        if (doRomFlush) {
+            didWork = true;
+            flushRomDump();
+        }
+#endif
+        if (!didWork)
+            return;
+    }
+}
+
+#if DEVELOPMENT || DEBUG
 bool SwitchBluetooth::startRomDumpIfRequested()
 {
-    if (romDumped || !romDumpEnabled())
+    if (romDumped || !romDumpEnabled() || !offloadLock || !offloadCall)
+        return false;
+    bool enter = false;
+    {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(offloadLock);
+        if (!offloadStopping) {
+            offloadRomAllocPending = true;
+            offloadRomAllocDone = false;
+            enter = true;
+        }
+        IOSimpleLockUnlockEnableInterrupt(offloadLock, s);
+    }
+    if (!enter)
         return false;
     romDumped = true;
-    size_t count = 0;
-    const switch_bt_dump_region_spec *plan = switch_bt_dump_plan(&count);
-    bool allocOk = true;
-    for (size_t i = 0; i < count; ++i) {
-        const uint32_t cap = switch_bt_dump_region_max_len(&plan[i]);
-        buRomSlots[i] = {};
-        buRomSlots[i].data = static_cast<uint8_t *>(IOMallocData(cap));
-        buRomSlots[i].capacity = buRomSlots[i].data ? cap : 0u;
-        if (!buRomSlots[i].data)
-            allocOk = false;
+    buPhase = kBuRomDumpAllocWait;
+    thread_call_enter(offloadCall);
+    return true;
+}
+
+void SwitchBluetooth::onRomDumpAllocDone()
+{
+    RomDumpSlot slots[SWITCH_BT_ROM_DUMP_REGIONS] = {};
+    bool ready = false;
+    bool allocOk = false;
+    {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(offloadLock);
+        ready = offloadRomAllocDone;
+        if (ready) {
+            offloadRomAllocDone = false;
+            allocOk = offloadRomAllocOk;
+            for (size_t i = 0; i < SWITCH_BT_ROM_DUMP_REGIONS; ++i) {
+                slots[i] = offloadRomAllocSlots[i];
+                offloadRomAllocSlots[i] = {};
+            }
+        }
+        IOSimpleLockUnlockEnableInterrupt(offloadLock, s);
+    }
+    if (!ready)
+        return;
+    if (buPhase != kBuRomDumpAllocWait || asleep || state != kBusy) {
+        for (size_t i = 0; i < SWITCH_BT_ROM_DUMP_REGIONS; ++i) {
+            if (slots[i].data)
+                IOFreeData(slots[i].data, slots[i].capacity);
+        }
+        return;
     }
     if (!allocOk) {
-        for (size_t i = 0; i < count; ++i) {
-            if (buRomSlots[i].data)
-                IOFreeData(buRomSlots[i].data, buRomSlots[i].capacity);
-            buRomSlots[i] = {};
-        }
         IOLog("SwitchBluetooth: ROM dump skipped (out of memory)\n");
-        return false;
+        uint8_t sleepParams[SWITCH_BT_SLEEP_PARAMS];
+        switch_bt_sleep_mode_params(sleepParams, true);
+        sendKernelCmd(OP_BCM_SLEEP_MODE, sleepParams, sizeof(sleepParams), kCommandMs, kBuSleepMode);
+        return;
     }
+    for (size_t i = 0; i < SWITCH_BT_ROM_DUMP_REGIONS; ++i)
+        buRomSlots[i] = slots[i];
     watch("ROM dump");
     buRomRegion = 0;
     buRomOffset = 0;
@@ -3740,7 +4725,6 @@ bool SwitchBluetooth::startRomDumpIfRequested()
     buRomAnyProbeStop = false;
     buRomVerifyCmd = false;
     sendNextRomDumpCmd();
-    return true;
 }
 
 void SwitchBluetooth::sendNextRomDumpCmd()
@@ -3856,16 +4840,22 @@ void SwitchBluetooth::onRomDumpCmdDone(int error, const uint8_t *data, uint8_t l
 
 void SwitchBluetooth::finishRomDump(bool stalled)
 {
-    for (size_t i = 0; i < SWITCH_BT_ROM_DUMP_REGIONS; ++i) {
-        romDump[i] = buRomSlots[i];
-        buRomSlots[i] = {};
+    bool enter = false;
+    if (offloadLock) {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(offloadLock);
+        for (size_t i = 0; i < SWITCH_BT_ROM_DUMP_REGIONS; ++i) {
+            romDump[i] = buRomSlots[i];
+            buRomSlots[i] = {};
+        }
+        romDumpReady = true;
+        if (!offloadStopping && offloadCall && __atomic_load_n(&gRomDataMounted, __ATOMIC_ACQUIRE)) {
+            offloadRomFlushPending = true;
+            enter = true;
+        }
+        IOSimpleLockUnlockEnableInterrupt(offloadLock, s);
     }
-    romDumpReady = true;
-    if (__atomic_load_n(&gRomDataMounted, __ATOMIC_SEQ_CST)) {
-        thread_t thread = THREAD_NULL;
-        if (kernel_thread_start(&romDumpFlushThread, this, &thread) == KERN_SUCCESS)
-            thread_deallocate(thread);
-    }
+    if (enter)
+        thread_call_enter(offloadCall);
     watch("bring-up");
     if (stalled) {
         failBringUp("ROM dump stalled the controller");
@@ -3878,18 +4868,22 @@ void SwitchBluetooth::finishRomDump(bool stalled)
 
 void SwitchBluetooth::flushRomDump()
 {
+    if (__atomic_load_n(&tornDown, __ATOMIC_ACQUIRE) || !offloadLock)
+        return;
     RomDumpSlot slots[SWITCH_BT_ROM_DUMP_REGIONS] = {};
     bool haveSlots = false;
-    onLoop([&] {
-        if (!romDumpReady)
-            return;
-        for (size_t i = 0; i < SWITCH_BT_ROM_DUMP_REGIONS; ++i) {
-            slots[i] = romDump[i];
-            romDump[i] = {};
+    {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(offloadLock);
+        if (romDumpReady) {
+            for (size_t i = 0; i < SWITCH_BT_ROM_DUMP_REGIONS; ++i) {
+                slots[i] = romDump[i];
+                romDump[i] = {};
+            }
+            romDumpReady = false;
+            haveSlots = true;
         }
-        romDumpReady = false;
-        haveSlots = true;
-    });
+        IOSimpleLockUnlockEnableInterrupt(offloadLock, s);
+    }
     if (!haveSlots)
         return;
 
@@ -3937,10 +4931,13 @@ void SwitchBluetooth::startBringUp(bool onlyReaddress, bool initialBoot)
     buOffMs = kPowerOffMs;
     buWhy[0] = buLastWhy[0] = '\0';
     if (!stagedChecked) {
-        stagedChecked = true;
-        (void)adoptStagedAddress();
+        const int stagedState = __atomic_load_n(&gStagedState, __ATOMIC_ACQUIRE);
+        if (stagedState == kStagedFound || stagedState == kStagedNone) {
+            stagedChecked = true;
+            (void)adoptStagedAddress();
+        }
     }
-    if (onlyReaddress && haveAddress && !chipDirty && !__atomic_load_n(&rxFault, __ATOMIC_RELAXED)) {
+    if (onlyReaddress && haveAddress && !chipDirty && !__atomic_load_n(&rxFault, __ATOMIC_ACQUIRE)) {
         if (chipAddressSet && !memcmp(chipAddress, address, sizeof(address))) {
             state = kReady;
             chipDirty = false;
@@ -4019,8 +5016,8 @@ void SwitchBluetooth::startResetStep()
         bringUpTimer->setTimeoutMS(2);
         return;
     }
-    flushRx();
-    sendKernelCmd(OP_RESET, nullptr, 0, kCommandMs, kBuResetCmd);
+    buPhase = kBuResetCmd;
+    beginFlushRx(kUartDoneSendReset);
 }
 
 void SwitchBluetooth::startPostResetStep()
@@ -4033,8 +5030,8 @@ void SwitchBluetooth::startPostResetStep()
         bringUpTimer->setTimeoutMS(2);
         return;
     }
-    flushRx();
-    sendKernelCmd(OP_RESET, nullptr, 0, kCommandMs, kBuPostResetCmd);
+    buPhase = kBuPostResetCmd;
+    beginFlushRx(kUartDoneSendPostReset);
 }
 
 void SwitchBluetooth::beginPatchDownload()
@@ -4089,10 +5086,7 @@ void SwitchBluetooth::finishBringUpSuccess()
           haveAddress ? addressFrom : "none: chip default", buHciVersion);
     if (buManufacturer != kBroadcom)
         IOLog("SwitchBluetooth: manufacturer %#06x is not Broadcom\n", buManufacturer);
-    setProperty("local-name", buLocalName);
-    setProperty("lmp-subversion", buSubversion, 16);
-    setProperty("hci-version", buHciVersion, 8);
-    setProperty("baud", baud, 32);
+    queueBringUpProperties();
     unwatch();
     if (buInitialBoot && buAttempt > 0)
         IOLog("SwitchBluetooth: up at attempt %u; the one before failed: %s\n", buAttempt + 1, buLastWhy);
@@ -4125,16 +5119,16 @@ void SwitchBluetooth::failBringUp(const char *reason)
     buPhase = kBuIdle;
     if (buInitialBoot) {
         char line[400];
-        describe(line, sizeof(line));
+        describe(line, sizeof(line), true);
         IOLog("SwitchBluetooth: bring-up failed (%u attempts): %s [%s]\n", buAttempt + 1, buWhy, line);
-        setProperty("error", buWhy);
+        queueErrorProperty();
         buInitialBoot = false;
     } else {
         static bool said;
         if (!said) {
             said = true;
             char line[400];
-            describe(line, sizeof(line));
+            describe(line, sizeof(line), true);
             IOLog("SwitchBluetooth: bring-up for a client failed: %s [%s]\n", buWhy, line);
         }
     }
@@ -4151,8 +5145,7 @@ void SwitchBluetooth::onBringUpCmdDone(int error, const uint8_t *data, uint8_t l
             return;
         }
         if (error != EPROTO && --buTriesLeft > 0) {
-            flushRx();
-            sendKernelCmd(OP_RESET, nullptr, 0, kCommandMs, kBuResetCmd);
+            beginFlushRx(kUartDoneSendReset);
             return;
         }
         if (error == ETIMEDOUT && buResetStage == 0) {
@@ -4223,8 +5216,7 @@ void SwitchBluetooth::onBringUpCmdDone(int error, const uint8_t *data, uint8_t l
             return;
         }
         if (error != EPROTO && --buTriesLeft > 0) {
-            flushRx();
-            sendKernelCmd(OP_RESET, nullptr, 0, kCommandMs, kBuPostResetCmd);
+            beginFlushRx(kUartDoneSendPostReset);
             return;
         }
         if (error == ETIMEDOUT) {
@@ -4330,11 +5322,12 @@ void SwitchBluetooth::onBringUpCmdDone(int error, const uint8_t *data, uint8_t l
         onRomDumpCmdDone(error, data, length);
         return;
 #endif
-    case kBuSleepMode:
+    case kBuSleepMode: {
         lpmEnabled = error == 0;
         if (lpmEnabled)
             scheduleBtWakeRelease();
-        if (__atomic_load_n(&gStagedState, __ATOMIC_ACQUIRE) != kStagedUnread) {
+        const int stagedState = __atomic_load_n(&gStagedState, __ATOMIC_ACQUIRE);
+        if (stagedState == kStagedFound || stagedState == kStagedNone) {
             (void)adoptStagedAddress();
             stagedChecked = true;
         }
@@ -4345,6 +5338,7 @@ void SwitchBluetooth::onBringUpCmdDone(int error, const uint8_t *data, uint8_t l
             finishBringUpSuccess();
         }
         return;
+    }
     case kBuWriteBdAddr:
         if (error) {
             snprintf(buWhy, sizeof(buWhy), "Write BD_ADDR failed (error %d)", error);
@@ -4375,14 +5369,11 @@ void SwitchBluetooth::onBringUpCmdDone(int error, const uint8_t *data, uint8_t l
 
 void SwitchBluetooth::onBringUpTimer()
 {
-    if (pendingBaudSettle) {
-        pendingBaudSettle = false;
-        finishHostBaud();
-        return;
-    }
     if (asleep && sleepPhase != 0) {
-        if (sleepPhase == 1 || sleepPhase == 3 || sleepPhase == 6) {
+        if (sleepPhase == 1 || sleepPhase == 3 || sleepPhase == 6 || sleepPhase == 7) {
             advanceSleepOnLoop();
+        } else if (sleepPhase == 8) {
+            finishSleepOnLoop();
         } else if (sleepPhase == 2 || sleepPhase == 4) {
             cmdWaiting = false;
             if (sleepInject) {
@@ -4391,12 +5382,9 @@ void SwitchBluetooth::onBringUpTimer()
             }
             onSleepCmdDone(ETIMEDOUT);
         } else if (sleepPhase == 5) {
-            txWanted = false;
-            sleepDrained = !tx.used() && !txDmaBytes;
+            sleepDrained = txDrainedOrWait(false);
             sleepPhase = 6;
             bringUpTimer->setTimeoutUS((kFifoBytes + 1) * 10 * 1000000 / baud + 1);
-        } else if (sleepPhase == 7) {
-            finishSleepOnLoop();
         }
         return;
     }
@@ -4420,22 +5408,10 @@ void SwitchBluetooth::onBringUpTimer()
         buTriesLeft = 6;
         startResetStep();
         break;
-    case kBuBaudSettle: {
+    case kBuBaudSettle:
         finishHostBaud();
-        const BuPhase next = buAfterBaud;
-        buAfterBaud = kBuIdle;
-        flushRx();
-        if (next == kBuResetCmd) {
-            sendKernelCmd(OP_RESET, nullptr, 0, kCommandMs, kBuResetCmd);
-        } else if (next == kBuPostResetCmd) {
-            sendKernelCmd(OP_RESET, nullptr, 0, kCommandMs, kBuPostResetCmd);
-        } else if (next == kBuFastSettle) {
-            sendKernelCmd(OP_READ_VERSION, nullptr, 0, kCommandMs, kBuFastVerify);
-        } else if (next == kBuFastVerify) {
-            finishFastSwitch(false);
-        }
+        beginFlushRx(kUartDoneAfterBaud);
         break;
-    }
     case kBuMinidriverWait:
         beginPatchDownload();
         break;
@@ -4469,42 +5445,52 @@ void SwitchBluetooth::bringUpTimerFired(OSObject *owner, IOTimerEventSource *)
 // ---- Work loop UART/mode helpers ---------------------------------------------------------------------------------
 
 // Work loop: T210 cannot clear the RX FIFO in FIFO mode, so FIFO mode goes off, clears, then comes back on.
-// UART interrupts are masked during the FCR sequence while CPU interrupts remain enabled across the hardware settle.
-void SwitchBluetooth::resetRxFifo()
+// Stepped asynchronously on uartTimer.
+void SwitchBluetooth::beginResetRxFifo(UartDone done)
 {
-    IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
-    leaveRxDmaLocked(false);
-    rxFrame.lost = true;
-    switch_mmio_write32(uart, IER, 0);
-    const uint32_t fcr = FCR_RX_TRIG_16 | FCR_TX_TRIG_16;
-    switch_mmio_write32(uart, FCR, fcr);
-    IOSimpleLockUnlockEnableInterrupt(hwLock, s);
-    IODelay(60);
-    s = IOSimpleLockLockDisableInterrupt(hwLock);
-    switch_mmio_write32(uart, FCR, fcr | FCR_CLEAR_RX);
-    switch_mmio_write32(uart, FCR, fcr | FCR_ENABLE);
-    (void)switch_mmio_read32(uart, SPR);
-    IOSimpleLockUnlockEnableInterrupt(hwLock, s);
-    IODelay(20);
-    s = IOSimpleLockLockDisableInterrupt(hwLock);
-    switch_mmio_write32(uart, IER, ier);
-    IOSimpleLockUnlockEnableInterrupt(hwLock, s);
+    uartTimer->cancelTimeout();
+    bool waitDmaStop = false;
+    {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
+        (void)leaveRxDmaLocked(false);
+        rxFrame.lost = true;
+        uartDone = done;
+        if (rxDmaStopPending) {
+            uartFifoAfterDmaStop = true;
+            waitDmaStop = true;
+        } else {
+            switch_mmio_write32(uart, IER, 0);
+            switch_mmio_write32(uart, FCR, kFifoResetFcr);
+        }
+        IOSimpleLockUnlockEnableInterrupt(hwLock, s);
+    }
+    if (waitDmaStop) {
+        uartStep = kUartDmaStopWait;
+        uartTimer->setTimeoutUS(kRxDmaSettleUs);
+    } else {
+        uartStep = kUartFifoResetOff;
+        uartTimer->setTimeoutUS(60);
+    }
 }
 
-void SwitchBluetooth::flushRx()
+void SwitchBluetooth::beginFlushRx(UartDone done)
 {
-    resetRxFifo();
+    beginResetRxFifo(done);
+}
+
+void SwitchBluetooth::finishFlushRx()
+{
     const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
     __atomic_store_n(&rx.tail, __atomic_load_n(&rx.head, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
-    rxStalled = false;
-    rxFault = false;
+    __atomic_store_n(&rxStalled, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&rxFault, false, __ATOMIC_RELEASE);
     rxFifoResetPending = false;
     rxFaultRun = 0;
     stormCleared = false;
     rxFrame = {};
     rxPacketDone = false;
     uint32_t want = chipOn ? ier | IER_RX : ier & ~IER_RX;
-    if (tx.used() && !txDmaBytes)
+    if (tx.used() && __atomic_load_n(&txDmaBytes, __ATOMIC_RELAXED) == 0u)
         want |= IER_THRI;
     if (want != ier) {
         ier = want;
@@ -4519,12 +5505,14 @@ void SwitchBluetooth::setMode(Mode m)
 {
     const Mode was = mode;
     mode = m;
-#if DEVELOPMENT || DEBUG
+#if SWITCH_BT_STATS
     if (was == kClient && mode != kClient)
         logStats(true);
-#endif
     if (mode == kClient && was != kClient)
         statsAt = mach_absolute_time();
+#else
+    (void)was;
+#endif
     if (mode == kClient)
         resetClientFraming();
     const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
@@ -4533,6 +5521,9 @@ void SwitchBluetooth::setMode(Mode m)
         syncFramerLocked();
     IOSimpleLockUnlockEnableInterrupt(hwLock, s);
     __atomic_store_n(&clientBlocked, false, __ATOMIC_SEQ_CST);
+#if SWITCH_BT_STATS
+    publishCoexSnapshot();
+#endif
     deliver();
 }
 
@@ -4540,7 +5531,7 @@ void SwitchBluetooth::setMode(Mode m)
 
 void SwitchBluetooth::publishAddressProperties()
 {
-    publishAddressBytes(address);
+    queueAddressProperties();
 }
 
 bool SwitchBluetooth::adoptStagedAddress()
@@ -4568,7 +5559,7 @@ bool SwitchBluetooth::adoptStagedAddress()
 void SwitchBluetooth::kickReaddress()
 {
     onLoop([this] {
-        if (state == kReady && !client && !chipDirty && !__atomic_load_n(&rxFault, __ATOMIC_RELAXED)) {
+        if (state == kReady && !client && !chipDirty && !__atomic_load_n(&rxFault, __ATOMIC_ACQUIRE)) {
             stagedChecked = false;
             startBringUp(true, false);
         }
@@ -4577,23 +5568,24 @@ void SwitchBluetooth::kickReaddress()
 
 errno_t SwitchBluetooth::ctlConnect(kern_ctl_ref, struct sockaddr_ctl *sac, void **unitinfo)
 {
-    SwitchBluetooth *self = gDriver;
-    if (__atomic_load_n(&gStagedState, __ATOMIC_ACQUIRE) == kStagedUnread) {
+    SwitchBluetooth *self = __atomic_load_n(&gDriver, __ATOMIC_ACQUIRE);
+    if (!self)
+        return ENXIO;
+    bool loadedStaged = false;
+    const int stagedState = ensureStagedAddressLoaded(&loadedStaged);
+    if (stagedState == kStagedReading)
+        return EAGAIN;
+    if (loadedStaged && stagedState == kStagedFound) {
         uint8_t staged[6];
-        if (readStagedAddress(staged)) {
-            memcpy(gStaged, staged, sizeof(gStaged));
-            __atomic_store_n(&gStagedState, kStagedFound, __ATOMIC_RELEASE);
-            publishAddressBytes(staged);
-        } else {
-            __atomic_store_n(&gStagedState, kStagedNone, __ATOMIC_RELEASE);
-        }
+        memcpy(staged, gStaged, sizeof(staged));
+        publishAddressBytes(staged);
     }
     errno_t error = 0;
     char line[400] = {};
     uint8_t addr[6] = {};
     bool copyAddr = false;
     self->onLoop([&] {
-        if (self->asleep || self->state <= kBusy) {
+        if (self->asleep || self->state <= kBusy || self->uartStep != kUartIdle) {
             error = EAGAIN;
         } else if (self->client) {
             error = EBUSY;
@@ -4604,7 +5596,7 @@ errno_t SwitchBluetooth::ctlConnect(kern_ctl_ref, struct sockaddr_ctl *sac, void
                 stagedPending ||
                 (self->haveAddress &&
                  (!self->chipAddressSet || (memcmp(self->chipAddress, self->address, sizeof(self->address)) != 0)));
-            if (self->state == kFailed || self->chipDirty || __atomic_load_n(&self->rxFault, __ATOMIC_RELAXED)) {
+            if (self->state == kFailed || self->chipDirty || __atomic_load_n(&self->rxFault, __ATOMIC_ACQUIRE)) {
                 self->startBringUp(false, false);
                 error = EAGAIN;
             } else if (readdress) {
@@ -4613,12 +5605,19 @@ errno_t SwitchBluetooth::ctlConnect(kern_ctl_ref, struct sockaddr_ctl *sac, void
             } else {
                 self->client = sac->sc_unit;
                 self->clientUsed = false;
-                self->flushRx();
-                self->setMode(kClient);
-                self->describe(line, sizeof(line));
-                copyAddr = self->haveAddress;
-                if (copyAddr)
-                    memcpy(addr, self->address, sizeof(addr));
+                self->connectFlushDone = false;
+                self->connectAborted = false;
+                self->beginFlushRx(kUartDoneClientConnect);
+                while (!self->connectFlushDone)
+                    self->gate->commandSleep(&self->connectFlushDone, THREAD_UNINT);
+                if (self->connectAborted || self->client != sac->sc_unit) {
+                    error = EAGAIN;
+                } else {
+                    self->describe(line, sizeof(line));
+                    copyAddr = self->haveAddress;
+                    if (copyAddr)
+                        memcpy(addr, self->address, sizeof(addr));
+                }
             }
         }
     });
@@ -4631,9 +5630,21 @@ errno_t SwitchBluetooth::ctlConnect(kern_ctl_ref, struct sockaddr_ctl *sac, void
     return 0;
 }
 
+void SwitchBluetooth::finishClientDisconnect()
+{
+    setMode(kIdle);
+    switch_wake_bt_reset();
+    if (chipDirty)
+        power(false);
+    if (chipDirty && !asleep)
+        startBringUp(false, false);
+}
+
 errno_t SwitchBluetooth::ctlDisconnect(kern_ctl_ref, u_int32_t unit, void *)
 {
-    SwitchBluetooth *self = gDriver;
+    SwitchBluetooth *self = __atomic_load_n(&gDriver, __ATOMIC_ACQUIRE);
+    if (!self)
+        return 0;
     bool mine = false;
     bool wasStalled = false;
     char line[400] = {};
@@ -4646,17 +5657,17 @@ errno_t SwitchBluetooth::ctlDisconnect(kern_ctl_ref, u_int32_t unit, void *)
         self->pendingBaud = 0;
         if (self->pendingBaudSettle) {
             self->pendingBaudSettle = false;
-            self->bringUpTimer->cancelTimeout();
+            self->baudTimer->cancelTimeout();
             self->finishHostBaud();
         }
-        wasStalled = self->rxStalled;
-        self->setMode(kIdle);
-        switch_wake_bt_reset();
-        if (self->chipDirty)
-            self->power(false);
+        wasStalled = __atomic_load_n(&self->rxStalled, __ATOMIC_ACQUIRE);
+        if (self->asleep) {
+            self->disconnectPendingAfterSleep = true;
+            self->describe(line, sizeof(line));
+            return;
+        }
+        self->finishClientDisconnect();
         self->describe(line, sizeof(line));
-        if (self->chipDirty && !self->asleep)
-            self->startBringUp(false, false);
     });
     if (mine)
         IOLog("SwitchBluetooth: client %u gone%s: %s\n", unit, wasStalled ? " (RX was stalled)" : "", line);
@@ -4665,7 +5676,12 @@ errno_t SwitchBluetooth::ctlDisconnect(kern_ctl_ref, u_int32_t unit, void *)
 
 errno_t SwitchBluetooth::ctlSend(kern_ctl_ref, u_int32_t unit, void *, mbuf_t m, int)
 {
-    return gDriver->clientSend(unit, m);
+    SwitchBluetooth *self = __atomic_load_n(&gDriver, __ATOMIC_ACQUIRE);
+    if (!self) {
+        mbuf_freem(m);
+        return ENXIO;
+    }
+    return self->clientSend(unit, m);
 }
 
 errno_t SwitchBluetooth::clientSend(u_int32_t unit, mbuf_t m)
@@ -4676,10 +5692,47 @@ errno_t SwitchBluetooth::clientSend(u_int32_t unit, mbuf_t m)
             error = ENOTCONN;
             return;
         }
-        clientUsed = true;
         size_t total = 0;
         for (mbuf_t n = m; n; n = mbuf_next(n))
             total += mbuf_len(n);
+        TxFrame simFrame = txFrame;
+        bool simLost = framingLost;
+        size_t needBytes = 0;
+        uint32_t needItems = 0;
+        {
+            mbuf_t n = m;
+            size_t base = 0;
+            size_t off = 0;
+            while (off < total) {
+                while (base + mbuf_len(n) <= off) {
+                    base += mbuf_len(n);
+                    n = mbuf_next(n);
+                }
+                const uint8_t *bytes = static_cast<const uint8_t *>(mbuf_data(n)) + (off - base);
+                if (!simFrame.state && !simLost && bytes[0] == H4_COMMAND && total - off >= 4) {
+                    uint8_t hdr[4];
+                    if (!mbuf_copydata(m, off, 4, hdr) && total - off >= 4u + hdr[3]) {
+                        const size_t size = 4u + hdr[3];
+                        needBytes += size;
+                        ++needItems;
+                        off += size;
+                        continue;
+                    }
+                }
+                const size_t taken = advanceTxFrame(simFrame, simLost, bytes, base + mbuf_len(n) - off);
+                needBytes += taken;
+                ++needItems;
+                off += taken;
+            }
+        }
+        if (needItems != 0u && !switch_bt_tx_queue_can_push(&clientTx, needBytes, needItems)) {
+            pumpTx();
+            if (!switch_bt_tx_queue_can_push(&clientTx, needBytes, needItems)) {
+                error = ENOBUFS;
+                return;
+            }
+        }
+        clientUsed = true;
         mbuf_t n = m;
         size_t base = 0;
         size_t off = 0;
@@ -4704,8 +5757,10 @@ errno_t SwitchBluetooth::clientSend(u_int32_t unit, mbuf_t m)
                 error = ENOBUFS;
             off += taken;
         }
-        if (!error)
-            pumpTx();
+        pumpTx();
+#if SWITCH_BT_STATS
+        publishCoexSnapshot();
+#endif
     });
     mbuf_freem(m);
     return error;
@@ -4714,7 +5769,9 @@ errno_t SwitchBluetooth::clientSend(u_int32_t unit, mbuf_t m)
 // struct termios in, as a tty: output speed switches asynchronously once queued TX bytes leave the ring.
 errno_t SwitchBluetooth::ctlSetopt(kern_ctl_ref, u_int32_t unit, void *, int opt, void *data, size_t len)
 {
-    SwitchBluetooth *self = gDriver;
+    SwitchBluetooth *self = __atomic_load_n(&gDriver, __ATOMIC_ACQUIRE);
+    if (!self)
+        return ENXIO;
     const uint32_t name = static_cast<uint32_t>(opt);
     if (name != TIOCSETA && name != TIOCSETAW && name != TIOCSETAF)
         return ENOPROTOOPT;
@@ -4731,23 +5788,20 @@ errno_t SwitchBluetooth::ctlSetopt(kern_ctl_ref, u_int32_t unit, void *, int opt
             error = ENOTCONN;
             return;
         }
+        if (self->asleep) {
+            error = EAGAIN;
+            return;
+        }
         if (rate && rate != self->baud) {
             self->clientUsed = true;
             self->pumpTx();
-            if (!self->tx.used() && !self->txDmaBytes) {
+            if (self->txDrainedOrWait(true)) {
                 self->pendingBaud = 0;
                 self->pendingBaudSettle = true;
                 self->beginHostBaud(rate);
-                self->bringUpTimer->setTimeoutMS(2);
+                self->baudTimer->setTimeoutMS(2);
             } else {
                 self->pendingBaud = rate;
-                __atomic_store_n(&self->txWanted, true, __ATOMIC_SEQ_CST);
-                if (!self->tx.used() && !self->txDmaBytes) {
-                    self->pendingBaud = 0;
-                    self->pendingBaudSettle = true;
-                    self->beginHostBaud(rate);
-                    self->bringUpTimer->setTimeoutMS(2);
-                }
             }
         }
         self->tio = t;
@@ -4758,7 +5812,9 @@ errno_t SwitchBluetooth::ctlSetopt(kern_ctl_ref, u_int32_t unit, void *, int opt
 
 errno_t SwitchBluetooth::ctlGetopt(kern_ctl_ref, u_int32_t, void *, int opt, void *data, size_t *len)
 {
-    SwitchBluetooth *self = gDriver;
+    SwitchBluetooth *self = __atomic_load_n(&gDriver, __ATOMIC_ACQUIRE);
+    if (!self)
+        return ENXIO;
     if (static_cast<uint32_t>(opt) != TIOCGETA)
         return ENOPROTOOPT;
     if (!data) {
@@ -4780,8 +5836,8 @@ errno_t SwitchBluetooth::ctlGetopt(kern_ctl_ref, u_int32_t, void *, int opt, voi
 // The client read: room again in its socket for what deliver() had to leave in the ring.
 void SwitchBluetooth::ctlRcvd(kern_ctl_ref, u_int32_t, void *, int)
 {
-    SwitchBluetooth *self = gDriver;
-    if (__atomic_exchange_n(&self->clientBlocked, false, __ATOMIC_SEQ_CST))
+    SwitchBluetooth *self = __atomic_load_n(&gDriver, __ATOMIC_ACQUIRE);
+    if (self && __atomic_exchange_n(&self->clientBlocked, false, __ATOMIC_SEQ_CST))
         self->signalDeliver();
 }
 
@@ -4826,9 +5882,9 @@ void startThread(void *, wait_result_t)
         driver->release();
         return;
     }
-    gDriver = driver;
+    __atomic_store_n(&gDriver, driver, __ATOMIC_RELEASE);
+    driver->run();
     driver->release();  // the attachment keeps it
-    gDriver->run();
 }
 }
 
@@ -4836,21 +5892,29 @@ void startThread(void *, wait_result_t)
 
 void SwitchBluetooth::setBtWake(bool assertWake)
 {
-    if (assertWake && lpmTimerArmed) {
-        lpmTimerArmed = false;
-        lpmTimer->cancelTimeout();
-    }
-    if (btWakeAsserted == assertWake)
+    if (assertWake) {
+        lpmLastActivityAbs = mach_absolute_time();
+        if (btWakeAsserted)
+            return;
+        if (lpmTimerArmed) {
+            lpmTimerArmed = false;
+            lpmTimer->cancelTimeout();
+        }
+        btWakeAsserted = true;
+        setPin(PH3, GPIO_OUT, false);
         return;
-    btWakeAsserted = assertWake;
-    setPin(PH3, GPIO_OUT, !assertWake);
+    }
+    if (!btWakeAsserted)
+        return;
+    btWakeAsserted = false;
+    setPin(PH3, GPIO_OUT, true);
 }
 
 void SwitchBluetooth::scheduleBtWakeRelease()
 {
-    if (!lpmEnabled || !lpmTimer || asleep || !chipOn)
+    if (!btWakeAsserted || !lpmEnabled || !lpmTimer || asleep || !chipOn)
         return;
-    if (btwakeCount != 0 || tx.used() || txDmaBytes)
+    if (__atomic_load_n(&btwakeOpenState, __ATOMIC_ACQUIRE) || !pin(PH5, GPIO_IN))
         return;
     lpmLastActivityAbs = mach_absolute_time();
     if (lpmTimerArmed)
@@ -4863,10 +5927,14 @@ void SwitchBluetooth::lpmTimerFired(OSObject *owner, IOTimerEventSource *)
 {
     auto *self = static_cast<SwitchBluetooth *>(owner);
     self->lpmTimerArmed = false;
-    if (!self->lpmEnabled || self->asleep || !self->chipOn)
+    if (!self->btWakeAsserted || !self->lpmEnabled || self->asleep || !self->chipOn)
         return;
-    if (self->btwakeCount != 0 || self->tx.used() || self->txDmaBytes) {
-        self->scheduleBtWakeRelease();
+    // Rising-edge PH5 IRQ or /dev/btwake close re-arms release; do not poll while either holds the chip awake.
+    if (__atomic_load_n(&self->btwakeOpenState, __ATOMIC_ACQUIRE) || !self->pin(PH5, GPIO_IN))
+        return;
+    if (self->txBusy()) {
+        self->lpmTimerArmed = true;
+        self->lpmTimer->setTimeoutMS(200);
         return;
     }
     const uint64_t now = mach_absolute_time();
@@ -4875,12 +5943,11 @@ void SwitchBluetooth::lpmTimerFired(OSObject *owner, IOTimerEventSource *)
     if (now < self->lpmLastActivityAbs + idleAbs) {
         uint64_t remNs = 0;
         absolutetime_to_nanoseconds((self->lpmLastActivityAbs + idleAbs) - now, &remNs);
+        uint32_t remUs = static_cast<uint32_t>(remNs / 1000u);
+        if (remUs < 1000u)
+            remUs = 1000u;
         self->lpmTimerArmed = true;
-        self->lpmTimer->setTimeoutUS(static_cast<uint32_t>(remNs / 1000u));
-        return;
-    }
-    if (!self->pin(PH5, GPIO_IN)) {
-        self->scheduleBtWakeRelease();
+        self->lpmTimer->setTimeoutUS(remUs);
         return;
     }
     self->setBtWake(false);
@@ -4891,22 +5958,22 @@ void SwitchBluetooth::hostWakeAction(OSObject *owner, IOInterruptEventSource *, 
     auto *self = static_cast<SwitchBluetooth *>(owner);
     if (self->asleep || !self->chipOn)
         return;
-    self->setBtWake(true);
-    self->scheduleBtWakeRelease();
+    if (!self->pin(PH5, GPIO_IN)) {
+        self->setBtWake(true);
+        if (self->lpmTimerArmed) {
+            self->lpmTimerArmed = false;
+            self->lpmTimer->cancelTimeout();
+        }
+    } else {
+        self->scheduleBtWakeRelease();
+    }
 }
 
-void SwitchBluetooth::btwakeChange(int delta)
+void SwitchBluetooth::setBtwakeOpen(bool open)
 {
-    onLoop([this, delta] {
-        if (delta > 0) {
-            ++btwakeCount;
-            if (!asleep && chipOn)
-                setBtWake(true);
-        } else if (delta < 0 && btwakeCount > 0) {
-            if (--btwakeCount == 0)
-                scheduleBtWakeRelease();
-        }
-    });
+    __atomic_store_n(&btwakeOpenState, open, __ATOMIC_RELEASE);
+    if (workSignal)
+        workSignal->trigger(kWorkBtwake);
 }
 
 void SwitchBluetooth::startSleepOnLoop()
@@ -4914,6 +5981,7 @@ void SwitchBluetooth::startSleepOnLoop()
     asleep = true;
     txPaused = true;
     pendingBaud = 0;
+    baudTimer->cancelTimeout();
     if (pendingBaudSettle) {
         pendingBaudSettle = false;
         finishHostBaud();
@@ -4923,14 +5991,39 @@ void SwitchBluetooth::startSleepOnLoop()
     coexTimer->cancelTimeout();
     lpmTimer->cancelTimeout();
     lpmTimerArmed = false;
+    cancelUartOps(true);
     if (hostWakeIrq)
         hostWakeIrq->disable();
+    if (state == kBusy) {
+        resumeBringUp = true;
+        resumeBringUpInitial = buInitialBoot;
+        buPhase = kBuIdle;
+        buAfterBaud = kBuIdle;
+        buGraceReturn = kBuIdle;
+        cmdWaiting = false;
+        unwatch();
+        setMode(kIdle);
+        power(false);
+        state = kStarting;
+    }
     const bool up = state == kReady && chipOn;
     slept = up;
     sleepHostWake = false;
     if (!up) {
-        sleepPhase = 0;
-        sleepDone = true;
+        bool needSettle = false;
+        {
+            const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
+            (void)leaveRxDmaLocked(false);
+            needSettle = rxDmaStopPending;
+            IOSimpleLockUnlockEnableInterrupt(hwLock, s);
+        }
+        if (needSettle) {
+            sleepDone = false;
+            sleepPhase = 8;
+            bringUpTimer->setTimeoutUS(kRxDmaSettleUs);
+            return;
+        }
+        finishSleepOnLoop();
         return;
     }
     sleepDone = false;
@@ -5042,15 +6135,11 @@ void SwitchBluetooth::advanceSleepOnLoop()
         }
     }
     if (sleepPhase == 5) {
-        if (tx.used() || txDmaBytes) {
-            __atomic_store_n(&txWanted, true, __ATOMIC_SEQ_CST);
-            if (tx.used() || txDmaBytes) {
-                bringUpTimer->setTimeoutMS(kWriteMs);
-                return;
-            }
+        if (!txDrainedOrWait(true)) {
+            bringUpTimer->setTimeoutMS(kWriteMs);
+            return;
         }
         bringUpTimer->cancelTimeout();
-        txWanted = false;
         sleepDrained = true;
         sleepPhase = 6;
         bringUpTimer->setTimeoutUS((kFifoBytes + 1) * 10 * 1000000 / baud + 1);
@@ -5066,8 +6155,21 @@ void SwitchBluetooth::advanceSleepOnLoop()
         bringUpTimer->setTimeoutUS(2 * 10 * 1000000 / baud + 20);
         return;
     }
-    if (sleepPhase == 7)
+    if (sleepPhase == 7) {
+        bool needSettle = false;
+        {
+            const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
+            (void)leaveRxDmaLocked(true);
+            needSettle = rxDmaStopPending;
+            IOSimpleLockUnlockEnableInterrupt(hwLock, s);
+        }
+        if (needSettle) {
+            sleepPhase = 8;
+            bringUpTimer->setTimeoutUS(kRxDmaSettleUs);
+            return;
+        }
         finishSleepOnLoop();
+    }
 }
 
 void SwitchBluetooth::onSleepCmdDone(int error)
@@ -5092,14 +6194,58 @@ void SwitchBluetooth::onSleepCmdDone(int error)
 void SwitchBluetooth::finishSleepOnLoop()
 {
     sleepPhase = 0;
-    deliver();
-    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
-    leaveRxDmaLocked(true);
-    switch_mmio_write32(uart, IER, 0);
-    IOSimpleLockUnlockEnableInterrupt(hwLock, s);
-    switch_power_journal("SwitchBluetooth: sleep: %u controllers dropped, host wake %s%s%s", sleepLinksDropped,
-                         sleepHostWake ? "on (PH5, PMC 52)" : "off", sleepBoundary ? "" : " (client mid-packet)",
-                         sleepDrained ? "" : "; TX not drained");
+    bool stopRx = false;
+    bool stopTx = false;
+    {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
+        if (slept && rxDmaStopPending && rxDmaStopKeep && rxDma) {
+            const bool armed = rxDmaStopArmed;
+            bool ended = !armed;
+            const uint32_t moved = armed ? tegra_apbdma_moved(rxDma, &ended) : rxDmaLength * 4;
+            const bool completed = ended || (armed && (tegra_apbdma_interrupts(rxDma) != rxDmaIrqsAtStart) &&
+                                             !tegra_apbdma_running(rxDma));
+            (void)takeRxDmaLocked(moved, completed);
+        }
+        stopRx = rxDma && (rxDmaStopPending || rxDmaOn || rxDmaArmed);
+        rxDmaOn = false;
+        rxDmaArmed = false;
+        rxDmaStopPending = false;
+        rxDmaStopKeep = false;
+        rxDmaStopArmed = false;
+        txQuiesced = true;
+        ier = 0;
+        txWanted = false;
+        switch_mmio_write32(uart, IER, 0);
+        stopTx = txDma && (__atomic_load_n(&txDmaBytes, __ATOMIC_RELAXED) != 0u);
+        IOSimpleLockUnlockEnableInterrupt(hwLock, s);
+    }
+    if (stopRx)
+        tegra_apbdma_stop(rxDma);
+    if (stopTx) {
+        bool ended = false;
+        const uint32_t movedBefore = tegra_apbdma_moved(txDma, &ended);
+        tegra_apbdma_stop(txDma);
+        const uint32_t movedAfter = tegra_apbdma_moved(txDma, nullptr);
+        const uint32_t moved = movedAfter > movedBefore ? movedAfter : movedBefore;
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
+        const uint32_t cur = __atomic_load_n(&txDmaBytes, __ATOMIC_RELAXED);
+        if (cur != 0u) {
+            const bool completed = ended || (tegra_apbdma_interrupts(txDma) != txDmaIrqsAtStart);
+            const uint32_t advance = completed ? cur : (moved < cur ? moved : cur);
+            __atomic_store_n(&tx.tail, tx.tail + advance, __ATOMIC_RELEASE);
+            txBytes += advance;
+            __atomic_store_n(&txDmaBytes, 0u, __ATOMIC_RELEASE);
+        }
+        IOSimpleLockUnlockEnableInterrupt(hwLock, s);
+    }
+    if (slept)
+        deliver();
+    setIrqEnabled(false);
+    if (slept) {
+        switch_power_journal("SwitchBluetooth: sleep: %u controllers dropped, host wake %s%s%s", sleepLinksDropped,
+                             sleepHostWake ? "on (PH5, PMC 52)" : "off", sleepBoundary ? "" : " (client mid-packet)",
+                             sleepDrained ? "" : "; TX not drained");
+    }
     sleepDone = true;
     gate->commandWakeup(&sleepDone, true);
 }
@@ -5123,37 +6269,61 @@ bool SwitchBluetooth::sleep()
 
 void SwitchBluetooth::wakeOnLoop()
 {
-    if (!asleep)
+    if (!asleep) {
+        wakeDone = true;
         return;
-    if (slept) {
-        const uint32_t rate = baud;
-        setupUart(false);  // RTS stays off: what the controller holds must not come at the reset rate
-        if (rate != baud)
-            beginHostBaud(rate);
-        flushRx();  // resetRxFifo settles >80 us, restores IER, and re-arms RX DMA
-        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
-        switch_mmio_write32(uart, MCR, MCR_CTS_EN | MCR_RTS_EN | MCR_RTS);
-        IOSimpleLockUnlockEnableInterrupt(hwLock, s);
-        setBtWake(true);
-        switch_power_journal("SwitchBluetooth: wake: UART-D at %u baud again, awake LPM %s", baud,
-                             lpmEnabled ? "on" : "off");
     }
+    wakeDone = false;
+    // RTS stays off when slept=true so data held by the controller arrives only after baud & RX DMA are restored.
+    beginSetupUart(!slept, slept ? baud : kInitBaud, kUartDoneWake);
+}
+
+void SwitchBluetooth::finishWakeOnLoop()
+{
+    {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(hwLock);
+        txQuiesced = false;
+        IOSimpleLockUnlockEnableInterrupt(hwLock, s);
+    }
+    setIrqEnabled(true);
     if (hostWakeIrq)
         hostWakeIrq->enable();
     asleep = slept = false;
     txPaused = false;
-    if (hciSeq.active != SWITCH_BT_INJ_NONE) {
+    if (hciSeq.active) {
         injectTimerSeq = hciSeq.seq;
         injectTimer->setTimeoutMS(kInjectMs);
     }
+    if (afhCheckAt != 0)
+        scheduleCoex(afhCheckAt);
+    if (disconnectPendingAfterSleep) {
+        disconnectPendingAfterSleep = false;
+        resumeBringUp = false;
+        resumeBringUpInitial = false;
+        finishClientDisconnect();
+        return;
+    }
+    if (resumeBringUp) {
+        const bool initial = resumeBringUpInitial;
+        resumeBringUp = false;
+        resumeBringUpInitial = false;
+        startBringUp(false, initial);
+        return;
+    }
+    if (chipOn && tx.used())
+        kickTx();
     pumpTx();
     scheduleBtWakeRelease();
 }
 
 void SwitchBluetooth::wake()
 {
-    onLoop([this] {
-        wakeOnLoop();
+    gate->runAction([](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+        auto *self = static_cast<SwitchBluetooth *>(owner);
+        self->wakeOnLoop();
+        while (!self->wakeDone)
+            self->gate->commandSleep(&self->wakeDone, THREAD_UNINT);
+        return kIOReturnSuccess;
     });
 }
 
@@ -5187,14 +6357,14 @@ int btwakeOpen(dev_t, int, int, struct proc *)
     if (!__atomic_fetch_add(&gBtwakeOpens, 1, __ATOMIC_RELAXED))
         os_log(OS_LOG_DEFAULT, "SwitchBluetooth: /dev/btwake opened (H4BC awake LPM active on PH3/PH5)");
     if (SwitchBluetooth *self = __atomic_load_n(&gDriver, __ATOMIC_ACQUIRE))
-        self->btwakeChange(+1);
+        self->setBtwakeOpen(true);
     return 0;
 }
 
 int btwakeClose(dev_t, int, int, struct proc *)
 {
     if (SwitchBluetooth *self = __atomic_load_n(&gDriver, __ATOMIC_ACQUIRE))
-        self->btwakeChange(-1);
+        self->setBtwakeOpen(false);
     return 0;
 }
 
@@ -5259,18 +6429,17 @@ extern "C" void switch_bluetooth_data_mounted(void)
 #if DEVELOPMENT || DEBUG
     const uint64_t began = mach_absolute_time();
 #endif
-    uint8_t staged[6];
-    if (readStagedAddress(staged)) {
-        memcpy(gStaged, staged, sizeof(gStaged));
-        __atomic_store_n(&gStagedState, kStagedFound, __ATOMIC_RELEASE);
+    bool loadedHere = false;
+    const int stagedState = ensureStagedAddressLoaded(&loadedHere);
+    if (stagedState == kStagedFound && loadedHere) {
+        uint8_t staged[6];
+        memcpy(staged, gStaged, sizeof(staged));
         publishAddressBytes(staged);
         IOLog("SwitchBluetooth: BD %02x:%02x:%02x:%02x:%02x:%02x from the staged Joy-Con pairing (Horizon's), in "
               "place before launchd\n",
               staged[0], staged[1], staged[2], staged[3], staged[4], staged[5]);
         if (SwitchBluetooth *self = __atomic_load_n(&gDriver, __ATOMIC_ACQUIRE))
             self->kickReaddress();
-    } else {
-        __atomic_store_n(&gStagedState, kStagedNone, __ATOMIC_RELEASE);
     }
 #if DEVELOPMENT || DEBUG
     const uint64_t read = mach_absolute_time();
@@ -5282,8 +6451,8 @@ extern "C" void switch_bluetooth_data_mounted(void)
     absolutetime_to_nanoseconds(mach_absolute_time() - read, &toldNs);
     IOLog("SwitchBluetooth: before launchd: staged address read in %llu ms, the Joy-Con rails told it in %llu ms\n",
           readNs / 1000000, toldNs / 1000000);
-    __atomic_store_n(&gRomDataMounted, true, __ATOMIC_SEQ_CST);
-    if (SwitchBluetooth *self = __atomic_load_n(&gDriver, __ATOMIC_SEQ_CST))
+    __atomic_store_n(&gRomDataMounted, true, __ATOMIC_RELEASE);
+    if (SwitchBluetooth *self = __atomic_load_n(&gDriver, __ATOMIC_ACQUIRE))
         self->flushRomDump();
 #endif
 }

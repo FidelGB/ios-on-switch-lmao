@@ -22,11 +22,14 @@
 #include "SwitchWLANAddrMonitor.h"
 #include "SwitchWLANOffload.h"
 
+extern void IOLog(const char *format, ...) __attribute__((format(printf, 1, 2)));
+
 enum {
     ADDR_SYNC_V4 = 1u << 0,
     ADDR_SYNC_V6 = 1u << 1,
     ADDR_V6_RAW_MAX = 32u,
     ADDR_KEV_BUF_SIZE = 512u,
+    ADDR_MAX_MSGS_PER_SYNC = 64u,
     KEEPALIVE_RAW_MAX = 12u,
     KEEPALIVE_DATA_OFFSET = 16u,
 };
@@ -210,9 +213,15 @@ void switch_wlan_addr_monitor_sync(void)
     const bool forced = __atomic_exchange_n(&gForceSync, 0u, __ATOMIC_ACQ_REL) != 0u;
     bool need_v4 = forced;
     bool need_v6 = forced;
+    bool more = false;
     unsigned transient_errors = 0;
+    unsigned msgs = 0;
 
     for (;;) {
+        if (msgs >= ADDR_MAX_MSGS_PER_SYNC) {
+            more = true;
+            break;
+        }
         uint8_t buf[ADDR_KEV_BUF_SIZE];
         struct iovec iov;
         iov.iov_base = buf;
@@ -242,6 +251,7 @@ void switch_wlan_addr_monitor_sync(void)
         transient_errors = 0;
         if (recvd == 0)
             break;
+        ++msgs;
         const unsigned sync = addr_event_sync_mask(buf, recvd, ifp);
         if (sync & ADDR_SYNC_V4)
             need_v4 = true;
@@ -253,6 +263,8 @@ void switch_wlan_addr_monitor_sync(void)
         addr_snapshot_v4(ifp);
     if (need_v6)
         addr_snapshot_v6(ifp);
+    if (more && gWake)
+        gWake();
 }
 
 int switch_wlan_addr_monitor_start(ifnet_t ifp, switch_wlan_ipv4_fn ipv4_cb, switch_wlan_ipv6_fn ipv6_cb,
@@ -271,7 +283,7 @@ int switch_wlan_addr_monitor_start(ifnet_t ifp, switch_wlan_ipv4_fn ipv4_cb, swi
     socket_t so = NULL;
     errno_t err = sock_socket(PF_SYSTEM, SOCK_RAW, SYSPROTO_EVENT, addr_kev_upcall, NULL, &so);
     if (err != 0 || !so) {
-        printf("SwitchWLAN: addr monitor sock_socket failed (%d)\n", err);
+        IOLog("SwitchWLAN: addr monitor sock_socket failed (%d)\n", err);
         gWake = NULL;
         __atomic_store_n(&gStarted, 0u, __ATOMIC_RELEASE);
         return err ? err : EIO;
@@ -284,7 +296,7 @@ int switch_wlan_addr_monitor_start(ifnet_t ifp, switch_wlan_ipv4_fn ipv4_cb, swi
     req.kev_subclass = KEV_ANY_SUBCLASS;
     err = sock_ioctl(so, SIOCSKEVFILT, &req);
     if (err != 0) {
-        printf("SwitchWLAN: addr monitor SIOCSKEVFILT failed (%d)\n", err);
+        IOLog("SwitchWLAN: addr monitor SIOCSKEVFILT failed (%d)\n", err);
         sock_close(so);
         gWake = NULL;
         __atomic_store_n(&gStarted, 0u, __ATOMIC_RELEASE);

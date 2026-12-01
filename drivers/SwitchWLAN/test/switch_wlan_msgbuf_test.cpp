@@ -2034,3 +2034,85 @@ TEST(SwitchWlanMsgbuf, En0TxCapReservesHeadroomForAwdlAndOrderedMsiAck)
         EXPECT_NE(gFw.mbMask, 0u);
     });
 }
+
+TEST(SwitchWlanMsgbuf, NullZeroLengthIoctlSubmitAvoidsMemcpyUbAndSucceeds)
+{
+    ExpectPassesInFreshProcess([] {
+        REQUIRE(bringUp());
+        char why[200] = "";
+        REQUIRE(gMb.ioctlSubmit(1, 0, nullptr, 0, 4, why, sizeof(why)));
+        firmware();
+        EXPECT_TRUE(gMb.replyReady());
+        EXPECT_EQ(gFw.ioctlIn, 4u);
+        EXPECT_EQ(gFw.ioctlOut, 4u);
+        gMb.consumeReply();
+
+        REQUIRE(gMb.ioctlSubmit(2, 0, nullptr, 0, 0, why, sizeof(why)));
+        firmware();
+        EXPECT_TRUE(gMb.replyReady());
+        EXPECT_EQ(gFw.ioctlIn, 0u);
+        EXPECT_EQ(gFw.ioctlOut, 0u);
+    });
+}
+
+TEST(SwitchWlanMsgbuf, EmptyCompletionStallDetectsBusLossWithoutPanickingAndPanicsWhenLive)
+{
+    ExpectPassesInFreshProcess([] {
+        REQUIRE(bringUp());
+        setTcm16(kD2HW + 4 * 2, 1);
+        gFw.mbInt |= 0x10000u;
+
+        bool halted = false;
+        EXPECT_NE(gMb.service(&halted), 0xFFFFFFFFu);
+        EXPECT_TRUE(gMb.landingPending());
+        EXPECT_FALSE(gMb.busLost());
+
+        setTcm32(kShared, 0xFFFFFFFFu);
+        gClockNs += 15u * 1000u * 1000u;
+        gMb.drainPending();
+        EXPECT_TRUE(gMb.busLost());
+        EXPECT_FALSE(gMb.landingPending());
+
+        gFw.mbInt |= 0x10000u;
+        EXPECT_EQ(gMb.service(&halted), 0xFFFFFFFFu);
+        EXPECT_EQ(gFw.mbMask, 0u);
+    });
+
+    ExpectPassesInFreshProcess([] {
+        REQUIRE(bringUp());
+        setTcm16(kD2HW + 4 * 2, 1);
+        gFw.mbInt |= 0x10000u;
+
+        bool halted = false;
+        gMb.service(&halted);
+        ASSERT_TRUE(gMb.landingPending());
+        gClockNs += 15u * 1000u * 1000u;
+        EXPECT_THROW(gMb.drainPending(), Panic);
+    });
+}
+
+TEST(SwitchWlanMsgbuf, DetachReleasesResourcesAndAllowsCleanReattach)
+{
+    ExpectPassesInFreshProcess([] {
+        REQUIRE(bringUp());
+        REQUIRE(openFlow());
+        EXPECT_GT(gMb.txRoomFast(), 0u);
+        gMb.detach();
+        EXPECT_EQ(gMb.flow(), swlan::Msgbuf::FLOW_CLOSED);
+        EXPECT_EQ(gMb.txRoomFast(), 0u);
+        EXPECT_EQ(gMb.rxBufferCount(), 0u);
+        EXPECT_EQ(gMb.txBufferCount(), 0u);
+        REQUIRE(bringUp());
+        REQUIRE(openFlow());
+        EXPECT_GT(gMb.txRoomFast(), 0u);
+    });
+}
+
+TEST(SwitchWlanMsgbuf, ChipInvalidateWindowResetsCachedBar0Window)
+{
+    ExpectPassesInFreshProcess([] {
+        swlan::Chip chip;
+        chip.invalidateWindow();
+        EXPECT_EQ(chip.id(), 0u);
+    });
+}

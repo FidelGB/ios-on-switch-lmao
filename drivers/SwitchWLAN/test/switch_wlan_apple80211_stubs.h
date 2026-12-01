@@ -2,6 +2,7 @@
 #ifndef SWITCH_TEST_SWITCH_WLAN_APPLE80211_STUBS_H
 #define SWITCH_TEST_SWITCH_WLAN_APPLE80211_STUBS_H
 
+#include <atomic>
 #include <cerrno>
 #include <cstdarg>
 #include <cstddef>
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <sys/types.h>
 #include <string>
 #include <vector>
@@ -84,9 +86,43 @@ extern "C" int kev_post_msg(struct kev_msg *msg);
 class IOService;
 class IOWorkLoop;
 
+struct IOLock {
+    std::mutex mu;
+};
+
+inline thread_local unsigned gApple80211LocksHeld = 0;
+inline std::atomic<unsigned> gApple80211CopyLockViolations{0};
+
+inline IOLock *IOLockAlloc()
+{
+    return new IOLock;
+}
+
+inline void IOLockFree(IOLock *l)
+{
+    delete l;
+}
+
+__attribute__((no_thread_safety_analysis)) inline void IOLockLock(IOLock *l)
+{
+    l->mu.lock();
+    ++gApple80211LocksHeld;
+}
+
+__attribute__((no_thread_safety_analysis)) inline void IOLockUnlock(IOLock *l)
+{
+    --gApple80211LocksHeld;
+    l->mu.unlock();
+}
+
 inline void *IOMallocData(size_t size)
 {
     return std::malloc(size);
+}
+
+inline void *IOMallocZeroData(size_t size)
+{
+    return std::calloc(1, size);
 }
 
 inline void IOFreeData(void *ptr, size_t)
@@ -111,6 +147,8 @@ inline void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns)
 
 inline int copyin(user_addr_t src, void *dst, size_t len)
 {
+    if (gApple80211LocksHeld != 0)
+        gApple80211CopyLockViolations.fetch_add(1u, std::memory_order_relaxed);
     if (!src && len)
         return EFAULT;
     if (len)
@@ -120,6 +158,8 @@ inline int copyin(user_addr_t src, void *dst, size_t len)
 
 inline int copyout(const void *src, user_addr_t dst, size_t len)
 {
+    if (gApple80211LocksHeld != 0)
+        gApple80211CopyLockViolations.fetch_add(1u, std::memory_order_relaxed);
     if (!dst && len)
         return EFAULT;
     if (len)

@@ -169,7 +169,7 @@ void SwitchWLAN::startScanAfterPause(int err)
 void SwitchWLAN::onScanTimer(OSObject *owner, IOTimerEventSource *)
 {
     auto *self = OSDynamicCast(SwitchWLAN, owner);
-    if (!self || !self->scanning_)
+    if (!self || !self->scanning_ || self->sleepPhase_ != SleepPhase::kAwake)
         return;
     self->abortScanAsync(true);
     self->finishScan();
@@ -837,7 +837,7 @@ void SwitchWLAN::joinAfterFlowOpen()
                    s->logLinkAsync();
                    if (s->events_ && s->events_->tx_ready)
                        s->events_->tx_ready();
-                   s->statsTimer_->setTimeoutMS(kStatsMs);
+                   s->armStatsTimerLocked();
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
                    s->statsSinceNs_ = swlan::nowNs();
 #endif
@@ -902,7 +902,7 @@ void SwitchWLAN::onFlowStateChanged()
 void SwitchWLAN::onJoinTimer(OSObject *owner, IOTimerEventSource *)
 {
     auto *self = OSDynamicCast(SwitchWLAN, owner);
-    if (!self)
+    if (!self || self->sleepPhase_ != SleepPhase::kAwake)
         return;
     if (self->macOp_.phase == MacOpPhase::kWaitFlowDel) {
         self->applyMacStepFlowDeleted();
@@ -983,7 +983,7 @@ void SwitchWLAN::startLeaveAsync()
     leaveInProgress_ = true;
     enterStationPause([](SwitchWLAN *s, int err) {
         if (!err && s->up_) {
-            s->statsTimer_->cancelTimeout();
+            s->cancelStatsTimerLocked();
             s->keepAliveSetAsync(0);
             uint8_t scb[12] = {};
             swlan::put32(scb, kReasonLeaving);
@@ -1011,7 +1011,7 @@ void SwitchWLAN::startPowerAsync(bool on)
     powerInProgress_ = true;
     if (!on) {
         enterStationPause([](SwitchWLAN *s, int err) {
-            s->statsTimer_->cancelTimeout();
+            s->cancelStatsTimerLocked();
             if (s->scanStationHeld_) {
                 s->abortScanAsync(false);
                 s->finishScan();
@@ -1062,7 +1062,7 @@ void SwitchWLAN::linkDown(const FwEvent &e)
              static_cast<unsigned long long>(interrupts_), losses_, recoveries_, awdlOpen_ ? ", AWDL open" : "");
     IOLog("SwitchWLAN: link lost: %s, reason %u (status %u, flags %#x); %s\n", what, e.reason, e.status, e.flags,
           counts);
-    statsTimer_->cancelTimeout();
+    cancelStatsTimerLocked();
     secured_ = false;
     clearSecuritySessionAsync();
     keepAliveSetAsync(0);
@@ -1098,6 +1098,7 @@ void SwitchWLAN::startRoamReadBss()
                            __atomic_store_n(&gSwitchWlanInfraFreq, roamed.freq_mhz, __ATOMIC_RELEASE);
                            switch_bluetooth_awdl_changed();
                            w->coexModeAsync();
+                           w->armStatsTimerLocked();
                            IOLog("SwitchWLAN: roamed to %02x:%02x:%02x:%02x:%02x:%02x at %u MHz, %d dBm\n",
                                  roamed.bssid[0], roamed.bssid[1], roamed.bssid[2], roamed.bssid[3], roamed.bssid[4],
                                  roamed.bssid[5], roamed.freq_mhz, roamed.signal_dbm);

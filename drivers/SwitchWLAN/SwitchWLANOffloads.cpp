@@ -18,7 +18,9 @@ using swlan::core::deadlineIn;
 using swlan::core::kEventsWanted;
 using swlan::core::kStatsMs;
 using swlan::core::WLC_GET_BSS_INFO;
+#if DEVELOPMENT || DEBUG
 using swlan::core::WLC_GET_PM;
+#endif
 using swlan::core::WLC_GET_RATE;
 using swlan::core::WLC_GET_VAR;
 using swlan::core::WLC_SET_PM;
@@ -28,78 +30,58 @@ using swlan::core::kStatsQuietMs;
 using swlan::core::kStatsTrickleFrames;
 #endif
 
-struct ArpApplyCtx {
-    uint32_t ips[SWLAN_ARP_HOSTIP_MAX];
-    unsigned count;
-    unsigned index;
-};
-
-void stepArpHostIp(SwitchWLAN *self, ArpApplyCtx *ctx)
+void stepArpHostIp(SwitchWLAN *self, uint32_t gen)
 {
-    if (!ctx)
+    if (!self->up_ || !self->arpoeEnabled_ || self->arpApply_.gen != gen ||
+        self->arpApply_.index >= self->arpApply_.count)
         return;
-    if (!self->up_ || !self->arpoeEnabled_ || ctx->index >= ctx->count) {
-        IOFreeData(ctx, sizeof(*ctx));
-        return;
-    }
-    const unsigned i = ctx->index;
+    const unsigned i = self->arpApply_.index;
     uint8_t request[sizeof("arp_hostip") + 4];
     memcpy(request, "arp_hostip", sizeof("arp_hostip"));
-    memcpy(request + sizeof("arp_hostip"), &ctx->ips[i], 4);
+    memcpy(request + sizeof("arp_hostip"), &self->arpApply_.ips[i], 4);
     self->ioctlAsync(
         0, WLC_SET_VAR, request, sizeof(request), 0,
         [](SwitchWLAN *s, bool ok, int16_t fw, const uint8_t *, size_t, uint64_t, uint64_t, void *arg) {
-            auto *c = static_cast<ArpApplyCtx *>(arg);
+            const uint32_t g = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg));
+            if (s->arpApply_.gen != g)
+                return;
             if (!ok) {
                 if (fw != -22)
-                    IOLog("SwitchWLAN: arp_hostip[%u] refused: %s\n", c->index, s->why_);
-                IOFreeData(c, sizeof(*c));
+                    IOLog("SwitchWLAN: arp_hostip[%u] refused: %s\n", s->arpApply_.index, s->why_);
                 return;
             }
-            ++c->index;
-            stepArpHostIp(s, c);
+            ++s->arpApply_.index;
+            stepArpHostIp(s, g);
         },
-        ctx);
+        reinterpret_cast<void *>(static_cast<uintptr_t>(gen)));
 }
 
-struct PktFilterInitCtx {
-    unsigned index;
-};
-
-void stepPktFilterInit(SwitchWLAN *self, PktFilterInitCtx *ctx)
+void stepPktFilterInit(SwitchWLAN *self, unsigned index)
 {
-    if (!ctx)
+    if (!self->up_)
         return;
-    if (!self->up_) {
-        IOFreeData(ctx, sizeof(*ctx));
-        return;
-    }
-    if (ctx->index >= SWLAN_PKT_FILTER_AWAKE_COUNT) {
+    if (index >= SWLAN_PKT_FILTER_AWAKE_COUNT) {
         self->pktFilterReady_ = true;
         IOLog("SwitchWLAN: RX packet filters armed (%u blacklist rules)\n", SWLAN_PKT_FILTER_AWAKE_COUNT);
-        IOFreeData(ctx, sizeof(*ctx));
         return;
     }
     uint8_t addBuf[SWLAN_PKT_FILTER_MAX_BUF];
     uint32_t id = 0;
-    const size_t len = swlan_pkt_filter_awake_encode(ctx->index, addBuf, sizeof(addBuf), &id);
-    if (!len) {
-        IOFreeData(ctx, sizeof(*ctx));
+    const size_t len = swlan_pkt_filter_awake_encode(index, addBuf, sizeof(addBuf), &id);
+    if (!len)
         return;
-    }
     self->setVarAsync(
         "pkt_filter_add", addBuf, len,
         [](SwitchWLAN *s, bool ok, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *arg) {
-            auto *c = static_cast<PktFilterInitCtx *>(arg);
-            const uint32_t fid = swlan_pkt_filter_awake_id(c->index);
+            const unsigned idx = static_cast<unsigned>(reinterpret_cast<uintptr_t>(arg));
+            const uint32_t fid = swlan_pkt_filter_awake_id(idx);
             if (!ok) {
                 IOLog("SwitchWLAN: pkt_filter id %u refused: %s\n", fid, s->why_);
-                for (unsigned j = 0; j < c->index; ++j) {
+                for (unsigned j = 0; j < idx; ++j) {
                     uint8_t enBuf[SWLAN_PKT_FILTER_ENABLE_SIZE];
                     swlan_pkt_filter_enable_encode(enBuf, swlan_pkt_filter_awake_id(j), false);
                     s->setVarAsync("pkt_filter_enable", enBuf, sizeof(enBuf));
                 }
-                IOFreeData(c, sizeof(*c));
                 return;
             }
             uint8_t enBuf[SWLAN_PKT_FILTER_ENABLE_SIZE];
@@ -107,26 +89,24 @@ void stepPktFilterInit(SwitchWLAN *self, PktFilterInitCtx *ctx)
             s->setVarAsync(
                 "pkt_filter_enable", enBuf, sizeof(enBuf),
                 [](SwitchWLAN *w, bool okEn, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *arg2) {
-                    auto *c2 = static_cast<PktFilterInitCtx *>(arg2);
+                    const unsigned idx2 = static_cast<unsigned>(reinterpret_cast<uintptr_t>(arg2));
                     if (!okEn) {
-                        IOLog("SwitchWLAN: pkt_filter id %u refused: %s\n", swlan_pkt_filter_awake_id(c2->index),
-                              w->why_);
-                        for (unsigned j = 0; j < c2->index; ++j) {
+                        IOLog("SwitchWLAN: pkt_filter id %u refused: %s\n", swlan_pkt_filter_awake_id(idx2), w->why_);
+                        for (unsigned j = 0; j < idx2; ++j) {
                             uint8_t disBuf[SWLAN_PKT_FILTER_ENABLE_SIZE];
                             swlan_pkt_filter_enable_encode(disBuf, swlan_pkt_filter_awake_id(j), false);
                             w->setVarAsync("pkt_filter_enable", disBuf, sizeof(disBuf));
                         }
-                        IOFreeData(c2, sizeof(*c2));
                         return;
                     }
-                    ++c2->index;
-                    stepPktFilterInit(w, c2);
+                    stepPktFilterInit(w, idx2 + 1u);
                 },
-                c);
+                arg);
         },
-        ctx);
+        reinterpret_cast<void *>(static_cast<uintptr_t>(index)));
 }
 
+#if DEVELOPMENT || DEBUG
 struct CoexBringUpCtx {
     char text[640];
     size_t at;
@@ -395,6 +375,7 @@ void stepLinkLog(SwitchWLAN *self, LinkLogCtx *c)
         self->getVarAsync(q.name, 4, cb, c);
     }
 }
+#endif
 
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
 struct StatsTickCtx {
@@ -467,7 +448,7 @@ void stepStatsTick(SwitchWLAN *self, StatsTickCtx *c)
 {
     if (!c)
         return;
-    if (!self->up_ || self->status_.state != SWLAN_STA_UP) {
+    if (!self->up_ || self->sleepPhase_ != SwitchWLAN::SleepPhase::kAwake || self->status_.state != SWLAN_STA_UP) {
         self->statsInFlight_ = false;
         IOFreeData(c, sizeof(*c));
         return;
@@ -779,6 +760,7 @@ void SwitchWLAN::multicastApplyAsync()
 void SwitchWLAN::arpOffloadInitAsync()
 {
     arpoeEnabled_ = false;
+    ++arpApply_.gen;
     keepAliveActive_ = false;
     wowArpOlSlept_ = false;
     wowPktFilterSlept_ = false;
@@ -818,32 +800,29 @@ void SwitchWLAN::arpOffloadApplyAsync()
     arpChanged_ = false;
     if (!arpoeEnabled_)
         return;
-    const unsigned count = arpIpCount_;
-    ArpApplyCtx *ctx = nullptr;
-    if (count) {
-        ctx = static_cast<ArpApplyCtx *>(IOMallocZeroData(sizeof(*ctx)));
-        if (ctx) {
-            memcpy(ctx->ips, arpIps_, count * sizeof(ctx->ips[0]));
-            ctx->count = count;
-        }
-    }
+    const uint32_t gen = ++arpApply_.gen;
+    arpApply_.count = arpIpCount_;
+    arpApply_.index = 0;
+    if (arpApply_.count)
+        memcpy(arpApply_.ips, arpIps_, arpApply_.count * sizeof(arpApply_.ips[0]));
     setVarAsync(
         "arp_hostip_clear", nullptr, 0,
         [](SwitchWLAN *s, bool ok, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *arg) {
-            auto *c = static_cast<ArpApplyCtx *>(arg);
+            const uint32_t g = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg));
+            if (s->arpApply_.gen != g)
+                return;
             if (!ok) {
                 IOLog("SwitchWLAN: arp_hostip_clear refused: %s\n", s->why_);
-                if (c)
-                    IOFreeData(c, sizeof(*c));
                 return;
             }
-            stepArpHostIp(s, c);
+            stepArpHostIp(s, g);
         },
-        ctx);
+        reinterpret_cast<void *>(static_cast<uintptr_t>(gen)));
 }
 
 void SwitchWLAN::arpOffloadClearAsync()
 {
+    ++arpApply_.gen;
     if (!arpoeEnabled_)
         return;
     setVarAsync("arp_hostip_clear", nullptr, 0,
@@ -871,8 +850,8 @@ void SwitchWLAN::en0OffloadApplyAsync()
             memcpy(cfg.ipv6, hostIpv6_, hostIpv6Count_ * sizeof(cfg.ipv6[0]));
     }
     setVarAsync(SWITCH_A3_EN0_IOVAR, &cfg, sizeof(cfg),
-                [](SwitchWLAN *s, bool ok, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *) {
-                    if (!ok && !s->en0OffloadRefused_) {
+                [](SwitchWLAN *s, bool ok, int16_t fw, const uint8_t *, size_t, uint64_t, uint64_t, void *) {
+                    if (!ok && fw != 0 && !s->en0OffloadRefused_) {
                         s->en0OffloadRefused_ = true;
                         IOLog("SwitchWLAN: %s refused: %s\n", SWITCH_A3_EN0_IOVAR, s->why_);
                     }
@@ -886,8 +865,8 @@ void SwitchWLAN::en0OffloadClearAsync()
         return;
     switch_a3_en0_config cfg = {};
     setVarAsync(SWITCH_A3_EN0_IOVAR, &cfg, sizeof(cfg),
-                [](SwitchWLAN *s, bool ok, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *) {
-                    if (!ok && !s->en0OffloadRefused_) {
+                [](SwitchWLAN *s, bool ok, int16_t fw, const uint8_t *, size_t, uint64_t, uint64_t, void *) {
+                    if (!ok && fw != 0 && !s->en0OffloadRefused_) {
                         s->en0OffloadRefused_ = true;
                         IOLog("SwitchWLAN: %s clear refused: %s\n", SWITCH_A3_EN0_IOVAR, s->why_);
                     }
@@ -914,8 +893,7 @@ void SwitchWLAN::pktFilterInitAsync()
                         IOLog("SwitchWLAN: pkt_filter_mode refused: %s\n", s->why_);
                         return;
                     }
-                    auto *ctx = static_cast<PktFilterInitCtx *>(IOMallocZeroData(sizeof(PktFilterInitCtx)));
-                    stepPktFilterInit(s, ctx);
+                    stepPktFilterInit(s, 0u);
                 });
 }
 
@@ -946,11 +924,11 @@ void SwitchWLAN::keepAliveSetAsync(uint32_t periodMs)
     swlan_mkeep_alive_null_encode(pkt, SWLAN_MKEEP_ALIVE_SLOT, periodMs);
     setVarAsync(
         "mkeep_alive", pkt, sizeof(pkt),
-        [](SwitchWLAN *s, bool ok, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *arg) {
+        [](SwitchWLAN *s, bool ok, int16_t fw, const uint8_t *, size_t, uint64_t, uint64_t, void *arg) {
             const uint32_t ms = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg));
             if (!ok) {
                 s->keepAliveActive_ = false;
-                if (ms != 0u) {
+                if (ms != 0u && fw != 0) {
                     s->keepAliveRefused_ = true;
                     IOLog("SwitchWLAN: mkeep_alive (%u ms) refused: %s\n", ms, s->why_);
                 }
@@ -1003,11 +981,13 @@ void SwitchWLAN::setMpcAsync(bool enabled)
         reinterpret_cast<void *>(static_cast<uintptr_t>(enabled ? 1u : 0u)));
 }
 
+#if DEVELOPMENT || DEBUG
 void SwitchWLAN::coexBringUpAsync()
 {
     auto *ctx = static_cast<CoexBringUpCtx *>(IOMallocZeroData(sizeof(CoexBringUpCtx)));
     stepCoexBringUp(this, ctx);
 }
+#endif
 
 void SwitchWLAN::coexConfigureAsync()
 {
@@ -1048,15 +1028,17 @@ void SwitchWLAN::coexModeAsync()
     if (!btcModeRefused_ && want != btcMode_) {
         uint8_t le[4];
         swlan::put32(le, want);
+#if DEVELOPMENT || DEBUG
         auto *ctx = static_cast<CoexLogCtx *>(IOMallocZeroData(sizeof(CoexLogCtx)));
         if (ctx)
             *ctx = {want, links, freqMhz};
         setVarAsync(
             "btc_mode", le, sizeof(le),
-            [](SwitchWLAN *s, bool ok, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *arg) {
+            [](SwitchWLAN *s, bool ok, int16_t fw, const uint8_t *, size_t, uint64_t, uint64_t, void *arg) {
                 auto *c = static_cast<CoexLogCtx *>(arg);
                 if (!ok) {
-                    s->btcModeRefused_ = true;
+                    if (fw != 0)
+                        s->btcModeRefused_ = true;
                     if (c) {
                         os_log(OS_LOG_DEFAULT, "SwitchWLAN: coex: btc_mode %u refused (%s); left at %u", c->value,
                                s->why_, s->btcMode_);
@@ -1082,6 +1064,23 @@ void SwitchWLAN::coexModeAsync()
                     c);
             },
             ctx);
+#else
+        setVarAsync(
+            "btc_mode", le, sizeof(le),
+            [](SwitchWLAN *s, bool ok, int16_t fw, const uint8_t *, size_t, uint64_t, uint64_t, void *arg) {
+                const uint32_t target = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg));
+                if (!ok) {
+                    if (fw != 0) {
+                        s->btcModeRefused_ = true;
+                        os_log(OS_LOG_DEFAULT, "SwitchWLAN: coex: btc_mode %u refused (%s); left at %u", target,
+                               s->why_, s->btcMode_);
+                    }
+                    return;
+                }
+                s->btcMode_ = target;
+            },
+            reinterpret_cast<void *>(static_cast<uintptr_t>(want)));
+#endif
     }
     if (!tdm)
         coexProfileAsync(links, freqMhz);
@@ -1094,15 +1093,17 @@ void SwitchWLAN::coexProfileAsync(unsigned links, uint32_t freqMhz)
         !swlan_btc_profile_for(btcProfile_, sizeof(btcProfile_), links, freqMhz, profile) ||
         profile[1] == btcProfileFlags_)
         return;
+#if DEVELOPMENT || DEBUG
     auto *ctx = static_cast<CoexLogCtx *>(IOMallocZeroData(sizeof(CoexLogCtx)));
     if (ctx)
         *ctx = {profile[1], links, freqMhz};
     setVarAsync(
         "btc_dynctl", profile, sizeof(profile),
-        [](SwitchWLAN *s, bool ok, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *arg) {
+        [](SwitchWLAN *s, bool ok, int16_t fw, const uint8_t *, size_t, uint64_t, uint64_t, void *arg) {
             auto *c = static_cast<CoexLogCtx *>(arg);
             if (!ok) {
-                s->btcProfileRefused_ = true;
+                if (fw != 0)
+                    s->btcProfileRefused_ = true;
                 if (c) {
                     os_log(OS_LOG_DEFAULT, "SwitchWLAN: coex: btc_dynctl flags %#x refused (%s); left at %d", c->value,
                            s->why_, s->btcProfileFlags_);
@@ -1129,6 +1130,23 @@ void SwitchWLAN::coexProfileAsync(unsigned links, uint32_t freqMhz)
                 c);
         },
         ctx);
+#else
+    setVarAsync(
+        "btc_dynctl", profile, sizeof(profile),
+        [](SwitchWLAN *s, bool ok, int16_t fw, const uint8_t *, size_t, uint64_t, uint64_t, void *arg) {
+            const uint32_t flags = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg));
+            if (!ok) {
+                if (fw != 0) {
+                    s->btcProfileRefused_ = true;
+                    os_log(OS_LOG_DEFAULT, "SwitchWLAN: coex: btc_dynctl flags %#x refused (%s); left at %d", flags,
+                           s->why_, s->btcProfileFlags_);
+                }
+                return;
+            }
+            s->btcProfileFlags_ = static_cast<int>(flags);
+        },
+        reinterpret_cast<void *>(static_cast<uintptr_t>(profile[1])));
+#endif
 }
 
 void SwitchWLAN::coexJoinedAsync()
@@ -1158,14 +1176,16 @@ void SwitchWLAN::coexApplyAsync()
         const uintptr_t packed = (static_cast<uintptr_t>(want) << 1) | (power ? 1u : 0u);
         s->cmdIntAsync(
             WLC_SET_PM, want,
-            [](SwitchWLAN *w, bool ok, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *arg) {
+            [](SwitchWLAN *w, bool ok, int16_t fw, const uint8_t *, size_t, uint64_t, uint64_t, void *arg) {
                 const auto v = reinterpret_cast<uintptr_t>(arg);
                 const uint32_t target = static_cast<uint32_t>(v >> 1);
                 if (!ok) {
-                    os_log(OS_LOG_DEFAULT, "SwitchWLAN: coex: PM %u refused: %s", target, w->why_);
+                    if (fw != 0)
+                        os_log(OS_LOG_DEFAULT, "SwitchWLAN: coex: PM %u refused: %s", target, w->why_);
                     return;
                 }
                 w->pm_ = target;
+#if DEVELOPMENT || DEBUG
                 w->ioctlAsync(
                     0, WLC_GET_PM, nullptr, 0, 4,
                     [](SwitchWLAN *, bool okR, int16_t, const uint8_t *r, size_t n, uint64_t, uint64_t, void *arg2) {
@@ -1180,6 +1200,7 @@ void SwitchWLAN::coexApplyAsync()
                                reason);
                     },
                     arg);
+#endif
             },
             reinterpret_cast<void *>(packed));
     };
@@ -1188,10 +1209,10 @@ void SwitchWLAN::coexApplyAsync()
         swlan_pm2_sleep_ret_ext(ext);
         setVarAsync(
             "pm2_sleep_ret_ext", ext, sizeof(ext),
-            [](SwitchWLAN *s, bool ok, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *arg) {
+            [](SwitchWLAN *s, bool ok, int16_t fw, const uint8_t *, size_t, uint64_t, uint64_t, void *arg) {
                 if (ok) {
                     s->sleepRetSet_ = true;
-                } else {
+                } else if (fw != 0) {
                     s->sleepRetRefused_ = true;
                     os_log(OS_LOG_DEFAULT,
                            "SwitchWLAN: coex: pm2_sleep_ret_ext refused (%s); the station stays at PM 0", s->why_);
@@ -1206,19 +1227,79 @@ void SwitchWLAN::coexApplyAsync()
 
 void SwitchWLAN::logLinkAsync()
 {
+#if DEVELOPMENT || DEBUG
     auto *ctx = static_cast<LinkLogCtx *>(IOMallocZeroData(sizeof(LinkLogCtx)));
     if (!ctx)
         return;
     ctx->ap = peer_;
     stepLinkLog(this, ctx);
+#else
+    getVarAsync(
+        "chanspec", 4, [](SwitchWLAN *s, bool ok, int16_t, const uint8_t *r, size_t n, uint64_t, uint64_t, void *) {
+            if (!s->up_)
+                return;
+            swlan_chanspec cs = {};
+            const bool haveCs =
+                ok && n >= 4 && swlan_chanspec_decode(static_cast<uint16_t>(swlan::le32(r)), s->iotype_, &cs);
+            const uint32_t bwMhz = haveCs ? cs.bw_mhz : 20u;
+            s->ioctlAsync(
+                0, WLC_GET_RATE, nullptr, 0, 4,
+                [](SwitchWLAN *w, bool okR, int16_t, const uint8_t *rr, size_t rn, uint64_t, uint64_t, void *arg) {
+                    if (!w->up_)
+                        return;
+                    const uint32_t bw = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg));
+                    const uint32_t raw = okR && rn >= 4 ? swlan::le32(rr) : 0u;
+                    const bool haveRate = raw != 0u && raw <= 20000u;
+                    const uint32_t rateKbps = haveRate ? raw * 500u : 0u;
+                    const uint32_t best = swlan_link_best_kbps(&w->peer_, static_cast<uint16_t>(bw));
+                    w->linkBestKbps_ = best;
+                    if (haveRate || best) {
+                        const uint32_t txKbps = haveRate ? rateKbps : best;
+                        const uint32_t rxKbps = best ? best : rateKbps;
+                        w->status_.tx_rate_kbps = txKbps;
+                        w->status_.rx_rate_kbps = rxKbps;
+                        w->publishRates(txKbps, rxKbps);
+                    }
+                    if (w->status_.state == SWLAN_STA_UP)
+                        switch_wlan_net_lqm(w->status_.signal_dbm);
+                },
+                reinterpret_cast<void *>(static_cast<uintptr_t>(bwMhz)));
+        });
+#endif
+}
+
+void SwitchWLAN::armStatsTimerLocked()
+{
+    if (statsTimerArmed_ || !statsTimer_ || !up_ || sleepPhase_ != SleepPhase::kAwake ||
+        status_.state != SWLAN_STA_UP || __atomic_load_n(&stopping_, __ATOMIC_ACQUIRE))
+        return;
+#if !((DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO)
+    if (staRefused_ && pmDurRefused_)
+        return;
+#endif
+    statsTimerArmed_ = true;
+    statsTimer_->setTimeoutMS(kStatsMs);
+}
+
+void SwitchWLAN::cancelStatsTimerLocked()
+{
+    statsTimerArmed_ = false;
+    if (statsTimer_)
+        statsTimer_->cancelTimeout();
 }
 
 void SwitchWLAN::onStatsTimer(OSObject *owner, IOTimerEventSource *)
 {
     auto *self = OSDynamicCast(SwitchWLAN, owner);
-    if (!self || !self->up_ || self->sleepPhase_ != SleepPhase::kAwake || self->status_.state != SWLAN_STA_UP)
+    if (!self)
         return;
-    self->statsTimer_->setTimeoutMS(kStatsMs);
+    self->statsTimerArmed_ = false;
+    if (!self->up_ || self->sleepPhase_ != SleepPhase::kAwake || self->status_.state != SWLAN_STA_UP ||
+        __atomic_load_n(&self->stopping_, __ATOMIC_ACQUIRE))
+        return;
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
+    self->armStatsTimerLocked();
+#endif
     self->startStatsTick();
 }
 
@@ -1294,21 +1375,23 @@ void SwitchWLAN::startStatsTick()
     if (staRefused_ && pmDurRefused_)
         return;
     const uint32_t frames = mb_.framesReceived() + mb_.framesSent();
-    if (telemetry_.valid && frames == ratesFrames_)
+    if (telemetry_.valid && frames == ratesFrames_) {
+        cancelStatsTimerLocked();
         return;
+    }
     ratesFrames_ = frames;
     statsInFlight_ = true;
     const auto refreshPmDur = [](SwitchWLAN *s) {
-        if (s->pmDurRefused_ || !s->up_ || s->status_.state != SWLAN_STA_UP) {
+        if (s->pmDurRefused_ || !s->up_ || s->sleepPhase_ != SleepPhase::kAwake || s->status_.state != SWLAN_STA_UP) {
             s->statsInFlight_ = false;
             return;
         }
         s->getVarAsync("pm_dur", 4,
-                       [](SwitchWLAN *w, bool ok, int16_t, const uint8_t *r, size_t n, uint64_t, uint64_t, void *) {
+                       [](SwitchWLAN *w, bool ok, int16_t fw, const uint8_t *r, size_t n, uint64_t, uint64_t, void *) {
                            w->statsInFlight_ = false;
                            if (ok && r && n >= 4)
                                w->telemetry_.pmDurMs = swlan::le32(r);
-                           else
+                           else if (fw != 0)
                                w->pmDurRefused_ = true;
                        });
     };
@@ -1318,11 +1401,13 @@ void SwitchWLAN::startStatsTick()
     }
     getVarWithAsync(
         "sta_info", status_.bssid, 6, 256,
-        [](SwitchWLAN *s, bool ok, int16_t, const uint8_t *r, size_t n, uint64_t, uint64_t, void *arg) {
+        [](SwitchWLAN *s, bool ok, int16_t fw, const uint8_t *r, size_t n, uint64_t, uint64_t, void *arg) {
             swlan_sta sta = {};
             if (!ok || !r) {
-                s->staRefused_ = true;
-                os_log(OS_LOG_DEFAULT, "SwitchWLAN: coex: sta_info not available: %s", s->why_);
+                if (fw != 0) {
+                    s->staRefused_ = true;
+                    os_log(OS_LOG_DEFAULT, "SwitchWLAN: coex: sta_info not available: %s", s->why_);
+                }
             } else if (!swlan_sta_parse(r, n, &sta) || !(sta.have & SWLAN_STA_V3)) {
                 s->staRefused_ = true;
                 os_log(OS_LOG_DEFAULT, "SwitchWLAN: coex: sta_info version %u length %u (%zu bytes) not understood",
@@ -1353,23 +1438,61 @@ void SwitchWLAN::wowPatternsClearAsync()
 
 bool SwitchWLAN::systemSleep()
 {
+    bool running = false;
+    bool collectKa = false;
+    bool wantMka = false;
+    uint8_t srcMac[6] = {};
+    locked([&] {
+        running = loop_ != nullptr && bootReadyOnce_ && !__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE);
+        if (!running)
+            return;
+        const bool canWow =
+            up_ && !gone_ && !halted_ && powerOn_ && wowEnabled_ && (status_.state == SWLAN_STA_UP || awdlActive_);
+        if (canWow && status_.state == SWLAN_STA_UP) {
+            collectKa = true;
+            wantMka = !keepAliveRefused_;
+            memcpy(srcMac, chipMac_, sizeof(srcMac));
+        }
+    });
+    if (!running) {
+        switch_power_journal("SwitchWLAN: sleep: not running");
+        return false;
+    }
+
+    // Collect BSD keepalives outside SwitchWLAN's workloop gate to avoid blocking or inverting locks with BSD.
+    swlan_keepalive_frame kaFrames[SWLAN_MKEEP_ALIVE_OFFLOAD_COUNT] = {};
+    unsigned kaFrameCount = 0;
+    swlan_tcp_keepalive tcpKa[SWLAN_TCPKA_MAX_SESSIONS] = {};
+    unsigned tcpKaCount = 0;
+    if (collectKa) {
+        const unsigned mkaMax = wantMka ? static_cast<unsigned>(SWLAN_MKEEP_ALIVE_OFFLOAD_COUNT) : 0u;
+        kaFrameCount = swlan::net::collect_keepalives(srcMac, mkaMax ? kaFrames : nullptr, mkaMax, tcpKa,
+                                                      SWLAN_TCPKA_MAX_SESSIONS, &tcpKaCount);
+    }
+
     bool parked = false;
     bool wow = false;
-    bool running = false;
+    bool timedOut = false;
     locked([&] {
-        running = loop_ != nullptr && bootReadyOnce_;
+        running = loop_ != nullptr && bootReadyOnce_ && !__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE);
         if (!running)
             return;
         sleepDone_ = false;
-        startSleepFsm();
+        startSleepFsm(kaFrames, kaFrameCount, tcpKa, tcpKaCount, srcMac);
         const uint64_t deadline = deadlineIn(3000);
         while (!sleepDone_ && gate_->commandSleep(&sleepDone_, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {
+        }
+        if (!sleepDone_) {
+            timedOut = true;
+            parkFinish(false);
         }
         parked = sleepPhase_ == SleepPhase::kParked;
         wow = parked && wowArmed_;
     });
     const char *outcome = running ? "the radio did not park in 3 s" : "not running";
-    if (parked)
+    if (timedOut)
+        outcome = "the radio did not park in 3 s; forced park";
+    else if (parked)
         outcome = wow ? "WoWLAN armed (PH2, PMC 8), radio parked" : "chip let go, radio parked";
     switch_power_journal("SwitchWLAN: sleep: %s", outcome);
     return wow;
@@ -1387,6 +1510,7 @@ void SwitchWLAN::systemWake()
             return;
         }
         sleepPhase_ = SleepPhase::kAwake;
+        syncTxAccept();
         sleepDone_ = true;
         wowArmed_ = false;
         gate_->commandWakeup(&sleepDone_);
@@ -1394,14 +1518,17 @@ void SwitchWLAN::systemWake()
     });
 }
 
-void SwitchWLAN::startSleepFsm()
+void SwitchWLAN::startSleepFsm(const swlan_keepalive_frame *kaFrames, unsigned kaFrameCount,
+                               const swlan_tcp_keepalive *tcpKa, unsigned tcpKaCount, const uint8_t srcMac[6])
 {
     stepTimer_->cancelTimeout();
     watchdogTimer_->cancelTimeout();
-    statsTimer_->cancelTimeout();
+    cancelStatsTimerLocked();
     scanTimer_->cancelTimeout();
     joinTimer_->cancelTimeout();
     landingTimer_->cancelTimeout();
+    a3ExpiryTimer_->cancelTimeout();
+    awdlTimer_->cancelTimeout();
     exitCoalesceLocked(true);
 
     const bool canWow =
@@ -1412,6 +1539,8 @@ void SwitchWLAN::startSleepFsm()
     }
 
     sleepPhase_ = SleepPhase::kArmWow;
+    syncTxAccept();
+    const SleepIoctlScope sleepScope(this);
     *wowFsm_ = {};
     wowFsm_->staUp = status_.state == SWLAN_STA_UP;
     wowFsm_->awdl = awdlActive_;
@@ -1477,24 +1606,24 @@ void SwitchWLAN::startSleepFsm()
                             s->wowBcnLiSlept_ = true;
                     });
 
-        swlan_keepalive_frame frames[SWLAN_MKEEP_ALIVE_OFFLOAD_COUNT] = {};
-        unsigned tcpCount = 0;
-        const unsigned mkaMax = keepAliveRefused_ ? 0u : static_cast<unsigned>(SWLAN_MKEEP_ALIVE_OFFLOAD_COUNT);
-        const unsigned n = swlan::net::collect_keepalives(chipMac_, mkaMax ? frames : nullptr, mkaMax,
-                                                          wowFsm_->pendingTcp, SWLAN_TCPKA_MAX_SESSIONS, &tcpCount);
-        wowFsm_->pendingTcpCount = tcpCount;
-        if (!keepAliveRefused_) {
-            for (unsigned i = 0; i < n && i < SWLAN_MKEEP_ALIVE_OFFLOAD_COUNT; ++i) {
+        const bool macMatches = srcMac && memcmp(chipMac_, srcMac, 6) == 0;
+        const unsigned tcpCopy =
+            macMatches && tcpKa ? (tcpKaCount < SWLAN_TCPKA_MAX_SESSIONS ? tcpKaCount : SWLAN_TCPKA_MAX_SESSIONS) : 0u;
+        if (tcpCopy)
+            memcpy(wowFsm_->pendingTcp, tcpKa, tcpCopy * sizeof(tcpKa[0]));
+        wowFsm_->pendingTcpCount = tcpCopy;
+        if (!keepAliveRefused_ && macMatches && kaFrames) {
+            for (unsigned i = 0; i < kaFrameCount && i < SWLAN_MKEEP_ALIVE_OFFLOAD_COUNT; ++i) {
                 const auto slot = static_cast<uint8_t>(SWLAN_MKEEP_ALIVE_OFFLOAD_FIRST + i);
                 const uint32_t periodMs =
-                    frames[i].interval_sec ? static_cast<uint32_t>(frames[i].interval_sec) * 1000u : 1000u;
+                    kaFrames[i].interval_sec ? static_cast<uint32_t>(kaFrames[i].interval_sec) * 1000u : 1000u;
                 uint8_t buf[SWLAN_MKEEP_ALIVE_MAX_BUF];
-                const size_t len =
-                    swlan_mkeep_alive_frame_encode(buf, sizeof(buf), slot, periodMs, frames[i].eth, frames[i].length);
+                const size_t len = swlan_mkeep_alive_frame_encode(buf, sizeof(buf), slot, periodMs, kaFrames[i].eth,
+                                                                  kaFrames[i].length);
                 if (!len)
                     continue;
                 const uintptr_t tag = (static_cast<uintptr_t>(slot) << 24) |
-                                      (static_cast<uintptr_t>(frames[i].length & 0xFFu) << 16) |
+                                      (static_cast<uintptr_t>(kaFrames[i].length & 0xFFu) << 16) |
                                       static_cast<uintptr_t>(periodMs & 0xFFFFu);
                 setVarAsync(
                     "mkeep_alive", buf, len,
@@ -1520,6 +1649,7 @@ void SwitchWLAN::armWowStepTcpka()
 {
     if (sleepPhase_ != SleepPhase::kArmWow)
         return;
+    const SleepIoctlScope sleepScope(this);
     while (wowFsm_->tcpIndex < wowFsm_->pendingTcpCount && wowTcpkaCount_ < SWLAN_TCPKA_MAX_SESSIONS &&
            !wowFsm_->tcpRefused) {
         uint8_t addWire[SWLAN_TCPKA_CONN_ADD_SIZE];
@@ -1532,6 +1662,7 @@ void SwitchWLAN::armWowStepTcpka()
             [](SwitchWLAN *s, bool ok, int16_t, const uint8_t *r, size_t n, uint64_t, uint64_t, void *) {
                 if (s->sleepPhase_ != SleepPhase::kArmWow)
                     return;
+                const SleepIoctlScope scope(s);
                 if (!ok || !r || n < 4) {
                     s->wowFsm_->tcpRefused = true;
                     IOLog("SwitchWLAN: tcpka_conn_add refused: %s\n", s->why_);
@@ -1561,6 +1692,7 @@ void SwitchWLAN::armWowStepTcpka()
                     [](SwitchWLAN *w, bool okEn, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *) {
                         if (w->sleepPhase_ != SleepPhase::kArmWow)
                             return;
+                        const SleepIoctlScope scope2(w);
                         const uint32_t sid = w->wowFsm_->activeSessId;
                         if (!okEn) {
                             uint8_t del[4];
@@ -1587,6 +1719,7 @@ void SwitchWLAN::armWowFinalize()
 {
     if (sleepPhase_ != SleepPhase::kArmWow)
         return;
+    const SleepIoctlScope sleepScope(this);
     if (wowTcpkaCount_ > 0)
         wowFsm_->wowlMask |= SWLAN_WOWL_TCPKEEP_DATA | SWLAN_WOWL_TCPKEEP_TIME;
     uint8_t le[4];
@@ -1599,6 +1732,7 @@ void SwitchWLAN::armWowFinalize()
                         s->parkFinish(false);
                         return;
                     }
+                    const SleepIoctlScope scope(s);
                     uint8_t zero[4] = {};
                     uint8_t one[4] = {1, 0, 0, 0};
                     s->setVarAsync("wowl_gpio", zero, sizeof(zero));
@@ -1655,6 +1789,11 @@ void SwitchWLAN::onWowD3Acked()
 void SwitchWLAN::parkFinish(bool wow)
 {
     stepTimer_->cancelTimeout();
+    ioctlTimer_->cancelTimeout();
+    a3ExpiryTimer_->cancelTimeout();
+    awdlTimer_->cancelTimeout();
+    landingTimer_->cancelTimeout();
+    exitCoalesceLocked(false);
     wowArmed_ = wow;
     if (!wow) {
         if (awdlWakeArmed_) {
@@ -1662,12 +1801,17 @@ void SwitchWLAN::parkFinish(bool wow)
             awdlWakeArmed_ = false;
         }
         sleepPhase_ = SleepPhase::kParked;
+        syncTxAccept();
         if (up_)
             lost("system sleep");
+        else
+            failAllIoctls();
         disableMsi();
         bootPhase_ = BootPhase::kIdle;
     } else {
         sleepPhase_ = SleepPhase::kParked;
+        syncTxAccept();
+        failAllIoctls();
     }
     sleepDone_ = true;
     gate_->commandWakeup(&sleepDone_);
@@ -1736,6 +1880,8 @@ void SwitchWLAN::stepResumeFromWowPcie()
         return;
     }
     attachInterrupt();
+    // Endpoint reset/D3 exit resets BAR0's backplane window register; drop the host cache before the first BAR0 write.
+    chip_.invalidateWindow();
     mb_.enableInterrupts();
     mb_.informD0();
     if (awdlWakeArmed_) {
@@ -1748,6 +1894,7 @@ void SwitchWLAN::stepResumeFromWowPcie()
 
 void SwitchWLAN::resumeWowFinishIovars()
 {
+    const SleepIoctlScope sleepScope(this);
     getVarAsync(
         "wowl_wakeind", 8, [](SwitchWLAN *, bool ok, int16_t, const uint8_t *r, size_t n, uint64_t, uint64_t, void *) {
             if (ok && r && n >= 8) {
@@ -1767,41 +1914,52 @@ void SwitchWLAN::resumeWowFinishIovars()
                 s->startRecover(true);
                 return;
             }
-            if (s->wowPatternsArmed_) {
-                s->wowPatternsClearAsync();
-                s->wowPatternsArmed_ = false;
-            }
-            s->offloadsResumeFromWowAsync();
-            if (s->status_.state == SWLAN_STA_UP) {
-                s->en0OffloadApplyAsync();
-                uint8_t req[4];
-                swlan::put32(req, 1500);
-                s->ioctlAsync(
-                    0, WLC_GET_BSS_INFO, req, sizeof(req), 1500,
-                    [](SwitchWLAN *w, bool okB, int16_t, const uint8_t *r, size_t n, uint64_t, uint64_t, void *) {
-                        w->onReadJoinedBssDone(okB, r, n, [](SwitchWLAN *x, bool parsed, const swlan_bss &joined) {
-                            if (!parsed)
-                                return;
-                            const uint32_t phyMode = swlan_link_phy_mode(&x->peer_, joined.freq_mhz);
-                            *x->current_ = joined;
-                            x->status_.signal_dbm = joined.signal_dbm;
-                            switch_wlan_net_lqm(joined.signal_dbm);
-                            x->status_.freq_mhz = joined.freq_mhz;
-                            x->status_.bw_mhz = joined.bw_mhz;
-                            x->status_.center = joined.center;
-                            x->status_.phy_mode = phyMode;
-                            memcpy(x->status_.bssid, joined.bssid, 6);
-                            __atomic_store_n(&gSwitchWlanInfraFreq, joined.freq_mhz, __ATOMIC_RELEASE);
-                            switch_bluetooth_awdl_changed();
+            {
+                const SleepIoctlScope scope(s);
+                if (s->wowPatternsArmed_) {
+                    s->wowPatternsClearAsync();
+                    s->wowPatternsArmed_ = false;
+                }
+                s->offloadsResumeFromWowAsync();
+                if (s->status_.state == SWLAN_STA_UP) {
+                    s->en0OffloadApplyAsync();
+                    uint8_t req[4];
+                    swlan::put32(req, 1500);
+                    s->ioctlAsync(
+                        0, WLC_GET_BSS_INFO, req, sizeof(req), 1500,
+                        [](SwitchWLAN *w, bool okB, int16_t, const uint8_t *r, size_t n, uint64_t, uint64_t, void *) {
+                            w->onReadJoinedBssDone(okB, r, n, [](SwitchWLAN *x, bool parsed, const swlan_bss &joined) {
+                                if (!parsed)
+                                    return;
+                                const uint32_t phyMode = swlan_link_phy_mode(&x->peer_, joined.freq_mhz);
+                                *x->current_ = joined;
+                                x->status_.signal_dbm = joined.signal_dbm;
+                                switch_wlan_net_lqm(joined.signal_dbm);
+                                x->status_.freq_mhz = joined.freq_mhz;
+                                x->status_.bw_mhz = joined.bw_mhz;
+                                x->status_.center = joined.center;
+                                x->status_.phy_mode = phyMode;
+                                memcpy(x->status_.bssid, joined.bssid, 6);
+                                __atomic_store_n(&gSwitchWlanInfraFreq, joined.freq_mhz, __ATOMIC_RELEASE);
+                                switch_bluetooth_awdl_changed();
+                            });
                         });
-                    });
+                }
+                s->coexModeAsync();
             }
-            s->coexModeAsync();
             s->wowArmed_ = false;
             s->sleepPhase_ = SleepPhase::kAwake;
+            s->syncTxAccept();
             s->armWatchdog();
-            if (s->status_.state == SWLAN_STA_UP)
-                s->statsTimer_->setTimeoutMS(kStatsMs);
+            if (s->status_.state == SWLAN_STA_UP) {
+                s->armStatsTimerLocked();
+                if (s->events_ && s->events_->tx_ready)
+                    s->events_->tx_ready();
+            }
+            if (s->awdlOpen_) {
+                s->scheduleA3Work();
+                s->signalAwdlRadio();
+            }
             s->triggerDispatch();
         });
 }

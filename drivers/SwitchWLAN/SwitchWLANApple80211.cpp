@@ -82,6 +82,42 @@ uint8_t gInterfaceSetting;
 uint8_t gExternalPowerState;
 uint8_t gInfraEnumerated;
 
+IOLock *gStateLock;
+
+IOLock *state_lock()
+{
+    IOLock *lock = __atomic_load_n(&gStateLock, __ATOMIC_ACQUIRE);
+    if (lock)
+        return lock;
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh)
+        return nullptr;
+    IOLock *expected = nullptr;
+    if (__atomic_compare_exchange_n(&gStateLock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return fresh;
+    IOLockFree(fresh);
+    return expected;
+}
+
+struct StateGuard {
+    IOLock *lock;
+
+    StateGuard() : lock(state_lock())
+    {
+        if (lock)
+            IOLockLock(lock);
+    }
+
+    ~StateGuard()
+    {
+        if (lock)
+            IOLockUnlock(lock);
+    }
+
+    StateGuard(const StateGuard &) = delete;
+    StateGuard &operator=(const StateGuard &) = delete;
+};
+
 // Events to the framework: class IEEE 802.11 (6), subclass 1, data starting with the interface's name. None before
 // IONetworkStack attached en0: nothing has asked about it yet.
 void post_event(uint32_t code, void *payload, size_t length)
@@ -108,8 +144,11 @@ void post_event(uint32_t code, void *payload, size_t length)
 
 void on_scan_done()
 {
-    __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
-    gScanCursor = 0;
+    {
+        const StateGuard guard;
+        gScanning = 0;
+        gScanCursor = 0;
+    }
     post_event(kEvScanDone, nullptr, 0);
 }
 
@@ -133,7 +172,10 @@ void post_link_event(bool up, int reason)
         ev.involuntary = 1;
         ev.reason = static_cast<uint32_t>(reason);
     }
-    gLinkAnnounced = up;
+    {
+        const StateGuard guard;
+        gLinkAnnounced = up;
+    }
     post_event(kEvLinkChanged, &ev, sizeof ev);
 }
 
@@ -300,7 +342,7 @@ int map_state(unsigned s)
 template <typename T> struct HeapBuf {
     T *p;
 
-    HeapBuf() : p(static_cast<T *>(IOMallocData(sizeof(T))))
+    HeapBuf() : p(static_cast<T *>(IOMallocZeroData(sizeof(T))))
     {}
 
     ~HeapBuf()
@@ -312,6 +354,33 @@ template <typename T> struct HeapBuf {
     HeapBuf(const HeapBuf &) = delete;
     HeapBuf &operator=(const HeapBuf &) = delete;
 };
+
+struct HeapBytes {
+    uint8_t *p;
+    size_t n;
+
+    explicit HeapBytes(size_t size) : p(static_cast<uint8_t *>(IOMallocZeroData(size))), n(size)
+    {}
+
+    ~HeapBytes()
+    {
+        if (p)
+            IOFreeData(p, n);
+    }
+
+    HeapBytes(const HeapBytes &) = delete;
+    HeapBytes &operator=(const HeapBytes &) = delete;
+};
+
+template <typename T> int copy_in_state(const apple80211req &rq, bool kernelBuf, T &dst)
+{
+    T tmp = {};
+    if (const int err = copy_in_exact(rq, kernelBuf, &tmp, sizeof tmp))
+        return err;
+    const StateGuard guard;
+    dst = tmp;
+    return 0;
+}
 
 int set_wow_parameters(const apple80211req &rq, bool kernelBuf)
 {
@@ -328,32 +397,51 @@ int set_wow_parameters(const apple80211req &rq, bool kernelBuf)
         if (buf.p->patterns[i].len > kMaxWowPatternLen)
             return EINVAL;
     }
-    if (buf.p->pattern_count > 0 && !gWowPatterns) {
-        gWowPatterns = static_cast<wow_pattern *>(IOMallocData(sizeof(wow_pattern) * kMaxWowPatterns));
-        if (!gWowPatterns)
+    wow_pattern *newPatterns = nullptr;
+    if (buf.p->pattern_count > 0 && !__atomic_load_n(&gWowPatterns, __ATOMIC_ACQUIRE)) {
+        newPatterns = static_cast<wow_pattern *>(IOMallocZeroData(sizeof(wow_pattern) * kMaxWowPatterns));
+        if (!newPatterns)
             return ENOMEM;
     }
-    gWowFlags = buf.p->wake_cond_map & 0x3Fu;
-    gWowBeaconLossTime = buf.p->beacon_loss_time;
-    gWowEnableLpas = buf.p->enable_lpas != 0;
-    gWowEnableCaptive = buf.p->enable_captive != 0;
-    gWowPatternCount = buf.p->pattern_count;
     swlan_wow_pattern fwPatterns[SWLAN_WOWL_PATTERN_MAX_COUNT] = {};
     unsigned fwCount = 0;
     for (uint32_t i = 0; i < buf.p->pattern_count; ++i) {
         const uint32_t len = buf.p->patterns[i].len;
-        memset(&gWowPatterns[i], 0, sizeof gWowPatterns[i]);
-        gWowPatterns[i].len = len;
-        if (len)
-            memcpy(gWowPatterns[i].pattern, buf.p->patterns[i].pattern, len);
         if (len >= 1u && len <= SWLAN_WOWL_PATTERN_MAX_LEN && fwCount < SWLAN_WOWL_PATTERN_MAX_COUNT) {
             fwPatterns[fwCount].len = static_cast<uint16_t>(len);
             memcpy(fwPatterns[fwCount].bytes, buf.p->patterns[i].pattern, len);
             ++fwCount;
         }
     }
+    bool wowEnabled = false;
+    uint32_t wowFlags = 0;
+    {
+        const StateGuard guard;
+        if (newPatterns && !gWowPatterns) {
+            __atomic_store_n(&gWowPatterns, newPatterns, __ATOMIC_RELEASE);
+            newPatterns = nullptr;
+        }
+        gWowFlags = buf.p->wake_cond_map & 0x3Fu;
+        gWowBeaconLossTime = buf.p->beacon_loss_time;
+        gWowEnableLpas = buf.p->enable_lpas != 0;
+        gWowEnableCaptive = buf.p->enable_captive != 0;
+        gWowPatternCount = buf.p->pattern_count;
+        if (gWowPatterns) {
+            for (uint32_t i = 0; i < buf.p->pattern_count; ++i) {
+                const uint32_t len = buf.p->patterns[i].len;
+                memset(&gWowPatterns[i], 0, sizeof gWowPatterns[i]);
+                gWowPatterns[i].len = len;
+                if (len)
+                    memcpy(gWowPatterns[i].pattern, buf.p->patterns[i].pattern, len);
+            }
+        }
+        wowEnabled = gWowEnabled;
+        wowFlags = gWowFlags;
+    }
+    if (newPatterns)
+        IOFreeData(newPatterns, sizeof(wow_pattern) * kMaxWowPatterns);
     switch_wlan_wow_patterns_set(fwCount ? fwPatterns : nullptr, fwCount);
-    switch_wlan_wow_set(gWowEnabled ? 1 : 0, gWowFlags);
+    switch_wlan_wow_set(wowEnabled ? 1 : 0, wowFlags);
     return 0;
 }
 
@@ -364,21 +452,23 @@ int get_wow_parameters(const apple80211req &rq, bool kernelBuf, uint32_t *writte
     const HeapBuf<wow_parameter_data> buf;
     if (!buf.p)
         return ENOMEM;
-    memset(buf.p, 0, sizeof(wow_parameter_data));
-    buf.p->version = 1;
-    buf.p->wake_cond_map = static_cast<uint8_t>(gWowFlags & 0x3Fu);
-    buf.p->beacon_loss_time = gWowBeaconLossTime;
-    buf.p->pattern_count = gWowPatternCount;
-    if (gWowPatterns) {
-        for (uint32_t i = 0; i < gWowPatternCount && i < kMaxWowPatterns; ++i) {
-            const uint32_t len = gWowPatterns[i].len <= kMaxWowPatternLen ? gWowPatterns[i].len : kMaxWowPatternLen;
-            buf.p->patterns[i].len = len;
-            if (len)
-                memcpy(buf.p->patterns[i].pattern, gWowPatterns[i].pattern, len);
+    {
+        const StateGuard guard;
+        buf.p->version = 1;
+        buf.p->wake_cond_map = static_cast<uint8_t>(gWowFlags & 0x3Fu);
+        buf.p->beacon_loss_time = gWowBeaconLossTime;
+        buf.p->pattern_count = gWowPatternCount;
+        if (gWowPatterns) {
+            for (uint32_t i = 0; i < gWowPatternCount && i < kMaxWowPatterns; ++i) {
+                const uint32_t len = gWowPatterns[i].len <= kMaxWowPatternLen ? gWowPatterns[i].len : kMaxWowPatternLen;
+                buf.p->patterns[i].len = len;
+                if (len)
+                    memcpy(buf.p->patterns[i].pattern, gWowPatterns[i].pattern, len);
+            }
         }
+        buf.p->enable_lpas = gWowEnableLpas ? 1u : 0u;
+        buf.p->enable_captive = gWowEnableCaptive ? 1u : 0u;
     }
-    buf.p->enable_lpas = gWowEnableLpas ? 1u : 0u;
-    buf.p->enable_captive = gWowEnableCaptive ? 1u : 0u;
     return copy_out(rq, kernelBuf, buf.p, sizeof(wow_parameter_data), written) ? EFAULT : 0;
 }
 
@@ -442,36 +532,27 @@ int get_power_debug_info(const apple80211req &rq, bool kernelBuf, uint32_t *writ
     const HeapBuf<power_debug_info_data> buf;
     if (!buf.p)
         return ENOMEM;
-    memset(buf.p, 0, sizeof(power_debug_info_data));
     uint64_t nowNs = 0;
     absolutetime_to_nanoseconds(mach_continuous_time(), &nowNs);
     const uint32_t sec = static_cast<uint32_t>(nowNs / 1000000000ULL);
     const uint32_t usec = static_cast<uint32_t>((nowNs % 1000000000ULL) / 1000ULL);
     swlan_telemetry tel = {};
     switch_wlan_telemetry_get(&tel);
+    uint32_t scanCount = 0;
+    {
+        const StateGuard guard;
+        scanCount = gUserScanCount;
+    }
     buf.p->instant_time_stamp = sec;
     buf.p->instant_time_stamp_usec = usec;
     buf.p->instant_associated_sleep_duration = tel.pm_dur_ms;
-    buf.p->instant_user_scan_count = gUserScanCount;
+    buf.p->instant_user_scan_count = scanCount;
     buf.p->cached_time_stamp = sec;
     buf.p->cached_time_stamp_usec = usec;
     buf.p->cached_associated_sleep_duration = tel.pm_dur_ms;
-    buf.p->cached_user_scan_count = gUserScanCount;
+    buf.p->cached_user_scan_count = scanCount;
     return copy_out(rq, kernelBuf, buf.p, sizeof(power_debug_info_data), written) ? EFAULT : 0;
 }
-
-union ScratchOut {
-    uint8_t raw[5120];
-    channels_list chans;
-    scan_result res;
-};
-
-struct Scratch {
-    ScratchOut out;
-    swlan_bss bss;
-};
-
-Scratch *gScratch;
 
 int answer(bool set, apple80211req &rq, bool kernelBuf = false, uint32_t *written = nullptr)
 {
@@ -479,70 +560,77 @@ int answer(bool set, apple80211req &rq, bool kernelBuf = false, uint32_t *writte
     switch_wlan_status_get(&st);
     const int type = rq.req_type;
 
-    if (!gScratch) {
-        gScratch = static_cast<Scratch *>(IOMallocData(sizeof(Scratch)));
-        if (!gScratch)
-            return ENOMEM;
-    }
-    memset(gScratch, 0, sizeof(Scratch));
-
-    ScratchOut &out = gScratch->out;
-    swlan_bss &b = gScratch->bss;
-    uint32_t *w = reinterpret_cast<uint32_t *>(out.raw);
     if (set) {
         switch (type) {
         case kPower: {
             uint32_t in[6];
             if (copy_in(rq, kernelBuf, in, sizeof in))
                 return EFAULT;
-            gPower = in[2] != 0;
-            switch_wlan_power(static_cast<int>(gPower));
-            if (!gPower)
+            const bool on = in[2] != 0;
+            {
+                const StateGuard guard;
+                gPower = on;
+            }
+            switch_wlan_power(static_cast<int>(on));
+            if (!on)
                 swlan::net::set_link(false);
             post_event(kEvPowerChanged, nullptr, 0);
             return 0;
         }
         case kScanReq:
         case kScanReqMultiple: {
-            const size_t copyLen = rq.req_len < sizeof out.raw ? rq.req_len : sizeof out.raw;
-            if (copy_in(rq, kernelBuf, out.raw, sizeof out.raw))
+            constexpr size_t kScanReqMax = 5120;
+            const HeapBytes raw(kScanReqMax);
+            if (!raw.p)
+                return ENOMEM;
+            const size_t copyLen = rq.req_len < kScanReqMax ? rq.req_len : kScanReqMax;
+            if (copy_in(rq, kernelBuf, raw.p, kScanReqMax))
                 return EFAULT;
-            ++gUserScanCount;
+            {
+                const StateGuard guard;
+                ++gUserScanCount;
+            }
             uint32_t ssidLength = 0;
-            const uint8_t *ssid = out.raw + 20;
+            const uint8_t *ssid = raw.p + 20;
             uint32_t scanType = 0;
             uint16_t dwellMs = 0;
             uint16_t channels[36] = {};
             size_t channelCount = 0;
             if (type == kScanReq) {
                 if (copyLen >= 52)
-                    memcpy(&ssidLength, out.raw + 16, 4);
+                    memcpy(&ssidLength, raw.p + 16, 4);
                 if (copyLen >= 62) {
-                    memcpy(&scanType, out.raw + 52, 4);
-                    memcpy(&dwellMs, out.raw + 60, 2);
+                    memcpy(&scanType, raw.p + 52, 4);
+                    memcpy(&dwellMs, raw.p + 60, 2);
                 }
-                extract_scan_channels(out.raw, copyLen, 68, 72, channels, 36, channelCount);
+                extract_scan_channels(raw.p, copyLen, 68, 72, channels, 36, channelCount);
             } else {
                 uint32_t ssidCount = 0;
                 if (copyLen >= 12)
-                    memcpy(&ssidCount, out.raw + 8, 4);
+                    memcpy(&ssidCount, raw.p + 8, 4);
                 if (ssidCount == 1 && copyLen >= 52)
-                    memcpy(&ssidLength, out.raw + 16, 4);
+                    memcpy(&ssidLength, raw.p + 16, 4);
                 if (copyLen >= 532) {
-                    memcpy(&scanType, out.raw + 512, 4);
-                    memcpy(&dwellMs, out.raw + 520, 2);
-                    extract_scan_channels(out.raw, copyLen, 528, 532, channels, 36, channelCount);
+                    memcpy(&scanType, raw.p + 512, 4);
+                    memcpy(&dwellMs, raw.p + 520, 2);
+                    extract_scan_channels(raw.p, copyLen, 528, 532, channels, 36, channelCount);
                 }
             }
             const bool cacheOnly = scanType == 3 || scanType == 5;
             if (cacheOnly || ((st.state >= SWLAN_STA_AUTH || scanType == 4) && switch_wlan_bss_count() > 0)) {
-                gScanning = 1;
-                gScanCursor = 0;
+                {
+                    const StateGuard guard;
+                    gScanning = 1;
+                    gScanCursor = 0;
+                }
                 swlan::net::schedule_cached_scan(cacheOnly ? 5u : 10u);
                 return 0;
             }
-            gScanning = 1;
-            gScanCursor = 0;
+            {
+                const StateGuard guard;
+                gScanning = 1;
+                gScanCursor = 0;
+            }
             return switch_wlan_scan_ex(ssidLength && ssidLength <= 32 ? ssid : nullptr,
                                        ssidLength <= 32 ? ssidLength : 0, channelCount ? channels : nullptr,
                                        channelCount, dwellMs)
@@ -566,8 +654,11 @@ int answer(bool set, apple80211req &rq, bool kernelBuf = false, uint32_t *writte
             const size_t rsnIeLen = a.rsn_ie_len <= sizeof a.rsn_ie ? a.rsn_ie_len : 0;
             uint8_t privateMac[6] = {};
             const bool hasPrivateMac = extract_private_mac(a, privateMac);
-            gAssocResult = kAssocFailed;
-            gKeyed = hasKey || hasFallback;
+            {
+                const StateGuard guard;
+                gAssocResult = kAssocFailed;
+                gKeyed = hasKey || hasFallback;
+            }
             const char *how = "with a passphrase";
             if (!hasKey && !hasFallback) {
                 how = "open";
@@ -613,9 +704,12 @@ int answer(bool set, apple80211req &rq, bool kernelBuf = false, uint32_t *writte
                                   pm.addr[4] | pm.addr[5]) != 0u;
             if (hasAddr && !is_valid_unicast_mac(pm.addr))
                 return EINVAL;
-            gPrivateMacAutoEnable = pm.auto_enable;
-            gPrivateMacFlags = pm.flags;
-            gPrivateMacTimeout = pm.timeout;
+            {
+                const StateGuard guard;
+                gPrivateMacAutoEnable = pm.auto_enable;
+                gPrivateMacFlags = pm.flags;
+                gPrivateMacTimeout = pm.timeout;
+            }
             const uint8_t *target = nullptr;
             if (hasAddr) {
                 target = pm.addr;
@@ -652,7 +746,10 @@ int answer(bool set, apple80211req &rq, bool kernelBuf = false, uint32_t *writte
             switch_wlan_disconnect();
             swlan::net::set_link(false);
             swlan::net::purge();
-            gLinkAnnounced = false;  // wifid's own leaving: it knows
+            {
+                const StateGuard guard;
+                gLinkAnnounced = false;  // wifid's own leaving: it knows
+            }
             return 0;
         case kHostApMode:
             return set_value(rq, kernelBuf) == 0u ? 0 : EOPNOTSUPP;
@@ -679,63 +776,87 @@ int answer(bool set, apple80211req &rq, bool kernelBuf = false, uint32_t *writte
         }
 #endif
         case kBtCoexFlags:
-        case kBtPower:
+        case kBtPower: {
             // What Bluetooth does, for the radio's coexistence handling and its stats line (SwitchWLANCoex.h); wifid
             // logged "APPLE80211_IOC_BT_COEX_FLAGS return -3903" at every A2DP start and stop while this was refused.
-            if (type == kBtCoexFlags) {
-                gBtFlags = set_value(rq, kernelBuf);
-            } else {
-                gBtPower = static_cast<uint32_t>(set_value(rq, kernelBuf) != 0);
+            const uint32_t v = set_value(rq, kernelBuf);
+            uint32_t btFlags = 0;
+            uint32_t btPower = 0;
+            {
+                const StateGuard guard;
+                if (type == kBtCoexFlags)
+                    gBtFlags = v;
+                else
+                    gBtPower = static_cast<uint32_t>(v != 0);
+                btFlags = gBtFlags;
+                btPower = gBtPower;
             }
-            switch_wlan_bt_state(gBtFlags, static_cast<int>(gBtPower != 0));
-            return 0;
-        case kBtCoexProfile: {
-            btcoex_profile_req prof = {};
-            if (const int err = copy_in_exact(rq, kernelBuf, &prof, sizeof prof))
-                return err;
-            gBtCoexProfile = prof;
+            switch_wlan_bt_state(btFlags, static_cast<int>(btPower != 0));
             return 0;
         }
-        case kBtCoexProfileActive:
-            gBtCoexProfileActive = set_value(rq, kernelBuf);
+        case kBtCoexProfile:
+            return copy_in_state(rq, kernelBuf, gBtCoexProfile);
+        case kBtCoexProfileActive: {
+            const uint32_t v = set_value(rq, kernelBuf);
+            const StateGuard guard;
+            gBtCoexProfileActive = v;
             return 0;
-        case kDisplayState:
-            gDisplayState = set_value(rq, kernelBuf);
+        }
+        case kDisplayState: {
+            const uint32_t v = set_value(rq, kernelBuf);
+            const StateGuard guard;
+            gDisplayState = v;
             return 0;
-        case kWowEnabled:
-            gWowEnabled = set_value(rq, kernelBuf) != 0;
-            switch_wlan_wow_set(gWowEnabled ? 1 : 0, gWowFlags);
+        }
+        case kWowEnabled: {
+            const bool en = set_value(rq, kernelBuf) != 0;
+            uint32_t wowFlags = 0;
+            {
+                const StateGuard guard;
+                gWowEnabled = en;
+                wowFlags = gWowFlags;
+            }
+            switch_wlan_wow_set(en ? 1 : 0, wowFlags);
             return 0;
+        }
         case kWowParameters:
             return set_wow_parameters(rq, kernelBuf);
 #ifdef SWITCH_IPSW_KIND_21H461
         case kSetProperty: {
-            static_assert(sizeof(set_property_data) + 1 <= sizeof(ScratchOut::raw),
-                          "set_property_data fits in ScratchOut::raw");
             if (rq.req_len < 8 || rq.req_len > sizeof(set_property_data) || !rq.req_data)
                 return EINVAL;
-            if (const int err = copy_in_raw(rq, kernelBuf, out.raw, rq.req_len))
+            const HeapBytes raw(rq.req_len + 1u);
+            if (!raw.p)
+                return ENOMEM;
+            if (const int err = copy_in_raw(rq, kernelBuf, raw.p, rq.req_len))
                 return err;
             uint32_t xmlLen = 0;
-            memcpy(&xmlLen, out.raw + 4, sizeof xmlLen);
+            memcpy(&xmlLen, raw.p + 4, sizeof xmlLen);
             if (xmlLen == 0 || xmlLen > rq.req_len - 8)
                 return EINVAL;
-            out.raw[8 + xmlLen] = 0;
+            raw.p[8 + xmlLen] = 0;
             wow_lpas_params params = {};
-            if (!parse_wow_params_plist(reinterpret_cast<const char *>(out.raw + 8), xmlLen, params))
+            if (!parse_wow_params_plist(reinterpret_cast<const char *>(raw.p + 8), xmlLen, params))
                 return EOPNOTSUPP;
-            if (params.has_enable_lpas)
-                gWowEnableLpas = params.enable_lpas;
-            if (params.has_enable_captive)
-                gWowEnableCaptive = params.enable_captive;
-            if (params.has_deny_listed)
-                gWowDenyListed = params.deny_listed;
-            if (params.has_enable_wow) {
-                gWowEnabled = params.enable_wow && !gWowDenyListed;
-            } else if (params.has_deny_listed && params.deny_listed) {
-                gWowEnabled = false;
+            bool wowEnabled = false;
+            uint32_t wowFlags = 0;
+            {
+                const StateGuard guard;
+                if (params.has_enable_lpas)
+                    gWowEnableLpas = params.enable_lpas;
+                if (params.has_enable_captive)
+                    gWowEnableCaptive = params.enable_captive;
+                if (params.has_deny_listed)
+                    gWowDenyListed = params.deny_listed;
+                if (params.has_enable_wow) {
+                    gWowEnabled = params.enable_wow && !gWowDenyListed;
+                } else if (params.has_deny_listed && params.deny_listed) {
+                    gWowEnabled = false;
+                }
+                wowEnabled = gWowEnabled;
+                wowFlags = gWowFlags;
             }
-            switch_wlan_wow_set(gWowEnabled ? 1 : 0, gWowFlags);
+            switch_wlan_wow_set(wowEnabled ? 1 : 0, wowFlags);
             return 0;
         }
 #endif
@@ -744,62 +865,70 @@ int answer(bool set, apple80211req &rq, bool kernelBuf = false, uint32_t *writte
             wow_lpas_config cfg = {};
             if (const int err = copy_in_exact(rq, kernelBuf, &cfg, sizeof cfg))
                 return err;
-            gWowEnableLpas = cfg.enable_lpas != 0;
-            gWowEnableCaptive = cfg.enable_captive != 0;
-            gWowDenyListed = cfg.deny_listed != 0;
-            gWowEnabled = cfg.enable_wow != 0 && cfg.deny_listed == 0;
-            switch_wlan_wow_set(gWowEnabled ? 1 : 0, gWowFlags);
+            bool wowEnabled = false;
+            uint32_t wowFlags = 0;
+            {
+                const StateGuard guard;
+                gWowEnableLpas = cfg.enable_lpas != 0;
+                gWowEnableCaptive = cfg.enable_captive != 0;
+                gWowDenyListed = cfg.deny_listed != 0;
+                gWowEnabled = cfg.enable_wow != 0 && cfg.deny_listed == 0;
+                wowEnabled = gWowEnabled;
+                wowFlags = gWowFlags;
+            }
+            switch_wlan_wow_set(wowEnabled ? 1 : 0, wowFlags);
             return 0;
         }
 #endif
-        case k6GMode: {
-            mode_6g_req m = {};
-            if (const int err = copy_in_exact(rq, kernelBuf, &m, sizeof m))
-                return err;
-            g6GMode = m;
-            return 0;
-        }
+        case k6GMode:
+            return copy_in_state(rq, kernelBuf, g6GMode);
         case kDhcpRenewalData:
-            return copy_in_exact(rq, kernelBuf, &gDhcpRenewalData, sizeof gDhcpRenewalData);
+            return copy_in_state(rq, kernelBuf, gDhcpRenewalData);
         case kMovingNetwork:
-            return copy_in_exact(rq, kernelBuf, &gMovingNetwork, sizeof gMovingNetwork);
+            return copy_in_state(rq, kernelBuf, gMovingNetwork);
         case kMimoConfig:
-            return copy_in_exact(rq, kernelBuf, &gMimoConfig, sizeof gMimoConfig);
+            return copy_in_state(rq, kernelBuf, gMimoConfig);
         case kPowerProfile:
-            return copy_in_exact(rq, kernelBuf, &gPowerProfile, sizeof gPowerProfile);
+            return copy_in_state(rq, kernelBuf, gPowerProfile);
         case kFastlaneProfileState:
-            return copy_in_exact(rq, kernelBuf, &gFastlaneProfileState, sizeof gFastlaneProfileState);
+            return copy_in_state(rq, kernelBuf, gFastlaneProfileState);
         case kHeartbeat:
             return rq.req_len == 0 ? 0 : EINVAL;
         case kInterfaceSetting:
-            return copy_in_exact(rq, kernelBuf, &gInterfaceSetting, sizeof gInterfaceSetting);
+            return copy_in_state(rq, kernelBuf, gInterfaceSetting);
         case kExternalPowerState:
-            return copy_in_exact(rq, kernelBuf, &gExternalPowerState, sizeof gExternalPowerState);
+            return copy_in_state(rq, kernelBuf, gExternalPowerState);
         case kAppState:
-            return copy_in_exact(rq, kernelBuf, &gAppState, sizeof gAppState);
+            return copy_in_state(rq, kernelBuf, gAppState);
         case kIpv4Params:
-            return copy_in_exact(rq, kernelBuf, &gIpv4Params, sizeof gIpv4Params);
+            return copy_in_state(rq, kernelBuf, gIpv4Params);
         case kIpv6Params: {
             ipv6_params_req v6 = {};
             if (const int err = copy_in_exact(rq, kernelBuf, &v6, sizeof v6))
                 return err;
             if (v6.count > 10u)
                 return EINVAL;
+            const StateGuard guard;
             gIpv6Params = v6;
             return 0;
         }
         case kInfraEnumerated:
-            return copy_in_exact(rq, kernelBuf, &gInfraEnumerated, sizeof gInfraEnumerated);
+            return copy_in_state(rq, kernelBuf, gInfraEnumerated);
         case kRoamParams:
-            return copy_in_exact(rq, kernelBuf, &gRoamParams, sizeof gRoamParams);
+            return copy_in_state(rq, kernelBuf, gRoamParams);
         case kAccessoryState:
-            return copy_in_exact(rq, kernelBuf, &gAccessoryState, sizeof gAccessoryState);
+            return copy_in_state(rq, kernelBuf, gAccessoryState);
         case kRealTime3PartyApp:
-            return copy_in_exact(rq, kernelBuf, &gRealTime3PartyApp, sizeof gRealTime3PartyApp);
-        case kPowerSave:
-            gPowerSave = set_value(rq, kernelBuf);
-            switch_wlan_power_save(gPowerSave);
+            return copy_in_state(rq, kernelBuf, gRealTime3PartyApp);
+        case kPowerSave: {
+            const uint32_t ps = set_value(rq, kernelBuf);
+            {
+                const StateGuard guard;
+                gPowerSave = ps;
+            }
+            switch_wlan_power_save(ps);
             return 0;
+        }
         case kScanCacheClear:
         case kLocale:
         case kCountryCode:
@@ -816,36 +945,57 @@ int answer(bool set, apple80211req &rq, bool kernelBuf = false, uint32_t *writte
         }
     }
     switch (type) {
-    case kPower:
-        w[0] = 1;
-        w[1] = 1;
-        w[2] = gPower ? 1 : 0;
-        return copy_out(rq, kernelBuf, w, 24, written);
-    case kState:
-        return answer_value(rq, kernelBuf, static_cast<uint32_t>(gPower ? map_state(st.state) : 0), written);
+    case kPower: {
+        bool on = false;
+        {
+            const StateGuard guard;
+            on = gPower;
+        }
+        const uint32_t w[6] = {1u, 1u, on ? 1u : 0u, 0u, 0u, 0u};
+        return copy_out(rq, kernelBuf, w, sizeof w, written);
+    }
+    case kState: {
+        bool on = false;
+        {
+            const StateGuard guard;
+            on = gPower;
+        }
+        return answer_value(rq, kernelBuf, static_cast<uint32_t>(on ? map_state(st.state) : 0), written);
+    }
     case kOpMode:
         return answer_value(rq, kernelBuf, 1, written);  // station
     case kAuthType: {
         swlan_supplicant_info info = {};
         switch_wlan_supplicant_info(&info);
-        w[0] = 1;
-        w[1] = 1;
-        w[2] = info.auth_upper ? info.auth_upper : (gKeyed ? kAuthUpperWpa2Psk : kAuthUpperNone);
-        return copy_out(rq, kernelBuf, w, 12, written);
+        bool keyed = false;
+        {
+            const StateGuard guard;
+            keyed = gKeyed;
+        }
+        const uint32_t w[3] = {1u, 1u,
+                               info.auth_upper ? info.auth_upper : (keyed ? kAuthUpperWpa2Psk : kAuthUpperNone)};
+        return copy_out(rq, kernelBuf, w, sizeof w, written);
     }
-    case kPowerSave:
-        return answer_value(rq, kernelBuf, gPowerSave, written);
+    case kPowerSave: {
+        uint32_t ps = 0;
+        {
+            const StateGuard guard;
+            ps = gPowerSave;
+        }
+        return answer_value(rq, kernelBuf, ps, written);
+    }
     case kCardCaps: {
         // Bit 52 (APPLE80211_CAP_MFP) is what iOS wifid reads from cardCaps[6] & 0x10 to set 80211W_ENABLED; without
         // it IO80211's __getMFPCaps returns 0 and _Apple80211IsAuthSelAllowed rejects WPA3-SAE (authSel 0 / -3900).
+        uint8_t caps[23] = {};
         static const uint8_t has[] = {2, 3, 6, 9, 10, 14, 17, 19, 20, 40, 48, 49, 52, 75};
         for (const uint8_t bit : has)
-            out.raw[bit / 8] |= static_cast<uint8_t>(1u << (bit % 8u));
+            caps[bit / 8] |= static_cast<uint8_t>(1u << (bit % 8u));
         // AWDL (bit 32, what wifip2pd gates awdl0 on) when the radio's probe found the firmware's AWDL (SwitchWLANAwdl.cpp)
         if (switch_wlan_awdl_capable() == 1)
-            out.raw[4] |= 1;
+            caps[4] |= 1;
         const uint32_t capLen = rq.req_len && rq.req_len < 23 ? rq.req_len : 23;
-        return answer_bytes(rq, kernelBuf, out.raw, capLen, written);
+        return answer_bytes(rq, kernelBuf, caps, capLen, written);
     }
     case kRsnIe: {
         if (st.state < SWLAN_STA_ASSOC)
@@ -865,11 +1015,14 @@ int answer(bool set, apple80211req &rq, bool kernelBuf = false, uint32_t *writte
             return ENOENT;
         return answer_bytes(rq, kernelBuf, info.rsnxe, info.rsnxe_len, written);
     }
-    case kPhyMode:
-        w[0] = 1;
-        w[1] = 0x1u | 0x2u | 0x4u | 0x8u | 0x10u | 0x80u;
-        w[2] = st.state >= SWLAN_STA_ASSOC ? (st.phy_mode ? st.phy_mode : (st.freq_mhz >= 4900 ? 0x2u : 0x8u)) : 0u;
-        return copy_out(rq, kernelBuf, w, 12, written);
+    case kPhyMode: {
+        const uint32_t w[3] = {
+            1u,
+            0x1u | 0x2u | 0x4u | 0x8u | 0x10u | 0x80u,
+            st.state >= SWLAN_STA_ASSOC ? (st.phy_mode ? st.phy_mode : (st.freq_mhz >= 4900 ? 0x2u : 0x8u)) : 0u,
+        };
+        return copy_out(rq, kernelBuf, w, sizeof w, written);
+    }
     case kSsid:
         if (st.state < SWLAN_STA_ASSOC)
             return ENOENT;
@@ -878,12 +1031,18 @@ int answer(bool set, apple80211req &rq, bool kernelBuf = false, uint32_t *writte
         if (st.state < SWLAN_STA_ASSOC)
             return ENOENT;
         return answer_bytes(rq, kernelBuf, st.bssid, 6, written);
-    case kChannel:
+    case kChannel: {
         if (st.state < SWLAN_STA_AUTH)
             return ENOENT;
-        w[0] = 1;
-        fill_channel(*reinterpret_cast<channel *>(out.raw + 4), st.freq_mhz, st.bw_mhz, st.center);
-        return copy_out(rq, kernelBuf, w, 16, written);
+
+        struct {
+            uint32_t version;
+            channel ch;
+        } resp = {1u, {}};
+
+        fill_channel(resp.ch, st.freq_mhz, st.bw_mhz, st.center);
+        return copy_out(rq, kernelBuf, &resp, sizeof resp, written);
+    }
     case kRssi:
     case kNoise: {  // {version, radios, unit (0: dBm), per chain[4], aggregate, extension per chain[4], its aggregate}
         if (type == kRssi && st.state < SWLAN_STA_ASSOC)
@@ -893,12 +1052,10 @@ int answer(bool set, apple80211req &rq, bool kernelBuf = false, uint32_t *writte
             switch_wlan_telemetry_get(&tel);
         const int32_t noise = tel.noise_dbm ? tel.noise_dbm : -95;
         const uint32_t v = static_cast<uint32_t>(type == kRssi ? static_cast<int32_t>(st.signal_dbm) : noise);
-        w[0] = 1;
-        w[1] = 1;
-        w[2] = 0;
+        uint32_t w[13] = {1u, 1u, 0u};
         for (int i = 3; i < 13; i++)
             w[i] = v;
-        return copy_out(rq, kernelBuf, w, size_t{13} * 4, written);
+        return copy_out(rq, kernelBuf, w, sizeof w, written);
     }
     case kMcs:
         if (st.state < SWLAN_STA_ASSOC)
@@ -912,30 +1069,81 @@ int answer(bool set, apple80211req &rq, bool kernelBuf = false, uint32_t *writte
         return answer_value(rq, kernelBuf, 15, written);
     case kDriverVersion:
     case kHardwareVersion: {
-        strlcpy(reinterpret_cast<char *>(out.raw), type == kDriverVersion ? "SwitchWLAN 1" : "BCM4356A3", 256);
-        return copy_out(rq, kernelBuf, out.raw, 256, written);
+        char ver[256] = {};
+        strlcpy(ver, type == kDriverVersion ? "SwitchWLAN 1" : "BCM4356A3", sizeof ver);
+        return copy_out(rq, kernelBuf, ver, sizeof ver, written);
     }
     case kCountryCode: {
         char cc[3];
         country(cc);
         return answer_bytes(rq, kernelBuf, cc, 3, written);
     }  // two letters and a NUL
-    case kAssociateResult:
-        return answer_value(rq, kernelBuf, static_cast<uint32_t>(gAssocResult), written);
-    case kConnectionId:
-        return answer_bytes(rq, kernelBuf, &gConnectionId, sizeof gConnectionId, written);
-    case kDeauth:
-        return kAnswersDeauthGet ? copy_out(rq, kernelBuf, &gDeauth, sizeof gDeauth, written) : EOPNOTSUPP;
-    case kBtCoexFlags:
-        return answer_value(rq, kernelBuf, gBtFlags, written);
-    case kBtPower:
-        return answer_value(rq, kernelBuf, gBtPower, written);
-    case kBtCoexProfileActive:
-        return answer_value(rq, kernelBuf, gBtCoexProfileActive, written);
-    case kDisplayState:
-        return answer_value(rq, kernelBuf, gDisplayState, written);
-    case kWowEnabled:
-        return answer_value(rq, kernelBuf, gWowEnabled ? 1u : 0u, written);
+    case kAssociateResult: {
+        int res = 0;
+        {
+            const StateGuard guard;
+            res = gAssocResult;
+        }
+        return answer_value(rq, kernelBuf, static_cast<uint32_t>(res), written);
+    }
+    case kConnectionId: {
+        uint32_t connId = 0;
+        {
+            const StateGuard guard;
+            connId = gConnectionId;
+        }
+        return answer_bytes(rq, kernelBuf, &connId, sizeof connId, written);
+    }
+    case kDeauth: {
+        if (!kAnswersDeauthGet)
+            return EOPNOTSUPP;
+        deauth_info deauth = {};
+        {
+            const StateGuard guard;
+            deauth = gDeauth;
+        }
+        return copy_out(rq, kernelBuf, &deauth, sizeof deauth, written);
+    }
+    case kBtCoexFlags: {
+        uint32_t v = 0;
+        {
+            const StateGuard guard;
+            v = gBtFlags;
+        }
+        return answer_value(rq, kernelBuf, v, written);
+    }
+    case kBtPower: {
+        uint32_t v = 0;
+        {
+            const StateGuard guard;
+            v = gBtPower;
+        }
+        return answer_value(rq, kernelBuf, v, written);
+    }
+    case kBtCoexProfileActive: {
+        uint32_t v = 0;
+        {
+            const StateGuard guard;
+            v = gBtCoexProfileActive;
+        }
+        return answer_value(rq, kernelBuf, v, written);
+    }
+    case kDisplayState: {
+        uint32_t v = 0;
+        {
+            const StateGuard guard;
+            v = gDisplayState;
+        }
+        return answer_value(rq, kernelBuf, v, written);
+    }
+    case kWowEnabled: {
+        bool en = false;
+        {
+            const StateGuard guard;
+            en = gWowEnabled;
+        }
+        return answer_value(rq, kernelBuf, en ? 1u : 0u, written);
+    }
     case kWowParameters:
         return get_wow_parameters(rq, kernelBuf, written);
     case kPowerDebugInfo:
@@ -951,47 +1159,74 @@ int answer(bool set, apple80211req &rq, bool kernelBuf = false, uint32_t *writte
         return get_lqm_summary(rq, kernelBuf, st, written);
     case kSupportedChannels:
     case kHwSupportedChannels: {
-        out.chans.version = 1;
+        const HeapBuf<channels_list> chans;
+        if (!chans.p)
+            return ENOMEM;
+        chans.p->version = 1;
         unsigned n = 0;
         for (const uint16_t f : kSupportedChannelFreqs) {
-            fill_channel(out.chans.list[n], f);
+            fill_channel(chans.p->list[n], f);
             const bool dfs = f >= 5250 && f <= 5730;
-            out.chans.list[n].flags |= dfs ? 0x100u : 0x80u;
+            chans.p->list[n].flags |= dfs ? 0x100u : 0x80u;
             n++;
         }
-        out.chans.count = n;
-        return copy_out(rq, kernelBuf, &out.chans, sizeof out.chans, written);
+        chans.p->count = n;
+        return copy_out(rq, kernelBuf, chans.p, sizeof *chans.p, written);
     }
     case kScanResult: {
+        const HeapBuf<swlan_bss> b;
+        const HeapBuf<scan_result> res;
+        if (!b.p || !res.p)
+            return ENOMEM;
         const int count = switch_wlan_bss_count();
-        if (gScanCursor >= static_cast<unsigned>(count) || switch_wlan_bss_get(static_cast<int>(gScanCursor), &b)) {
-            gScanCursor = 0;
-            return EIO;  // after the last record
+        unsigned idx = 0;
+        {
+            const StateGuard guard;
+            if (count <= 0 || gScanCursor >= static_cast<unsigned>(count)) {
+                gScanCursor = 0;
+                return EIO;  // after the last record
+            }
+            idx = gScanCursor++;
         }
-        gScanCursor++;
-        fill_result(out.res, b);
-        return copy_out(rq, kernelBuf, &out.res, sizeof out.res, written);
+        if (switch_wlan_bss_get(static_cast<int>(idx), b.p)) {
+            const StateGuard guard;
+            gScanCursor = 0;
+            return EIO;
+        }
+        fill_result(*res.p, *b.p);
+        return copy_out(rq, kernelBuf, res.p, sizeof *res.p, written);
     }
-    case kRssiBounds:
+    case kRssiBounds: {
         // {version, minimum, maximum, threshold} dBm (IO80211.framework 21H461 makes RSSI_MIN, RSSI_MAX, RSSI_THRESHOLD
         // of words 1-3). wifid reads it once, when it makes the Wi-Fi device, and auto-joins only networks above the
         // threshold: unanswered it is 0 and every network is "Below minimum RSSI threshold" (r3j, r3v, r4a).
-        w[0] = 1;
-        w[1] = static_cast<uint32_t>(-100);
-        w[2] = 0;
-        w[3] = static_cast<uint32_t>(-80);  // wifid's own bad-RSSI line (WiFiUsagePoorLinkSession badRssiThreshold)
-        return copy_out(rq, kernelBuf, w, 16, written);
-    case kCurrentNetwork:  // the access point the firmware joined, which need not be in the scan table
-        if (switch_wlan_current_bss(&b))
+        const uint32_t w[4] = {
+            1u,
+            static_cast<uint32_t>(-100),
+            0u,
+            static_cast<uint32_t>(-80),  // wifid's own bad-RSSI line (WiFiUsagePoorLinkSession badRssiThreshold)
+        };
+        return copy_out(rq, kernelBuf, w, sizeof w, written);
+    }
+    case kCurrentNetwork: {  // the access point the firmware joined, which need not be in the scan table
+        const HeapBuf<swlan_bss> b;
+        const HeapBuf<scan_result> res;
+        if (!b.p || !res.p)
+            return ENOMEM;
+        if (switch_wlan_current_bss(b.p))
             return ENOENT;
-        fill_result(out.res, b);
-        return copy_out(rq, kernelBuf, &out.res, sizeof out.res, written);
+        fill_result(*res.p, *b.p);
+        return copy_out(rq, kernelBuf, res.p, sizeof *res.p, written);
+    }
     case kPrivateMac: {
         private_mac_req pm = {};
         pm.version = 1;
-        pm.auto_enable = gPrivateMacAutoEnable;
-        pm.flags = gPrivateMacFlags;
-        pm.timeout = gPrivateMacTimeout;
+        {
+            const StateGuard guard;
+            pm.auto_enable = gPrivateMacAutoEnable;
+            pm.flags = gPrivateMacFlags;
+            pm.timeout = gPrivateMacTimeout;
+        }
         memcpy(pm.addr, st.mac, sizeof pm.addr);
         return copy_out(rq, kernelBuf, &pm, sizeof pm, written);
     }
@@ -1068,16 +1303,22 @@ void scan_done()
 // joined (r3j: completion, then the link up, held for good).
 void associated()
 {
-    if (++gConnectionId == 0)
-        gConnectionId = 1;
+    {
+        const StateGuard guard;
+        if (++gConnectionId == 0)
+            gConnectionId = 1;
+    }
     post_event(kEvSsidChanged, nullptr, 0);
     bssid_changed bssid = {};
     bssid.reason = kBssidChangeLinkUpJoin;
     post_event(kEvBssidChanged, &bssid, kJoinEventData ? sizeof bssid : 0);
     swlan_status st;
     switch_wlan_status_get(&st);
-    memcpy(gDeauth.bssid, st.bssid, sizeof gDeauth.bssid);
-    gDeauth.reason = 0;
+    {
+        const StateGuard guard;
+        memcpy(gDeauth.bssid, st.bssid, sizeof gDeauth.bssid);
+        gDeauth.reason = 0;
+    }
     post_link_event(true, 0);
 }
 
@@ -1088,28 +1329,38 @@ void roamed()
     post_event(kEvBssidChanged, &bssid, kJoinEventData ? sizeof bssid : 0);
     swlan_status st;
     switch_wlan_status_get(&st);
-    memcpy(gDeauth.bssid, st.bssid, sizeof gDeauth.bssid);
+    {
+        const StateGuard guard;
+        memcpy(gDeauth.bssid, st.bssid, sizeof gDeauth.bssid);
+    }
 }
 
 void connect_done(int result)
 {
+    int assocResult = kAssocFailed;
     switch (result) {
     case SWLAN_RES_OK:
-        gAssocResult = kAssocOk;
+        assocResult = kAssocOk;
         break;
     case SWLAN_RES_BAD_KEY:
-        gAssocResult = kAssocBadKey;
+        assocResult = kAssocBadKey;
         break;
     case SWLAN_RES_TIMEOUT:
-        gAssocResult = kAssocTimeout;
+        assocResult = kAssocTimeout;
         break;
     default:
-        gAssocResult = kAssocFailed;
+        assocResult = kAssocFailed;
         break;
+    }
+    bool keyed = false;
+    {
+        const StateGuard guard;
+        gAssocResult = assocResult;
+        keyed = gKeyed;
     }
     if (result == SWLAN_RES_OK) {
         set_link(true);  // en0 carries data from here: the keys are in
-        if (gKeyed) {
+        if (keyed) {
             swlan_supplicant_info info = {};
             switch_wlan_supplicant_info(&info);
             supplicant_event sup;
@@ -1128,17 +1379,25 @@ void connect_done(int result)
     switch_wlan_status_get(&st);
     memcpy(report.bss[0].bssid, st.bssid, sizeof st.bssid);
     report.bss[0].rssi = st.signal_dbm;
-    report.result = static_cast<uint32_t>(gAssocResult);
+    report.result = static_cast<uint32_t>(assocResult);
     report.result_valid = 1;
     post_event(kEvAssocDone, &report, kJoinEventData ? sizeof report : 0);
     // A join that failed after the association (the key handshake): the link up wifid was given goes down again.
-    if (result != SWLAN_RES_OK && gLinkAnnounced)
+    bool linkAnnounced = false;
+    if (result != SWLAN_RES_OK) {
+        const StateGuard guard;
+        linkAnnounced = gLinkAnnounced;
+    }
+    if (linkAnnounced)
         post_link_event(false, 0);
 }
 
 void link_lost(int reason)
 {
-    gDeauth.reason = static_cast<uint32_t>(reason);
+    {
+        const StateGuard guard;
+        gDeauth.reason = static_cast<uint32_t>(reason);
+    }
     set_link(false);
     post_link_event(false, reason);
     purge();

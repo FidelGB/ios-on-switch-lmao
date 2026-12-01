@@ -319,50 +319,81 @@ void rollbackLastEthPending(const EthBatchCtx &fill)
 
 unsigned switch_wlan_a3_radio_tx_eth_batch(swlan_tx_batch_next_fn next, void *context, unsigned max)
 {
-    if (!next || !max || !gInitialized)
+    if (!next || !max)
         return 0;
-    EthBatchCtx fill = {next, context, 0, 0, 0, 0};
-    int dmaError = 0;
-    const unsigned sent = switch_wlan_a3_dma_tx_direct_batch(fillEthBatchEnvelope, &fill, max, &dmaError);
-    if (sent < fill.filled)
-        rollbackLastEthPending(fill);
-    return sent;
+
+    struct Args {
+        swlan_tx_batch_next_fn next;
+        void *context;
+        unsigned max;
+        unsigned sent;
+    } args = {next, context, max, 0};
+
+    swlan_radio_run(
+        [](void *raw) {
+            auto *a = static_cast<Args *>(raw);
+            if (!gInitialized)
+                return;
+            EthBatchCtx fill = {a->next, a->context, 0, 0, 0, 0};
+            int dmaError = 0;
+            const unsigned sent = switch_wlan_a3_dma_tx_direct_batch(fillEthBatchEnvelope, &fill, a->max, &dmaError);
+            if (sent < fill.filled)
+                rollbackLastEthPending(fill);
+            a->sent = sent;
+        },
+        &args);
+    return args.sent;
 }
 
 int switch_wlan_a3_radio_tx_eth(swlan_tx_copy_fn copyPayload, void *context, size_t length)
 {
     if (!copyPayload || length < 14 || length + 26u > SWITCH_A3_MAX_FRAME)
         return -EMSGSIZE;
-    if (!gInitialized)
-        return -ENXIO;
 
-    struct SingleCtx {
-        swlan_tx_copy_fn copy;
-        void *ctx;
-        size_t len;
-        bool failed;
-    } single = {copyPayload, context, length, false};
+    struct Args {
+        swlan_tx_copy_fn copyPayload;
+        void *context;
+        size_t length;
+        int result;
+    } args = {copyPayload, context, length, -ENXIO};
 
-    const auto nextOne = [](void *raw, uint8_t *dst, size_t room) -> size_t {
-        auto *s = static_cast<SingleCtx *>(raw);
-        if (s->len > room)
-            return 0;
-        if (s->copy(s->ctx, dst, s->len) != s->len) {
-            s->failed = true;
-            return 0;
-        }
-        return s->len;
-    };
-    EthBatchCtx fill = {nextOne, &single, 0, 0, 0, 0};
-    int dmaError = 0;
-    const unsigned sent = switch_wlan_a3_dma_tx_direct_batch(fillEthBatchEnvelope, &fill, 1, &dmaError);
-    if (sent < fill.filled)
-        rollbackLastEthPending(fill);
-    if (sent)
-        return 0;
-    if (single.failed)
-        return -EIO;
-    return fill.error ? fill.error : (dmaError ? dmaError : -EAGAIN);
+    swlan_radio_run(
+        [](void *raw) {
+            auto *a = static_cast<Args *>(raw);
+            if (!gInitialized) {
+                a->result = -ENXIO;
+                return;
+            }
+            struct SingleCtx {
+                swlan_tx_copy_fn copy;
+                void *ctx;
+                size_t len;
+                bool failed;
+            } single = {a->copyPayload, a->context, a->length, false};
+            const auto nextOne = [](void *rawSingle, uint8_t *dst, size_t room) -> size_t {
+                auto *s = static_cast<SingleCtx *>(rawSingle);
+                if (s->len > room)
+                    return 0;
+                if (s->copy(s->ctx, dst, s->len) != s->len) {
+                    s->failed = true;
+                    return 0;
+                }
+                return s->len;
+            };
+            EthBatchCtx fill = {nextOne, &single, 0, 0, 0, 0};
+            int dmaError = 0;
+            const unsigned sent = switch_wlan_a3_dma_tx_direct_batch(fillEthBatchEnvelope, &fill, 1, &dmaError);
+            if (sent < fill.filled)
+                rollbackLastEthPending(fill);
+            if (sent)
+                a->result = 0;
+            else if (single.failed)
+                a->result = -EIO;
+            else
+                a->result = fill.error ? fill.error : (dmaError ? dmaError : -EAGAIN);
+        },
+        &args);
+    return args.result;
 }
 
 bool switch_wlan_a3_radio_tx_allowed(const uint8_t *envelope, size_t length)

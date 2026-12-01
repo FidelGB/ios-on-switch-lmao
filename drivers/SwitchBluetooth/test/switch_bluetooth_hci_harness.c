@@ -21,6 +21,11 @@ bool bt_hci_tx_empty(const switch_bt_tx_queue *q)
     return switch_bt_tx_queue_empty(q);
 }
 
+bool bt_hci_tx_can_push(const switch_bt_tx_queue *q, size_t bytes, uint32_t items)
+{
+    return switch_bt_tx_queue_can_push(q, bytes, items);
+}
+
 bool bt_hci_tx_push(switch_bt_tx_queue *q, const uint8_t *bytes, size_t length, bool is_cmd, uint16_t opcode)
 {
     return switch_bt_tx_queue_push(q, bytes, length, is_cmd, opcode);

@@ -22,7 +22,9 @@ using testing::Not;
 bool isTestOrExcluded(const std::filesystem::path &path)
 {
     static const std::set<std::string> kExcludedDrivers = {
-        "TegraGM20B", "TegraGM20BMetal", "NativeMetal", "SwitchWLAN", "SwitchBluetooth",
+        "TegraGM20B",
+        "TegraGM20BMetal",
+        "NativeMetal",
     };
     bool underDrivers = false;
     for (const auto &part : path) {
@@ -193,4 +195,52 @@ TEST(SwitchDriverInvariants, AsyncBusAndSc7CrossDriverContractsHold)
     ASSERT_NE(sensorsWake, std::string::npos);
     ASSERT_NE(thermalWake, std::string::npos);
     EXPECT_LT(sensorsWake, thermalWake);
+}
+
+TEST(SwitchDriverInvariants, SwitchBluetoothWave5ContractsHold)
+{
+    const std::string bt = stripComments(SourceText("../../drivers/SwitchBluetooth/SwitchBluetooth.cpp"));
+    EXPECT_THAT(bt, HasSubstr("SwitchBluetoothWorkSignal"));
+    EXPECT_THAT(bt, HasSubstr("TEGRA_GPIO_EDGE_BOTH"));
+    EXPECT_THAT(bt, HasSubstr("tegra_apbdma_generation("));
+    EXPECT_THAT(bt, HasSubstr("switch_dcache_invalidate_lines("));
+    EXPECT_THAT(bt, HasSubstr("THREAD_CALL_OPTIONS_ONCE"));
+    EXPECT_THAT(bt, Not(HasSubstr("IODelay(")));
+    EXPECT_THAT(bt, Not(HasSubstr("signalInterrupt(")));
+    EXPECT_THAT(Body(bt, "void SwitchBluetooth::stop(IOService *provider)"), HasSubstr("IOService::stop(provider);"));
+    EXPECT_THAT(Body(bt, "void SwitchBluetooth::free()"), HasSubstr("IOService::free();"));
+}
+
+TEST(SwitchDriverInvariants, SwitchWlanWave5ContractsHold)
+{
+    const std::string wlan = stripComments(SourceText("../../drivers/SwitchWLAN/SwitchWLAN.cpp"));
+    EXPECT_THAT(wlan, HasSubstr("THREAD_CALL_OPTIONS_ONCE"));
+    EXPECT_THAT(Body(wlan, "void SwitchWLAN::stop(IOService *provider)"), HasSubstr("IOService::stop(provider);"));
+    EXPECT_THAT(Body(wlan, "void SwitchWLAN::free()"), HasSubstr("IOService::free();"));
+    EXPECT_THAT(Body(wlan, "void SwitchWLAN::finishBootSuccess()"), Not(HasSubstr("switch_wlan_net_start(")));
+    EXPECT_THAT(Body(wlan, "void SwitchWLAN::serviceInterrupt(bool fromMsi)"), HasSubstr("SleepPhase::kParked"));
+
+    const std::string offloads = stripComments(SourceText("../../drivers/SwitchWLAN/SwitchWLANOffloads.cpp"));
+    const std::string resume = Body(offloads, "void SwitchWLAN::stepResumeFromWowPcie()");
+    const size_t inv = resume.find("chip_.invalidateWindow();");
+    const size_t en = resume.find("mb_.enableInterrupts();");
+    ASSERT_NE(inv, std::string::npos);
+    ASSERT_NE(en, std::string::npos);
+    EXPECT_LT(inv, en);
+    EXPECT_THAT(Body(offloads, "bool SwitchWLAN::systemSleep()"), HasSubstr("collect_keepalives("));
+
+    const std::string uc = stripComments(SourceText("../../drivers/SwitchWLAN/SwitchWLANUserClient.cpp"));
+    EXPECT_THAT(Body(uc, "void SwitchIO80211UserClient::stop(IOService *provider)"),
+                HasSubstr("IOUserClient::stop(provider);"));
+    EXPECT_THAT(Body(uc, "IOReturn SwitchIO80211UserClient::externalMethod("), HasSubstr("isInactive()"));
+
+    const std::string a80211 = stripComments(SourceText("../../drivers/SwitchWLAN/SwitchWLANApple80211.cpp"));
+    EXPECT_THAT(a80211, Not(HasSubstr("gScratch")));
+
+    const std::string awdl = stripComments(SourceText("../../drivers/SwitchWLAN/SwitchWLANAwdl.cpp"));
+    EXPECT_THAT(awdl, HasSubstr("THREAD_CALL_OPTIONS_ONCE"));
+    EXPECT_THAT(Body(awdl, "bool hostDeliverLoan("), Not(HasSubstr("ifnet_input(")));
+
+    const std::string addrMon = stripComments(SourceText("../../drivers/SwitchWLAN/SwitchWLANAddrMonitor.c"));
+    EXPECT_THAT(addrMon, Not(HasSubstr("printf(")));
 }

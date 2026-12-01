@@ -49,6 +49,16 @@ std::vector<swlan_tcp_keepalive> gTcpTimeoutCalls;
 int gTcpTimeoutReturn;
 bool gDeferEn0Rx;
 unsigned gEn0RxSignals;
+bool gInDrainRx;
+bool gRxSignalPending;
+bool gDeferEn0Events;
+unsigned gEn0EventSignals;
+bool gInDrainEvents;
+bool gEventSignalPending;
+bool gDeferEn0TxStart;
+unsigned gEn0TxStartSignals;
+bool gInDrainTxStart;
+bool gTxStartSignalPending;
 
 std::vector<uint8_t> frame(uint32_t serial, size_t length)
 {
@@ -126,6 +136,16 @@ void reset()
     gTcpTimeoutReturn = 0;
     gDeferEn0Rx = false;
     gEn0RxSignals = 0;
+    gInDrainRx = false;
+    gRxSignalPending = false;
+    gDeferEn0Events = false;
+    gEn0EventSignals = 0;
+    gInDrainEvents = false;
+    gEventSignalPending = false;
+    gDeferEn0TxStart = false;
+    gEn0TxStartSignals = 0;
+    gInDrainTxStart = false;
+    gTxStartSignalPending = false;
     gInterface.attached = true;
     gInterface.outputHalted = true;
     gInterface.flushes = 0;
@@ -262,6 +282,12 @@ void switch_wlan_host_ipv6(const uint8_t (*ips)[16], unsigned count)
 }
 }
 
+IOWorkLoop *swlan::net::ensure_net_loop()
+{
+    static IOWorkLoop loop;
+    return &loop;
+}
+
 bool swlan::net::publish(IOService *, IOWorkLoop *, const uint8_t[6])
 {
     attached(&gController, &gInterface);
@@ -291,15 +317,52 @@ void swlan::net::mac_changed(const uint8_t mac[6])
 
 bool swlan::net::signal_en0_events()
 {
-    return false;
+    ++gEn0EventSignals;
+    if (gDeferEn0Events)
+        return true;
+    gEventSignalPending = true;
+    if (gInDrainEvents)
+        return true;
+    gInDrainEvents = true;
+    while (gEventSignalPending) {
+        gEventSignalPending = false;
+        swlan::net::drain_en0_events();
+    }
+    gInDrainEvents = false;
+    return true;
 }
 
 bool swlan::net::signal_en0_rx()
 {
-    if (!gDeferEn0Rx)
-        return false;
     ++gEn0RxSignals;
+    if (gDeferEn0Rx)
+        return true;
+    gRxSignalPending = true;
+    if (gInDrainRx)
+        return true;
+    gInDrainRx = true;
+    while (gRxSignalPending) {
+        gRxSignalPending = false;
+        swlan::net::drain_en0_rx();
+    }
+    gInDrainRx = false;
     return true;
+}
+
+void swlan::net::signal_en0_tx_start()
+{
+    ++gEn0TxStartSignals;
+    if (gDeferEn0TxStart)
+        return;
+    gTxStartSignalPending = true;
+    if (gInDrainTxStart)
+        return;
+    gInDrainTxStart = true;
+    while (gTxStartSignalPending) {
+        gTxStartSignalPending = false;
+        swlan::net::drain_en0_tx_start();
+    }
+    gInDrainTxStart = false;
 }
 
 void swlan::net::signal_addr_sync()
@@ -765,8 +828,11 @@ TEST_F(NetTest, CollectTcpKeepalivesAndNotifyTimeoutForwardWhenAttached)
     EXPECT_EQ(gTcpTimeoutCalls[0].dst_port, 5223u);
 
     gTcpTimeoutReturn = EINVAL;
-    EXPECT_EQ(swlan::net::notify_tcp_keepalive_timeout(tcp1), EINVAL);
+    gLog.clear();
+    EXPECT_EQ(swlan::net::notify_tcp_keepalive_timeout(tcp1), 0);
     EXPECT_EQ(gTcpTimeoutCalls.size(), 2u);
+    ASSERT_EQ(gLog.size(), 1u);
+    EXPECT_NE(gLog[0].find("tcpka timeout notify failed"), std::string::npos);
 
     gInterface.attached = false;
     tcpCount = 7u;
@@ -890,4 +956,88 @@ TEST_F(NetTest, DeferredRxRingCapsBackpressureAndYieldsPerBatch)
     gInterface.delivered.clear();
     EXPECT_EQ(released.size(), kCap);
     EXPECT_EQ(gMbufLive, 0u);
+}
+
+TEST_F(NetTest, TxReadyDefersIfnetStartToNetLoop)
+{
+    gDeferEn0TxStart = true;
+    const unsigned startsBefore = gInterface.ifp.starts;
+    gEvents->tx_ready();
+    EXPECT_EQ(gEn0TxStartSignals, 1u);
+    EXPECT_EQ(gInterface.ifp.starts, startsBefore);
+
+    swlan::net::drain_en0_tx_start();
+    EXPECT_EQ(gInterface.ifp.starts, startsBefore + 1u);
+}
+
+TEST_F(NetTest, TcpKeepaliveTimeoutDefersToNetLoopAndBoundsQueue)
+{
+    gDeferEn0Events = true;
+    swlan_tcp_keepalive ka = {};
+    ka.src_port = 50000u;
+    ka.dst_port = 443u;
+
+    for (uint16_t i = 0; i < 16u; ++i) {
+        ka.seq = 1000u + i;
+        EXPECT_EQ(swlan::net::notify_tcp_keepalive_timeout(ka), 0);
+    }
+    EXPECT_EQ(swlan::net::notify_tcp_keepalive_timeout(ka), ENOBUFS);
+    EXPECT_TRUE(gTcpTimeoutCalls.empty());
+    EXPECT_EQ(gEn0EventSignals, 16u);
+    EXPECT_EQ(gLocksHeld, 0);
+
+    swlan::net::drain_en0_events();
+    ASSERT_EQ(gTcpTimeoutCalls.size(), 16u);
+    for (uint16_t i = 0; i < 16u; ++i)
+        EXPECT_EQ(gTcpTimeoutCalls[i].seq, 1000u + i);
+    EXPECT_EQ(gLocksHeld, 0);
+}
+
+TEST_F(NetTest, RatesAndLqmDeferLinkReportToNetLoop)
+{
+    gDeferEn0Events = true;
+    gController.reports.clear();
+    switch_wlan_net_rates(130000000ULL, 433300000ULL, 433300000ULL, 433300000ULL);
+    switch_wlan_net_lqm(-55);
+    EXPECT_TRUE(gController.reports.empty());
+    EXPECT_GE(gEn0EventSignals, 1u);
+
+    swlan::net::drain_en0_events();
+    EXPECT_FALSE(gController.reports.empty());
+}
+
+TEST_F(NetTest, OutputBoundsBatchesPerCallAndReschedulesTxStart)
+{
+    constexpr uint32_t kFrames = 320;
+    for (uint32_t i = 0; i < kFrames; ++i)
+        gInterface.output.push_back(packet(frame(i, 128)));
+    gFree = 1024;
+    gDeferEn0TxStart = true;
+
+    const IOReturn first = swlan::net::output(&gInterface);
+    EXPECT_EQ(first, kIOReturnSuccess);
+    EXPECT_EQ(gSent.size(), 256u);
+    EXPECT_EQ(gEn0TxStartSignals, 1u);
+
+    const IOReturn second = swlan::net::output(&gInterface);
+    EXPECT_EQ(second, kIOReturnNoFrames);
+    ASSERT_EQ(gSent.size(), kFrames);
+    for (uint32_t i = 0; i < kFrames; ++i)
+        ASSERT_EQ(gSent[i], frame(i, 128)) << "frame " << i;
+    EXPECT_EQ(gMbufLive, 0u);
+}
+
+TEST_F(NetTest, MulticastNullGroupsWithZeroCountClearsSafely)
+{
+    const uint8_t groups[1][6] = {{0x01, 0x00, 0x5e, 0, 0, 0xfb}};
+    swlan::net::multicast(groups, 1, false);
+    ASSERT_EQ(gGroups.size(), 1u);
+
+    swlan::net::multicast(nullptr, 0, false);
+    EXPECT_TRUE(gGroups.empty());
+    EXPECT_FALSE(gAll);
+
+    swlan::net::multicast(nullptr, 4, false);
+    EXPECT_TRUE(gGroups.empty());
+    EXPECT_FALSE(gAll);
 }

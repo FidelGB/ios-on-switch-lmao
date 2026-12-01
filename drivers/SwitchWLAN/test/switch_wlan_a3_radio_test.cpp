@@ -25,6 +25,7 @@ struct Firmware {
     int failure = 0, bind_failure = 0, receive_failure = 0, stop_failure = 0, dma_refusals = 0;
     int dma_direct_fail_after_fill = 0;
     unsigned dma_batch_calls = 0, dma_batch_limit = 0;
+    unsigned radio_lock_depth = 0, radio_run_calls = 0;
     int transport_idle = 1, schedule_busy = 0, schedule_failure = 0, clock_failure = 0;
     uint32_t bound_generation = 0;
     uint64_t delay_ns = 100000, tsf_offset = 1000000;
@@ -2160,7 +2161,10 @@ TEST_F(SwitchA3Radio, BatchEthTxStopsAtCreditsWithoutOverDequeueAndWakesOnReady)
 
     switch_firmware.dma_direct_fail_after_fill = 1;
     q.calls = 0;
+    const unsigned radioRunsBefore = switch_firmware.radio_run_calls;
     EXPECT_EQ(switch_wlan_a3_radio_tx_eth_batch(nextFn, &q, 32), 0u);
+    EXPECT_EQ(switch_firmware.radio_run_calls, radioRunsBefore + 1u);
+    EXPECT_EQ(switch_firmware.radio_lock_depth, 0u);
     EXPECT_EQ(q.calls, 1u);
     EXPECT_EQ(switch_state().tx_credits, 13u);
 
@@ -2318,11 +2322,21 @@ int switch_wlan_a3_dma_tx(const uint8_t *packet, size_t length)
     return 0;
 }
 
+extern "C" void swlan_radio_run(swlan_radio_work_fn fn, void *ctx)
+{
+    ++switch_firmware.radio_run_calls;
+    ++switch_firmware.radio_lock_depth;
+    if (fn)
+        fn(ctx);
+    --switch_firmware.radio_lock_depth;
+}
+
 unsigned switch_wlan_a3_dma_tx_direct_batch(size_t (*fill)(void *ctx, uint8_t *dst, size_t room), void *ctx,
                                             unsigned max, int *lastError)
 {
     EXPECT_FALSE(switch_test_core_lock);
     EXPECT_EQ(switch_test_adapter_locks, 0u);
+    EXPECT_GT(switch_firmware.radio_lock_depth, 0u);
     ++switch_firmware.dma_batch_calls;
     if (switch_firmware.during_dma)
         switch_firmware.during_dma();

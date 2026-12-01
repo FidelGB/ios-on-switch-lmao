@@ -40,6 +40,7 @@ public:
                                UInt32 type, OSDictionary *properties, IOUserClient **handler);
 
     IOReturn clientClose() APPLE_KEXT_OVERRIDE;
+    void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
     void free() APPLE_KEXT_OVERRIDE;
     IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *arguments, IOExternalMethodDispatch *dispatch,
@@ -50,12 +51,13 @@ private:
 
     static IOReturn attachGated(OSObject *owner, void *a0, void *, void *, void *);
     static IOReturn detachGated(OSObject *owner, void *a0, void *, void *, void *);
-    static IOReturn ensureRingGated(OSObject *owner, void *a0, void *a1, void *a2, void *);
-    static IOReturn startMonitorGated(OSObject *owner, void *a0, void *, void *, void *);
+    static IOReturn ensureRingGated(OSObject *owner, void *a0, void *a1, void *, void *);
+    static IOReturn startMonitorGated(OSObject *owner, void *a0, void *a1, void *, void *);
     static IOReturn stopMonitorGated(OSObject *owner, void *a0, void *, void *, void *);
     static IOReturn armAsyncGated(OSObject *owner, void *a0, void *a1, void *, void *);
 
-    IOReturn ensureRingLocked();
+    IOReturn allocatePendingRings(class IOBufferMemoryDescriptor *&ring, class IOBufferMemoryDescriptor *&state) const;
+    IOReturn installRingsLocked(class IOBufferMemoryDescriptor *&ring, class IOBufferMemoryDescriptor *&state);
     void stopLocked();
     void deliverLocked(uint32_t event, const char *ifname, const void *payload, uint32_t len);
     IOReturn passthrough(IOExternalMethodArguments *arguments);

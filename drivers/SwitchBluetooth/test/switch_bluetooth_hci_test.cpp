@@ -44,6 +44,38 @@ TEST(SwitchBluetoothHciTxQueue, WrapsAndReturnsBackpressureWhenFull)
     EXPECT_TRUE(bt_hci_tx_empty(&q));
 }
 
+TEST(SwitchBluetoothHciTxQueue, CanPushChecksBytesAndItemsBeforeMutation)
+{
+    uint8_t storage[64] = {};
+    switch_bt_tx_queue q = {};
+    bt_hci_tx_init(&q, storage, sizeof(storage));
+
+    EXPECT_TRUE(bt_hci_tx_can_push(&q, 64, 1));
+    EXPECT_FALSE(bt_hci_tx_can_push(&q, 65, 1));
+    EXPECT_TRUE(bt_hci_tx_can_push(&q, 64, SWITCH_BT_TX_ITEMS));
+    EXPECT_FALSE(bt_hci_tx_can_push(&q, 64, SWITCH_BT_TX_ITEMS + 1u));
+
+    uint8_t chunk[20];
+    std::memset(chunk, 0x55, sizeof(chunk));
+    ASSERT_TRUE(bt_hci_tx_push(&q, chunk, sizeof(chunk), false, 0));
+    EXPECT_TRUE(bt_hci_tx_can_push(&q, 44, 2));
+    EXPECT_FALSE(bt_hci_tx_can_push(&q, 45, 2));
+
+    bt_hci_tx_pop(&q);
+    EXPECT_TRUE(bt_hci_tx_can_push(&q, 64, 4));
+
+    uint8_t bigStorage[512] = {};
+    switch_bt_tx_queue bigQ = {};
+    bt_hci_tx_init(&bigQ, bigStorage, sizeof(bigStorage));
+    for (uint32_t i = 0; i < SWITCH_BT_TX_ITEMS; ++i) {
+        const uint8_t byte = static_cast<uint8_t>(i);
+        ASSERT_TRUE(bt_hci_tx_can_push(&bigQ, 1, 1));
+        ASSERT_TRUE(bt_hci_tx_push(&bigQ, &byte, 1, false, 0));
+    }
+    EXPECT_FALSE(bt_hci_tx_can_push(&bigQ, 1, 1));
+    EXPECT_FALSE(bt_hci_tx_push(&bigQ, chunk, 1, false, 0));
+}
+
 TEST(SwitchBluetoothHciSeq, ApcfCompletesAsynchronouslyAndCachesProgram)
 {
     switch_le_filter f = {};
@@ -56,6 +88,8 @@ TEST(SwitchBluetoothHciSeq, ApcfCompletesAsynchronouslyAndCachesProgram)
     ASSERT_TRUE(bt_hci_seq_start_apcf(&seq, &f, SWITCH_LE_OP_META, SWITCH_LE_META_RULE_ADD, &imm));
     EXPECT_FALSE(imm.send_answer);
     EXPECT_TRUE(bt_hci_seq_has_work(&seq));
+    switch_bt_hci_done overlap = {};
+    EXPECT_FALSE(bt_hci_seq_start_apcf(&seq, &f, SWITCH_LE_OP_META, SWITCH_LE_META_RULE_ADD, &overlap));
 
     unsigned steps = 0;
     switch_bt_hci_done done = {};

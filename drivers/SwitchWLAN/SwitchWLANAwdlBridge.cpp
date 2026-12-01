@@ -19,7 +19,7 @@ struct A3ControlCtx {
 struct AwdlOpenCtx {
     swlan_awdl_open_done_fn done;
     void *ctx;
-    swlan_awdl_caps *caps;
+    swlan_awdl_caps caps;
 };
 
 struct AwdlVarCtx {
@@ -159,29 +159,43 @@ void SwitchWLAN::a3ControlAsync(const void *request, size_t length, size_t reply
 int SwitchWLAN::awdlQuery(const swlan_awdl_caps **caps)
 {
     static swlan_awdl_caps c;
-    memset(&c, 0, sizeof c);
-    c.abi_version = SWLAN_AWDL_ABI_VERSION;
-    if (switch_wlan_a3_radio_caps(&c)) {
-        if (caps)
-            *caps = &c;
-        return 0;
-    }
-    if (!__atomic_load_n(&capRead_, __ATOMIC_ACQUIRE))
-        return -EAGAIN;
-    if (!capAwdl_)
-        return -ENODEV;
-    if (!__atomic_load_n(&gSwitchWlanAwdlProbe.done, __ATOMIC_ACQUIRE))
-        return -EAGAIN;
-    if (!mb_.awdlAvailable())
-        return -ENOSPC;
-    memset(&c, 0, sizeof(c));
-    c.abi_version = SWLAN_AWDL_ABI_VERSION;
-    c.has_native_awdl = 1;
-    memcpy(c.self_mac, permMac_, 6);
-    c.probe = &gSwitchWlanAwdlProbe;
+    int result = 0;
+    const swlan_awdl_caps *out = nullptr;
+    locked([&] {
+        swlan_awdl_caps snap = {};
+        snap.abi_version = SWLAN_AWDL_ABI_VERSION;
+        if (switch_wlan_a3_radio_caps(&snap)) {
+            c = snap;
+            out = &c;
+            result = 0;
+            return;
+        }
+        if (!__atomic_load_n(&capRead_, __ATOMIC_ACQUIRE)) {
+            result = -EAGAIN;
+            return;
+        }
+        if (!capAwdl_) {
+            result = -ENODEV;
+            return;
+        }
+        if (!__atomic_load_n(&gSwitchWlanAwdlProbe.done, __ATOMIC_ACQUIRE)) {
+            result = -EAGAIN;
+            return;
+        }
+        if (!mb_.awdlAvailable()) {
+            result = -ENOSPC;
+            return;
+        }
+        snap.has_native_awdl = 1;
+        memcpy(snap.self_mac, permMac_, 6);
+        snap.probe = &gSwitchWlanAwdlProbe;
+        c = snap;
+        out = &c;
+        result = 0;
+    });
     if (caps)
-        *caps = &c;
-    return 0;
+        *caps = out;
+    return result;
 }
 
 void SwitchWLAN::setAwdlActive(bool active)
@@ -203,7 +217,7 @@ void SwitchWLAN::setAwdlActive(bool active)
 
 void SwitchWLAN::awdlOpenAsync(swlan_awdl_open_done_fn done, void *ctx)
 {
-    static swlan_awdl_caps c;
+    swlan_awdl_caps immediateCapsStorage = {};
     int immediateErr = 0;
     const swlan_awdl_caps *immediateCaps = nullptr;
     bool deferred = false;
@@ -214,9 +228,13 @@ void SwitchWLAN::awdlOpenAsync(swlan_awdl_open_done_fn done, void *ctx)
             immediateErr = -ENXIO;
             return;
         }
-        memset(&c, 0, sizeof(c));
-        c.abi_version = SWLAN_AWDL_ABI_VERSION;
-        if (switch_wlan_a3_radio_caps(&c)) {
+        if (sleepPhase_ != SleepPhase::kAwake) {
+            immediateErr = -EBUSY;
+            return;
+        }
+        swlan_awdl_caps snap = {};
+        snap.abi_version = SWLAN_AWDL_ABI_VERSION;
+        if (switch_wlan_a3_radio_caps(&snap)) {
             if (!recovery_.canSubmit(up_, gone_, halted_)) {
                 immediateErr = -EBUSY;
                 return;
@@ -225,7 +243,8 @@ void SwitchWLAN::awdlOpenAsync(swlan_awdl_open_done_fn done, void *ctx)
             static const uint8_t kMarkerDa[6] = SWITCH_A3_TX_MARKER_BYTES;
             if (mb_.awdlAvailable())
                 (void)mb_.awdlOpenMarkerFlow(0, kMarkerDa, permMac_);
-            immediateCaps = &c;
+            immediateCapsStorage = snap;
+            immediateCaps = &immediateCapsStorage;
             return;
         }
         if (!capAwdl_) {
@@ -238,11 +257,12 @@ void SwitchWLAN::awdlOpenAsync(swlan_awdl_open_done_fn done, void *ctx)
             immediateErr = -ENOSPC;
             return;
         }
-        c.has_native_awdl = 1;
-        memcpy(c.self_mac, permMac_, 6);
-        c.probe = gSwitchWlanAwdlProbe.done ? &gSwitchWlanAwdlProbe : nullptr;
+        snap.has_native_awdl = 1;
+        memcpy(snap.self_mac, permMac_, 6);
+        snap.probe = gSwitchWlanAwdlProbe.done ? &gSwitchWlanAwdlProbe : nullptr;
         if (awdlOpen_) {
-            immediateCaps = &c;
+            immediateCapsStorage = snap;
+            immediateCaps = &immediateCapsStorage;
             return;
         }
         if (!recovery_.canSubmit(up_, gone_, halted_)) {
@@ -256,7 +276,7 @@ void SwitchWLAN::awdlOpenAsync(swlan_awdl_open_done_fn done, void *ctx)
         }
         wrap->done = done;
         wrap->ctx = ctx;
-        wrap->caps = &c;
+        wrap->caps = snap;
         awdlOpen_ = true;
         deferred = true;
         setEventMaskAsync(
@@ -265,7 +285,7 @@ void SwitchWLAN::awdlOpenAsync(swlan_awdl_open_done_fn done, void *ctx)
                 auto *o = static_cast<AwdlOpenCtx *>(arg);
                 const auto cb = o->done;
                 void *userCtx = o->ctx;
-                swlan_awdl_caps *capsPtr = o->caps;
+                const swlan_awdl_caps capsCopy = o->caps;
                 IOFreeData(o, sizeof(*o));
                 if (!ok) {
                     IOLog("SwitchWLAN: AWDL: not opened: the AWDL events were refused: %s\n", s->why_);
@@ -278,7 +298,7 @@ void SwitchWLAN::awdlOpenAsync(swlan_awdl_open_done_fn done, void *ctx)
                 IOLog("SwitchWLAN: AWDL: firmware AWDL opened (AWDL events on, %u AWDL flow rings)\n",
                       s->mb_.awdlRingCount());
                 if (cb)
-                    cb(0, capsPtr, userCtx);
+                    cb(0, &capsCopy, userCtx);
             },
             wrap);
     });
@@ -351,7 +371,7 @@ void SwitchWLAN::awdlVarAsync(bool set, uint8_t ifidx, const char *name, const v
                         err = SWLAN_FWERR(fw);
                     } else {
                         static unsigned said;
-                        if (said++ < 8)
+                        if (__atomic_fetch_add(&said, 1u, __ATOMIC_RELAXED) < 8u)
                             IOLog("SwitchWLAN: AWDL: %s %s (ifidx %u): %s\n", c->set ? "set" : "get", c->name, c->ifidx,
                                   s->why_);
                         err = -EIO;
@@ -369,7 +389,8 @@ int SwitchWLAN::awdlTransmit(const uint8_t *eth, size_t length)
 {
     int r = -1;
     locked([&] {
-        if (recovery_.canSubmit(up_, gone_, halted_) && awdlOpen_ && awdlIfidx_ >= 0)
+        if (sleepPhase_ == SleepPhase::kAwake && recovery_.canSubmit(up_, gone_, halted_) && awdlOpen_ &&
+            awdlIfidx_ >= 0)
             r = mb_.awdlSend(static_cast<uint8_t>(awdlIfidx_), eth, length);
     });
     return r < 0 ? -1 : 0;
@@ -380,7 +401,7 @@ int SwitchWLAN::awdlRawTransmit(const uint8_t *frame, size_t length)
     int result = -ENXIO;
     locked([&] {
         swlan_awdl_state state = {};
-        if (!recovery_.canSubmit(up_, gone_, halted_) || !powerOn_ || !awdlOpen_ ||
+        if (sleepPhase_ != SleepPhase::kAwake || !recovery_.canSubmit(up_, gone_, halted_) || !powerOn_ || !awdlOpen_ ||
             switch_wlan_a3_radio_state(&state) || !state.ready)
             return;
         switch_a3_tx_header header = {};
@@ -401,7 +422,7 @@ unsigned SwitchWLAN::awdlDirectTransmitBatch(size_t (*fill)(void *ctx, uint8_t *
     unsigned sent = 0;
     int error = -ENXIO;
     locked([&] {
-        if (!recovery_.canSubmit(up_, gone_, halted_) || !powerOn_ || !awdlOpen_)
+        if (sleepPhase_ != SleepPhase::kAwake || !recovery_.canSubmit(up_, gone_, halted_) || !powerOn_ || !awdlOpen_)
             return;
         error = 0;
         sent = mb_.awdlPostDirectBatch(0, kMarkerDa, permMac_, fill, ctx, max, &error);
@@ -453,18 +474,20 @@ void SwitchWLAN::awdlNotify(const swlan_awdl_event *event)
 void SwitchWLAN::awdlCallbacks(swlan_fw_event_fn events, void *eventsContext, swlan_eth_rx_fn rx, void *rxContext,
                                swlan_evt_fn loss, void *lossContext)
 {
-    if (events) {
-        __atomic_store_n(&awdlEventCtx_, eventsContext, __ATOMIC_RELEASE);
-        __atomic_store_n(&awdlEventFn_, events, __ATOMIC_RELEASE);
-    }
-    if (rx) {
-        __atomic_store_n(&awdlRxCtx_, rxContext, __ATOMIC_RELEASE);
-        __atomic_store_n(&awdlRxFn_, rx, __ATOMIC_RELEASE);
-    }
-    if (loss) {
-        __atomic_store_n(&awdlLossCtx_, lossContext, __ATOMIC_RELEASE);
-        __atomic_store_n(&awdlLossFn_, loss, __ATOMIC_RELEASE);
-    }
+    locked([&] {
+        if (events) {
+            awdlEventCtx_ = eventsContext;
+            awdlEventFn_ = events;
+        }
+        if (rx) {
+            awdlRxCtx_ = rxContext;
+            awdlRxFn_ = rx;
+        }
+        if (loss) {
+            awdlLossCtx_ = lossContext;
+            awdlLossFn_ = loss;
+        }
+    });
 }
 
 void switch_wlan_a3_schedule_work(void)

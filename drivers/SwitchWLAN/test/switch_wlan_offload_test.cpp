@@ -1119,3 +1119,12 @@ TEST(SwitchWLANOffload, TcpkaConnEnableAndWakeCauseWireLayouts)
     EXPECT_FALSE(swlan_tcpka_wake_cause_decode(rawCause, sizeof(rawCause), nullptr, &cause));
     EXPECT_FALSE(swlan_tcpka_wake_cause_decode(rawCause, sizeof(rawCause), &sessId, nullptr));
 }
+
+TEST(SwitchWLANOffload, SleepKeepaliveStackSnapshotBoundsStayCompact)
+{
+    static_assert(SWLAN_MKEEP_ALIVE_OFFLOAD_COUNT * sizeof(swlan_keepalive_frame) +
+                          SWLAN_TCPKA_MAX_SESSIONS * sizeof(swlan_tcp_keepalive) <=
+                      1024u,
+                  "sleep keepalive stack buffers must stay small for lock-free snapshot collection");
+    EXPECT_LE(SWLAN_MKEEP_ALIVE_OFFLOAD_COUNT, SWLAN_KEEPALIVE_MAX_FRAMES);
+}

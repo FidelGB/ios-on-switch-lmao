@@ -4,6 +4,7 @@
 // physical address; every register access of the driver's Mmio goes to the harness's counter (SWLAN_MMIO_TRACE).
 #ifndef SWITCH_TEST_SWITCH_WLAN_MSGBUF_STUBS_H
 #define SWITCH_TEST_SWITCH_WLAN_MSGBUF_STUBS_H
+#define SWITCH_WLAN_MSGBUF_HOST_TEST 1
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
@@ -96,6 +97,11 @@ inline void *IOMallocZeroData(size_t n)
 }
 
 inline void IOFree(void *p, size_t)
+{
+    free(p);
+}
+
+inline void IOFreeData(void *p, size_t)
 {
     free(p);
 }

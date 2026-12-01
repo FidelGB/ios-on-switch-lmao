@@ -3,6 +3,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -947,4 +948,57 @@ TEST_F(Apple80211PrivateMacTest, VerifiedSetSelectorsValidatePayloadSizesAndIouc
     EXPECT_STREQ(drvVer, "SwitchWLAN 1");
     EXPECT_EQ(swlan::net::apple80211_iouc(true, swlan::a80211::kBtCoexProfile, &val, &btProf, &outLen, sizeof btProf),
               0);
+}
+
+TEST_F(Apple80211PrivateMacTest, ConcurrentRequestsNeverCorruptPerCallBuffersOrHoldLockAcrossCopy)
+{
+    gApple80211CopyLockViolations.store(0u, std::memory_order_relaxed);
+    std::atomic<unsigned> failures{0};
+    constexpr unsigned kThreads = 4;
+    constexpr unsigned kIters = 200;
+
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (unsigned t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t] {
+            auto chans = std::make_unique<swlan::a80211::channels_list>();
+            auto chInfo = std::make_unique<swlan::a80211::channels_info_data>();
+            auto wowOut = std::make_unique<swlan::a80211::wow_parameter_data>();
+            for (unsigned i = 0; i < kIters; ++i) {
+                memset(chans.get(), 0x5A, sizeof *chans);
+                auto chRq = makeReq(swlan::a80211::kSupportedChannels, chans.get(), sizeof *chans);
+                if (swlan::net::apple80211(false, &chRq) != 0 || chans->version != 1u || chans->count != 36u)
+                    failures.fetch_add(1u, std::memory_order_relaxed);
+
+                char drvVer[256] = {};
+                auto verRq = makeReq(swlan::a80211::kDriverVersion, drvVer, sizeof drvVer);
+                if (swlan::net::apple80211(false, &verRq) != 0 || strcmp(drvVer, "SwitchWLAN 1") != 0)
+                    failures.fetch_add(1u, std::memory_order_relaxed);
+
+                auto dispSet = makeReq(swlan::a80211::kDisplayState, nullptr, 0);
+                dispSet.req_val = static_cast<int32_t>((t + i) & 1u);
+                if (swlan::net::apple80211(true, &dispSet) != 0)
+                    failures.fetch_add(1u, std::memory_order_relaxed);
+
+                auto dispGet = makeReq(swlan::a80211::kDisplayState, nullptr, 0);
+                if (swlan::net::apple80211(false, &dispGet) != 0 || (dispGet.req_val != 0 && dispGet.req_val != 1))
+                    failures.fetch_add(1u, std::memory_order_relaxed);
+
+                memset(chInfo.get(), 0xA5, sizeof *chInfo);
+                auto ciRq = makeReq(swlan::a80211::kChannelsInfo, chInfo.get(), sizeof *chInfo);
+                if (swlan::net::apple80211(false, &ciRq) != 0 || chInfo->version != 1u || chInfo->count != 36u)
+                    failures.fetch_add(1u, std::memory_order_relaxed);
+
+                memset(wowOut.get(), 0xCC, sizeof *wowOut);
+                auto wowRq = makeReq(swlan::a80211::kWowParameters, wowOut.get(), sizeof *wowOut);
+                if (swlan::net::apple80211(false, &wowRq) != 0 || wowOut->version != 1u)
+                    failures.fetch_add(1u, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (auto &th : workers)
+        th.join();
+
+    EXPECT_EQ(failures.load(), 0u);
+    EXPECT_EQ(gApple80211CopyLockViolations.load(), 0u);
 }

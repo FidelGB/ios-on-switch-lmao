@@ -4,6 +4,7 @@
 // times each frame was copied. The family's interface is the test's model of IOEthernetInterface's queues.
 #ifndef SWITCH_TEST_SWITCH_WLAN_NET_STUBS_H
 #define SWITCH_TEST_SWITCH_WLAN_NET_STUBS_H
+#define SWITCH_WLAN_NET_HOST_TEST 1
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
@@ -55,6 +56,11 @@ inline IOLock *IOLockAlloc()
     return new IOLock;
 }
 
+inline void IOLockFree(IOLock *l)
+{
+    delete l;
+}
+
 inline void IOLockLock(IOLock *l)
 {
     ++l->held;
@@ -78,7 +84,8 @@ inline void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns)
 }
 
 class IOService;
-class IOWorkLoop;
+
+class IOWorkLoop {};
 
 // ---- mbufs: a packet is a chain of buffers of kMbufRoom bytes, linked to the next packet by nextpkt ------------------
 struct mbuf {

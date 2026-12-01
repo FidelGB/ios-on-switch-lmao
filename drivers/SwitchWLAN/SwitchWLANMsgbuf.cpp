@@ -192,6 +192,7 @@ bool Msgbuf::allocateArea(char *why, size_t whyLength)
     constexpr size_t kSlots = kAreaLarge.txBuffers;
     txSlots_ = IOMallocZeroData(kSlots * (2 * sizeof(uint16_t) + 1));
     if (!txSlots_) {
+        detach();
         snprintf(why, whyLength, "no memory for the transmit ids");
         return false;
     }
@@ -201,6 +202,7 @@ bool Msgbuf::allocateArea(char *why, size_t whyLength)
     constexpr size_t kRxSlots = kAreaLarge.rxBuffers;
     rxSlots_ = IOMallocZeroData(kRxSlots * (2 * sizeof(uint16_t) + 1));
     if (!rxSlots_) {
+        detach();
         snprintf(why, whyLength, "no memory for the receive ids");
         return false;
     }
@@ -208,6 +210,52 @@ bool Msgbuf::allocateArea(char *why, size_t whyLength)
     rxLoanBytes_ = rxFree_ + kRxSlots;
     rxInStack_ = reinterpret_cast<uint8_t *>(rxLoanBytes_ + kRxSlots);
     return true;
+}
+
+void Msgbuf::detach()
+{
+    reclaimReturnedRx();
+    if (txSlots_) {
+        constexpr size_t kSlots = kAreaLarge.txBuffers;
+        IOFreeData(txSlots_, kSlots * (2 * sizeof(uint16_t) + 1));
+        txSlots_ = nullptr;
+        txFree_ = nullptr;
+        txStatus_ = nullptr;
+        txRing_ = nullptr;
+    }
+    if (rxSlots_) {
+        constexpr size_t kRxSlots = kAreaLarge.rxBuffers;
+        IOFreeData(rxSlots_, kRxSlots * (2 * sizeof(uint16_t) + 1));
+        rxSlots_ = nullptr;
+        rxFree_ = nullptr;
+        rxLoanBytes_ = nullptr;
+        rxInStack_ = nullptr;
+    }
+    if (memory_) {
+        auto *memory = static_cast<IOBufferMemoryDescriptor *>(memory_);
+        memory_ = nullptr;
+        memory->release();
+    }
+    area_ = nullptr;
+    areaPA_ = 0;
+    areaUsed_ = 0;
+    msiPA_ = 0;
+    layout_ = {};
+    rxCount_ = 0;
+    rxPostLimit_ = 0;
+    txCount_ = 0;
+    txFreeHead_ = 0;
+    txFreeCount_ = 0;
+    en0TxInFlight_ = 0;
+    rxFreeHead_ = 0;
+    rxFreeCount_ = 0;
+    flow_ = FLOW_CLOSED;
+    replyReady_ = false;
+    ioctlPending_ = false;
+    landingPending_ = false;
+    busLost_ = false;
+    syncTxRoom();
+    chip_ = nullptr;
 }
 
 bool Msgbuf::allocate(uint32_t length, uint32_t align, Buffer &out)
@@ -298,6 +346,8 @@ bool Msgbuf::attach(Chip *chip, EventHandler events, FrameHandler frames, void *
     syncTxRoom();
     replyReady_ = false;
     ioctlPending_ = false;
+    landingPending_ = false;
+    busLost_ = false;
     ioctlOutLength_ = 0;
     dsState_ = DS_AWAKE;
     awdlRings_ = 0;
@@ -307,7 +357,10 @@ bool Msgbuf::attach(Chip *chip, EventHandler events, FrameHandler frames, void *
     txWanted_ = false;
     awdlTxWanted_ = false;
     awdlTxWake_ = false;
-    data_.txInFlight = data_.txPeak = data_.rxPosted = 0;  // the rest counts on across chip resets
+    data_.txInFlight = data_.rxPosted = 0;  // the rest counts on across chip resets
+#if SWITCH_WLAN_MSGBUF_STATS
+    data_.txPeak = 0;
+#endif
 
     Buffer msi;
     allocate(4096, 4096, msi);  // the MSI target page: the AFI decodes writes to it, memory never sees them
@@ -472,7 +525,9 @@ void Msgbuf::wakeDongle()
         return;
     chip_->write(pcie2_ + kH2DMailbox1, 1);
     dsState_ = DS_AWAKE;
+#if SWITCH_WLAN_MSGBUF_STATS
     ++dsWakes_;
+#endif
 }
 
 bool Msgbuf::informD3()
@@ -548,7 +603,9 @@ void Msgbuf::refillRx(bool reclaim)
             break;
         rxFreeHead_ = (rxFreeHead_ + 1) % kAreaLarge.rxBuffers;
         --rxFreeCount_;
+#if SWITCH_WLAN_MSGBUF_STATS
         ++data_.rxReposted;
+#endif
     }
 }
 
@@ -556,7 +613,9 @@ void Msgbuf::refillRx(bool reclaim)
 uint16_t Msgbuf::readIndex(uint32_t tcmAddress)
 {
     wakeDongle();
+#if SWITCH_WLAN_MSGBUF_STATS
     ++data_.indexReads;
+#endif
     return chip_->tcm().r16(tcmAddress);
 }
 
@@ -614,7 +673,9 @@ void Msgbuf::publish(unsigned ring)
     chip_->tcm().w16(r.wIndex, r.pos);
     r.told = r.pos;
     chip_->write(pcie2_ + kH2DMailbox0, 1);
+#if SWITCH_WLAN_MSGBUF_STATS
     ++data_.doorbells;
+#endif
 }
 
 void Msgbuf::commit(unsigned ring)
@@ -680,11 +741,12 @@ void Msgbuf::refresh(unsigned ring)
 }
 
 // Next completion of `ring` up to its write index as last read, copied out. An announced item still reading zero
-// defers via landingPending_ instead of spinning CPU; if it stays empty past kLandingSpinUs, panic.
+// defers via landingPending_ instead of spinning CPU; if it stays empty past kLandingSpinUs, mark bus loss if the
+// chip fell off PCIe or panic if the chip is still live.
 bool Msgbuf::next(unsigned ring, uint8_t *item)
 {
     Ring &r = rings_[ring];
-    if (r.pos == r.seen)
+    if (r.pos == r.seen || busLost_)
         return false;
     const uint8_t *p = r.va + static_cast<size_t>(r.pos) * r.size;
     if (!p[0]) {
@@ -694,6 +756,14 @@ bool Msgbuf::next(unsigned ring, uint8_t *item)
             if (!r.stallDeadline) {
                 clock_interval_to_deadline(kLandingSpinUs, NSEC_PER_USEC, &r.stallDeadline);
             } else if (now >= r.stallDeadline) {
+                if (chip_->liveFlags() == 0xFFFFFFFFu) {
+                    busLost_ = true;
+                    landingPending_ = false;
+                    r.stallDeadline = 0;
+                    IOLog("SwitchWLAN: ring %u item %u stall after %u ms: chip fell off the bus\n", ring, r.pos,
+                          kLandingSpinUs / 1000);
+                    return false;
+                }
                 panic("SwitchWLAN: ring %u item %u announced (write index %u) but still empty after %u ms: the chip's "
                       "DMA writes are not reaching memory (area %#x)",
                       ring, r.pos, r.seen, kLandingSpinUs / 1000, areaPA_);
@@ -906,7 +976,9 @@ void Msgbuf::drain()
                 loaned = rxLoan_(context_, rxVa(a.id), a.offset, a.length, loanBytes, a.id, a.ifidx, a.kind,
                                  &Msgbuf::rxReleaseThunk, this);
                 if (loaned) {
+#if SWITCH_WLAN_MSGBUF_STATS
                     ++rxLoaned_;
+#endif
                 } else {
                     rxInStack_[a.id] = 0;
                     rxLoanBytes_[a.id] = 0;
@@ -914,30 +986,39 @@ void Msgbuf::drain()
             }
             if (!loaned && frames_ && a.length >= kEthHeader) {
                 frames_(context_, rxVa(a.id) + a.offset, a.length, a.ifidx, a.kind);
+#if SWITCH_WLAN_MSGBUF_STATS
                 ++rxCopied_;
+#endif
             }
             if (loaned) {
                 const uint16_t spare = rxFree_[rxFreeHead_];
                 if (postRx(spare)) {
                     rxFreeHead_ = (rxFreeHead_ + 1) % kAreaLarge.rxBuffers;
                     --rxFreeCount_;
+#if SWITCH_WLAN_MSGBUF_STATS
                     ++data_.rxReposted;
+#endif
                 }
             } else if (postRx(a.id)) {
+#if SWITCH_WLAN_MSGBUF_STATS
                 ++data_.rxReposted;
+#endif
             } else if (rxFreeCount_ < kAreaLarge.rxBuffers) {
                 const unsigned tail = (rxFreeHead_ + rxFreeCount_) % kAreaLarge.rxBuffers;
                 rxFree_[tail] = static_cast<uint16_t>(a.id);
                 ++rxFreeCount_;
             }
         }
+        if (busLost_)
+            break;
         refillRx(false);
         retire(RX_COMPLETE);
         publish(RXPOST_SUBMIT);
         // Another round while either ring still has completions announced at the interrupt.
-        more = !landingPending_ && (rings_[TX_COMPLETE].pos != rings_[TX_COMPLETE].seen ||
-                                    rings_[RX_COMPLETE].pos != rings_[RX_COMPLETE].seen);
-        if (!more && !landingPending_ && totalData >= kDrainBudget && repolls < kMaxDrainRepolls) {
+        more = !busLost_ && !landingPending_ &&
+               (rings_[TX_COMPLETE].pos != rings_[TX_COMPLETE].seen ||
+                rings_[RX_COMPLETE].pos != rings_[RX_COMPLETE].seen);
+        if (!more && !busLost_ && !landingPending_ && totalData >= kDrainBudget && repolls < kMaxDrainRepolls) {
             ++repolls;
             totalData = 0;
             refresh(TX_COMPLETE);
@@ -960,7 +1041,9 @@ void Msgbuf::drainPending()
 uint32_t Msgbuf::service(bool *halted, bool rearm, MsiAckHandler ackMsi, void *ackContext)
 {
     *halted = false;
+#if SWITCH_WLAN_MSGBUF_STATS
     ++data_.drains;
+#endif
     chip_->write(pcie2_ + kMailboxMask, 0);
     const uint32_t status = chip_->read(pcie2_ + kMailboxInt);
     if (status == 0xFFFFFFFF) {
@@ -981,7 +1064,9 @@ uint32_t Msgbuf::service(bool *halted, bool rearm, MsiAckHandler ackMsi, void *a
             dsState_ = DS_D3_ACKED;
         if (data & kD2HDevDsExitNote) {
             dsState_ = DS_AWAKE;
+#if SWITCH_WLAN_MSGBUF_STATS
             ++dsExits_;
+#endif
         }
         if (data & kD2HFwHalt)
             *halted = true;
@@ -989,6 +1074,8 @@ uint32_t Msgbuf::service(bool *halted, bool rearm, MsiAckHandler ackMsi, void *a
     /* Runtime deep-sleep requests are not granted: ring indices live in TCM, and waking without waiting for
      * DS_EXIT_NOTE stalls or races PCIe accesses. D3/D0 handshakes remain active for system suspend. */
     drain();
+    if (busLost_)
+        return 0xFFFFFFFFu;
     if (rearm && !*halted)
         rearmInterrupts();
     return status;
@@ -1007,9 +1094,12 @@ bool Msgbuf::ioctlSubmit(uint32_t cmd, uint8_t ifidx, const uint8_t *data, size_
     const uint16_t declared = static_cast<uint16_t>(n > 0xffff ? 0xffff : n);
     if (n > kIoctlMax)
         n = kIoctlMax;
-    memset(ioctlBuffer_.va, 0, n);
-    memcpy(ioctlBuffer_.va, data, length < n ? length : n);
-    switch_dcache_clean(ioctlBuffer_.va, n);
+    if (n) {
+        memset(ioctlBuffer_.va, 0, n);
+        if (length && data)
+            memcpy(ioctlBuffer_.va, data, length < n ? length : n);
+        switch_dcache_clean(ioctlBuffer_.va, n);
+    }
     uint8_t *p = reserve(CONTROL_SUBMIT);
     if (!p) {
         snprintf(why, whyLength, "control submit ring full");
@@ -1108,8 +1198,10 @@ unsigned Msgbuf::txRoom()
 {
     const unsigned room = en0TxRoom();
     if (!room && flow_ == FLOW_OPEN) {
+#if SWITCH_WLAN_MSGBUF_STATS
         if (!txWanted_)
             ++data_.txFull;
+#endif
         txWanted_ = true;
     }
     return room;
@@ -1147,12 +1239,14 @@ bool Msgbuf::txResume()
     return true;
 }
 
+#if SWITCH_WLAN_MSGBUF_STATS
 DataCounters Msgbuf::takeCounters()
 {
     const DataCounters c = data_;
     data_.txPeak = data_.txInFlight;
     return c;
 }
+#endif
 
 // The frame already in the next free transmit buffer onto a TX flow ring of interface `ifidx`: its header in the
 // ring item, the payload read from the buffer. The request id its completion answers for, 0 when it cannot go now.
@@ -1190,8 +1284,11 @@ uint32_t Msgbuf::postFrame(unsigned ring, uint8_t ifidx, size_t length)
     advance(ring);
     ++data_.txFrames;
     data_.txBytes += length;
-    if (++data_.txInFlight > data_.txPeak)
+    ++data_.txInFlight;
+#if SWITCH_WLAN_MSGBUF_STATS
+    if (data_.txInFlight > data_.txPeak)
         data_.txPeak = data_.txInFlight;
+#endif
     return id;
 }
 

@@ -19,6 +19,12 @@
 #define SWLAN_MMIO_TRACE(mmio, kind, offset) ((void)0)
 #endif
 
+#if ((DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO) || defined(SWITCH_WLAN_MSGBUF_HOST_TEST)
+#define SWITCH_WLAN_MSGBUF_STATS 1
+#else
+#define SWITCH_WLAN_MSGBUF_STATS 0
+#endif
+
 namespace swlan {
 
 // A device register block mapped by ml_io_map (Device-nGnRE). 32-bit accesses only, except the 16-bit ring indices
@@ -222,6 +228,11 @@ public:
     void write(uint32_t address, uint32_t value);
     void ringSbMailbox();
 
+    void invalidateWindow()
+    {
+        window_ = ~0u;
+    }
+
     const Mmio &tcm() const
     {
         return tcm_;
@@ -351,13 +362,18 @@ constexpr uint32_t kTxAlign = 2, kTxFrameMax = kTxBufferSize - kTxAlign;
 
 // The data path's counters (monotonic, except the peak): what one stats window moved and what it cost.
 struct DataCounters {
-    uint64_t rxFrames, rxBytes, rxReposted;  // completions taken; their frame bytes; buffers given back to the chip
-    uint64_t txFrames, txBytes;              // frames posted and their bytes
-    uint64_t txDone, txFailed;               // their completions; completions with a status
-    uint64_t txRefused, txFull;              // sends refused (ring closed, too large, no room); txRoom() that found 0
+    uint64_t rxFrames, rxBytes;  // completions taken; their frame bytes
+    uint64_t txFrames, txBytes;  // frames posted and their bytes
+    uint64_t txDone, txFailed;   // their completions; completions with a status
+    uint64_t txRefused;          // sends refused (ring closed, too large, no room)
+#if SWITCH_WLAN_MSGBUF_STATS
+    uint64_t rxReposted;                     // buffers given back to the chip
+    uint64_t txFull;                         // txRoom() that found 0
     uint64_t doorbells, indexReads, drains;  // H2D doorbells rung; ring indices read from the chip's RAM; service()s
-    uint32_t txInFlight, txPeak;             // frames the chip holds now; the most it held since the last snapshot
-    uint32_t rxPosted;                       // receive buffers the chip holds now
+    uint32_t txPeak;                         // the most frames in flight since the last snapshot
+#endif
+    uint32_t txInFlight;  // frames the chip holds now
+    uint32_t rxPosted;    // receive buffers the chip holds now
 };
 
 class Msgbuf {
@@ -395,6 +411,7 @@ public:
     // call, so a chip brought back after a reset (held in reset meanwhile: nothing DMAs into the old rings) reuses
     // it. Not yet interrupt-driven: call enableInterrupts() once the MSI source is ready.
     bool attach(Chip *chip, EventHandler events, FrameHandler frames, void *context, char *why, size_t whyLength);
+    void detach();
 
     void setRxLoanHandler(RxLoanHandler handler)
     {
@@ -415,6 +432,7 @@ public:
         return dsState_;
     }
 
+#if SWITCH_WLAN_MSGBUF_STATS
     uint32_t dsEnters() const
     {
         return dsEnters_;
@@ -439,6 +457,7 @@ public:
     {
         return rxCopied_;
     }
+#endif
 
     uint32_t msiPA() const
     {
@@ -469,6 +488,11 @@ public:
     bool landingPending() const
     {
         return landingPending_;
+    }
+
+    bool busLost() const
+    {
+        return busLost_;
     }
 
     void drainPending();
@@ -606,8 +630,10 @@ public:
         return txFailStatus_;
     }
 
+#if SWITCH_WLAN_MSGBUF_STATS
     // The data path's counters; the peak of frames in flight starts again from those in flight now.
     DataCounters takeCounters();
+#endif
 
     unsigned txRoomFast() const
     {
@@ -685,7 +711,9 @@ private:
     unsigned rxFreeHead_ = 0, rxFreeCount_ = 0;
     // Lock-free multi-producer bitmask for zero-copy RX buffers returned asynchronously by XNU.
     uint64_t rxReturnedMask_[kAreaLarge.rxBuffers / 64] = {};
+#if SWITCH_WLAN_MSGBUF_STATS
     uint64_t rxLoaned_ = 0, rxCopied_ = 0;
+#endif
     uint16_t *txFree_ = nullptr;  // FIFO of free ids
     uint16_t *txStatus_ = nullptr;
     uint8_t *txRing_ = nullptr;
@@ -699,13 +727,15 @@ private:
     DataCounters data_ = {};
     uint32_t pcie2_ = 0, dataOffset_ = 0, dtohMailbox_ = 0, htodMailbox_ = 0;
     DsState dsState_ = DS_AWAKE;
+#if SWITCH_WLAN_MSGBUF_STATS
     uint32_t dsEnters_ = 0, dsExits_ = 0, dsWakes_ = 0;
+#endif
     uint16_t txFailStatus_ = 0;
     uint32_t ioctlCommand_ = 0;
     size_t ioctlOutLength_ = 0;
     uint16_t transId_ = 0, flowStatus_ = 0;
     Flow flow_ = FLOW_CLOSED;
-    bool replyReady_ = false, ioctlPending_ = false, landingPending_ = false;
+    bool replyReady_ = false, ioctlPending_ = false, landingPending_ = false, busLost_ = false;
     int16_t replyStatus_ = 0;
     uint8_t reply_[1536] = {};
     size_t replyLength_ = 0;
