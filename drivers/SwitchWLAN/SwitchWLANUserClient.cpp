@@ -33,6 +33,7 @@ constexpr IOOptionBits kSharedOptions =
 constexpr uint32_t kNetBitEn0Events = 1u << 0;
 constexpr uint32_t kNetBitAddrSync = 1u << 1;
 constexpr uint32_t kNetBitAwdlNet = 1u << 2;
+constexpr uint32_t kNetBitEn0Rx = 1u << 3;
 
 SwitchNetLoopOwner *gNetOwner;
 IOWorkLoop *gNetLoop;
@@ -95,6 +96,8 @@ void onNetSignal(void *, uint32_t bits)
         switch_wlan_addr_monitor_sync();
     if ((bits & kNetBitAwdlNet) && gAwdlNetHandler)
         gAwdlNetHandler(gAwdlNetCtx);
+    if (bits & kNetBitEn0Rx)
+        swlan::net::drain_en0_rx();
 }
 
 void onCachedScanTimer(OSObject *, IOTimerEventSource *)
@@ -543,6 +546,14 @@ bool signal_en0_events()
     if (!gNetSignal)
         return false;
     gNetSignal->trigger(kNetBitEn0Events);
+    return true;
+}
+
+bool signal_en0_rx()
+{
+    if (!gNetSignal)
+        return false;
+    gNetSignal->trigger(kNetBitEn0Rx);
     return true;
 }
 

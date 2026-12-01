@@ -6,6 +6,9 @@
 #include "timer.h"
 #include "tx.h"
 #include "tx_timing.h"
+#include "util.h"
+
+extern uint16_t switch_a3_awdl_fm_social_map(void);
 
 #define SWITCH_REQUIRE(cond) \
     do {                     \
@@ -922,14 +925,14 @@ static uint32_t test_on_chip_active_schedule_expansion(void)
     struct switch_a3_awdl_status st;
     SWITCH_REQUIRE(switch_a3_awdl_get(&st, sizeof st) == 0 && st.peer_count == 0u);
 
-    /* Re-learn peer and verify 3 s idle expiry reverts cleanly back to idle slots. */
+    /* Re-learn peer and verify 2 s idle expiry reverts cleanly back to idle slots. */
     SWITCH_REQUIRE(switch_a3_awdl_rx_action(test_wlc, frame, flen, 2003000u, -45, 0xd095u) == 1);
     switch_a3_awdl_rx_data(test_wlc, data, sizeof data, 2004000u);
     const uint32_t before_idle = test_slot_updates;
-    test_now = 2004000u + 2500000u;
+    test_now = 2004000u + 1500000u;
     switch_a3_awdl_slot_enter(test_wlc, 0x1006u, test_now + 65536u, 7u, 1u);
     SWITCH_REQUIRE(test_slot_updates == before_idle);
-    test_now = 2004000u + 3000001u;
+    test_now = 2004000u + 2000001u;
     switch_a3_awdl_slot_enter(test_wlc, 0x1006u, test_now + 65536u, 7u, 1u);
     SWITCH_REQUIRE(test_slot_updates == before_idle + 1u);
     SWITCH_REQUIRE(test_updated_slots[0] == 0x1006u && test_updated_slots[1] == 0x1006u &&
@@ -1277,7 +1280,7 @@ static uint32_t test_discovery_preserves_en0_airtime(void)
             SWITCH_REQUIRE(test_updated_slots[i] == 0u);
     }
 
-    test_now = 2000000u + 1500001u;
+    test_now = 2000000u + 4000001u;
     switch_a3_awdl_slot_enter(test_wlc, 0x1006u, test_now + 65536u, 7u, 1u);
     SWITCH_REQUIRE(test_slot_updates == 2u && test_updated_slots[0] == 0x1006u);
 
@@ -1286,12 +1289,12 @@ static uint32_t test_discovery_preserves_en0_airtime(void)
     data[0] = 0x08u;
     t_copy(data + 4, cfg.addr, 6);
     t_copy(data + 10, peer, 6);
-    test_now = 4000000u;
+    test_now = 7000000u;
     switch_a3_awdl_rx_data(test_wlc, data, sizeof data, test_now);
     SWITCH_REQUIRE(test_slot_updates == 3u && test_updated_slots[4] == 0xd02cu && test_updated_slots[5] == 0xd02cu &&
                    test_updated_slots[12] == 0xd02cu && test_updated_slots[13] == 0xd02cu);
 
-    test_now = 4100000u;
+    test_now = 7100000u;
     cfg.service_update_indicator = 10u;
     SWITCH_REQUIRE(switch_a3_awdl_set(&cfg, offsetof(struct switch_a3_awdl_cfg, service_tlvs)) == 0);
     SWITCH_REQUIRE(test_slot_updates == 3u && test_updated_slots[4] == 0xd02cu && test_updated_slots[13] == 0xd02cu);
@@ -1667,6 +1670,136 @@ static uint32_t test_dfs_home_parent_social_and_hysteresis(void)
     return 0;
 }
 
+static uint32_t test_dynamic_three_way_coex(void)
+{
+    t_reset();
+    test_home = 0xd024u;
+    struct switch_a3_awdl_cfg cfg;
+    t_default_cfg(&cfg);
+    for (unsigned i = 0; i < SWITCH_A3_AWDL_SLOTS; ++i) {
+        cfg.seq[i].number = (i == 0u || i == 8u) ? 6u : i == 2u ? 149u : i == 10u ? 44u : 0u;
+        cfg.seq[i].opclass = (i == 0u || i == 8u) ? 0x51u : i == 2u ? 0x7cu : i == 10u ? 0x73u : 0u;
+    }
+    SWITCH_REQUIRE(switch_a3_awdl_set(&cfg, offsetof(struct switch_a3_awdl_cfg, service_tlvs)) == 0);
+    SWITCH_REQUIRE(switch_a3_awdl_excursion_cap_us() == 0u && !switch_a3_awdl_is_data_active() &&
+                   switch_a3_awdl_home_poll_us() == 0u);
+
+    switch_a3_en0_activity = 0u;
+    switch_a3_awdl_poll_load(test_wlc, 1000000u);
+    switch_a3_en0_activity = 20u;
+    switch_a3_awdl_poll_load(test_wlc, 2000000u);
+    SWITCH_REQUIRE(switch_a3_awdl_excursion_cap_us() == 0u && switch_a3_awdl_home_poll_us() == 0u);
+
+    switch_a3_en0_activity = 44u;
+    switch_a3_awdl_poll_load(test_wlc, 2010000u);
+    SWITCH_REQUIRE(switch_a3_awdl_excursion_cap_us() == 48000u && switch_a3_awdl_home_poll_us() == 131072u);
+    unsigned active_idle = 0u;
+    for (unsigned i = 0; i < SWITCH_A3_AWDL_SLOTS; ++i)
+        if (test_updated_slots[i])
+            ++active_idle;
+    SWITCH_REQUIRE(active_idle == 2u && test_updated_slots[0] == 0x1006u && test_updated_slots[10] == 0xd02cu);
+
+    switch_a3_en0_activity = 46u;
+    switch_a3_awdl_poll_load(test_wlc, 2200000u);
+    SWITCH_REQUIRE(switch_a3_awdl_excursion_cap_us() == 48000u);
+    switch_a3_en0_activity = 48u;
+    switch_a3_awdl_poll_load(test_wlc, 2350000u);
+    SWITCH_REQUIRE(switch_a3_awdl_excursion_cap_us() == 0u && switch_a3_awdl_home_poll_us() == 0u);
+    active_idle = 0u;
+    for (unsigned i = 0; i < SWITCH_A3_AWDL_SLOTS; ++i)
+        if (test_updated_slots[i])
+            ++active_idle;
+    SWITCH_REQUIRE(active_idle == 4u);
+
+    switch_a3_en0_activity = 96u;
+    switch_a3_awdl_poll_load(test_wlc, 4020000u);
+    SWITCH_REQUIRE(switch_a3_awdl_excursion_cap_us() == 48000u);
+
+    /* Discovery (OP_UPDATE_TLVS / multicast mDNS) lifts en0_busy throttling even without a diverging peer. */
+    test_now = 4030000u;
+    cfg.op = SWITCH_A3_AWDL_OP_UPDATE_TLVS;
+    cfg.service_update_indicator = 3u;
+    SWITCH_REQUIRE(switch_a3_awdl_set(&cfg, offsetof(struct switch_a3_awdl_cfg, service_tlvs)) == 0);
+    SWITCH_REQUIRE(switch_a3_awdl_excursion_cap_us() == 0u && test_updated_slots[0] == 0x1006u &&
+                   test_updated_slots[2] == 0xd095u && test_updated_slots[8] == 0x1006u &&
+                   test_updated_slots[10] == 0xd02cu);
+    switch_a3_en0_activity = 1300u;
+    switch_a3_awdl_poll_load(test_wlc, 8040000u);
+    SWITCH_REQUIRE(switch_a3_awdl_excursion_cap_us() == 48000u && test_updated_slots[0] == 0x1006u &&
+                   test_updated_slots[2] == 0u && test_updated_slots[10] == 0xd02cu);
+
+    switch_a3_awdl_note_discovery(test_wlc, 8050000u);
+    SWITCH_REQUIRE(switch_a3_awdl_excursion_cap_us() == 0u && test_updated_slots[2] == 0xd095u &&
+                   test_updated_slots[8] == 0x1006u);
+    switch_a3_en0_activity = 2500u;
+    switch_a3_awdl_poll_load(test_wlc, 12060000u);
+    SWITCH_REQUIRE(switch_a3_awdl_excursion_cap_us() == 48000u);
+
+    const uint8_t peer[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+    uint8_t frame[320];
+    const uint32_t f5 = build_peer_af(frame, 3u, peer, 520u, 32u, 4u, 7u, 0);
+    static const uint8_t peer_all44[16] = {6, 44, 44, 44, 44, 44, 44, 44, 6, 44, 44, 44, 44, 44, 44, 44};
+    for (unsigned i = 0; i < 16u; ++i) {
+        frame[40u + 36u + 9u + i * 2u] = peer_all44[i];
+        frame[40u + 36u + 10u + i * 2u] = peer_all44[i] == 6u ? 0x51u : 0x80u;
+    }
+    SWITCH_REQUIRE(switch_a3_awdl_rx_action(test_wlc, frame, f5, 12070000u, -45, 0xd02cu) == 1);
+    uint8_t data[32];
+    t_zero(data, sizeof data);
+    data[0] = 0x08u;
+    t_copy(data + 4, cfg.addr, 6);
+    t_copy(data + 10, peer, 6);
+    switch_a3_awdl_rx_data(test_wlc, data, sizeof data, 12080000u);
+    SWITCH_REQUIRE(switch_a3_awdl_is_data_active() && switch_a3_awdl_excursion_cap_us() == 0u);
+    unsigned away = 0u, run = 0u, max_run = 0u;
+    for (unsigned i = 0; i < 32u; ++i) {
+        const uint16_t s = test_updated_slots[i & 15u];
+        if (i < 16u && s && s != 0xd024u)
+            ++away;
+        if (s && s != 0xd024u) {
+            if (++run > max_run)
+                max_run = run;
+        } else {
+            run = 0u;
+        }
+    }
+    SWITCH_REQUIRE(away == 8u && max_run <= 2u);
+
+    switch_a3_awdl_poll_load(test_wlc, 12500000u);
+    away = 0u;
+    for (unsigned i = 0; i < 16u; ++i)
+        if (test_updated_slots[i] && test_updated_slots[i] != 0xd024u)
+            ++away;
+    SWITCH_REQUIRE(away == 12u);
+
+    /* BT active drops only the duplicate ch 6 slot (slot 8) in idle and keeps ch 6 + 5 GHz in en0_busy. */
+    test_now = 15000000u;
+    switch_a3_awdl_poll_load(test_wlc, test_now);
+    SWITCH_REQUIRE(!switch_a3_awdl_is_data_active() && switch_a3_awdl_excursion_cap_us() == 0u);
+    struct switch_a3_awdl_cfg coex;
+    t_default_cfg(&coex);
+    coex.op = SWITCH_A3_AWDL_OP_SET_COEX;
+    coex.flags = SWITCH_A3_AWDL_CFG_BT_ACTIVE;
+    SWITCH_REQUIRE(switch_a3_awdl_set(&coex, offsetof(struct switch_a3_awdl_cfg, service_tlvs)) == 0);
+    SWITCH_REQUIRE(test_updated_slots[0] == 0x1006u && test_updated_slots[2] == 0xd095u &&
+                   test_updated_slots[8] == 0u && test_updated_slots[10] == 0xd02cu);
+    SWITCH_REQUIRE((switch_a3_awdl_fm_social_map() & SWITCH_A3_SOCIAL_6) != 0u);
+
+    switch_a3_en0_activity = 2600u;
+    switch_a3_awdl_poll_load(test_wlc, 15020000u);
+    SWITCH_REQUIRE(switch_a3_awdl_excursion_cap_us() == 48000u && test_updated_slots[0] == 0x1006u &&
+                   test_updated_slots[2] == 0u && test_updated_slots[8] == 0u && test_updated_slots[10] == 0xd02cu);
+    SWITCH_REQUIRE((switch_a3_awdl_fm_social_map() & SWITCH_A3_SOCIAL_6) != 0u);
+
+    /* When home is ch 6, keeping both ch 6 slots costs zero excursions even during en0_busy + BT active. */
+    test_home = 0x1006u;
+    coex.flags = 0u;
+    SWITCH_REQUIRE(switch_a3_awdl_set(&coex, offsetof(struct switch_a3_awdl_cfg, service_tlvs)) == 0);
+    SWITCH_REQUIRE(test_updated_slots[0] == 0x1006u && test_updated_slots[2] == 0u &&
+                   test_updated_slots[8] == 0x1006u && test_updated_slots[10] == 0xd02cu);
+    return 0;
+}
+
 static uint32_t test_discovery_and_fullmac_data(void)
 {
     uint32_t err = test_discovery_preserves_en0_airtime();
@@ -1678,6 +1811,8 @@ static uint32_t test_discovery_and_fullmac_data(void)
         err = test_rx_data_decap_amsdu_and_dup_filter();
     if (!err)
         err = test_dfs_home_parent_social_and_hysteresis();
+    if (!err)
+        err = test_dynamic_three_way_coex();
     return err;
 }
 

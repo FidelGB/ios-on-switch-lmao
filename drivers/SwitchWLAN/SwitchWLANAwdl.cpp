@@ -90,7 +90,8 @@ unsigned gActivationTransitions;
 uint32_t gRawPsf, gRawMif, gRawData, gRawRxGated;
 #endif
 bool gSoft;
-bool gFullmacStopPending, gFullmacConfigPending, gFullmacTlvsPending, gFullmacResetPeers;
+bool gFullmacStopPending, gFullmacConfigPending, gFullmacTlvsPending, gFullmacCoexPending, gFullmacResetPeers;
+bool gBtActive;
 uint32_t gFullmacGeneration, gFullmacAppliedGen;
 uint64_t gArmedTimerHostNs = UINT64_MAX;
 ifnet_t gIf;
@@ -257,6 +258,8 @@ size_t fillFullmacCfg(uint8_t op, bool resetPeers, switch_a3_awdl_cfg &cfg)
     cfg.flags = SWITCH_A3_AWDL_CFG_SUPPRESS_KA;
     if (!swlan_awdl_infra_freq())
         cfg.flags |= SWITCH_A3_AWDL_CFG_UNASSOC;
+    if (gBtActive)
+        cfg.flags |= SWITCH_A3_AWDL_CFG_BT_ACTIVE;
     if (op == SWITCH_A3_AWDL_OP_CONFIGURE && resetPeers)
         cfg.flags |= SWITCH_A3_AWDL_CFG_RESET_PEERS;
     cfg.self_metric = 60u;
@@ -300,14 +303,18 @@ void queueFullmac(uint8_t op)
         gFullmacStopPending = true;
         gFullmacConfigPending = false;
         gFullmacTlvsPending = false;
+        gFullmacCoexPending = false;
         gFullmacResetPeers = true;
         gFullmacGeneration = gFullmacAppliedGen = 0;
     } else if (op == SWITCH_A3_AWDL_OP_CONFIGURE) {
         gFullmacStopPending = false;
         gFullmacConfigPending = true;
         gFullmacTlvsPending = false;
+        gFullmacCoexPending = false;
     } else if (op == SWITCH_A3_AWDL_OP_UPDATE_TLVS) {
         gFullmacTlvsPending = true;
+    } else if (op == SWITCH_A3_AWDL_OP_SET_COEX) {
+        gFullmacCoexPending = true;
     } else {
         return;
     }
@@ -843,22 +850,27 @@ void pumpIovars()
 {
     if (gIovarInFlight)
         return;
-    if (gFullmacStopPending || gFullmacConfigPending || gFullmacTlvsPending) {
+    if (gFullmacStopPending || gFullmacConfigPending || gFullmacTlvsPending || gFullmacCoexPending) {
         static switch_a3_awdl_cfg fmCfg;
         uint8_t op = SWITCH_A3_AWDL_OP_UPDATE_TLVS;
         bool resetPeers = false;
         if (gFullmacStopPending) {
             op = SWITCH_A3_AWDL_OP_STOP;
             gFullmacStopPending = false;
+            gFullmacCoexPending = false;
             gFullmacResetPeers = false;
         } else if (gFullmacConfigPending) {
             op = SWITCH_A3_AWDL_OP_CONFIGURE;
             gFullmacConfigPending = false;
             gFullmacTlvsPending = false;
+            gFullmacCoexPending = false;
             resetPeers = gFullmacResetPeers;
             gFullmacResetPeers = false;
-        } else {
+        } else if (gFullmacTlvsPending) {
             gFullmacTlvsPending = false;
+        } else {
+            op = SWITCH_A3_AWDL_OP_SET_COEX;
+            gFullmacCoexPending = false;
         }
         const size_t fmLen = fillFullmacCfg(op, resetPeers, fmCfg);
         gIovarInFlight = true;
@@ -908,18 +920,16 @@ void radioWorkCb(void *)
 
 void deliverPackets(ifnet_t ifp, mbuf_t input)
 {
-    for (mbuf_t m = input, next = nullptr; m; m = next) {
-        next = mbuf_nextpkt(m);
-        mbuf_setnextpkt(m, nullptr);
+    struct ifnet_stat_increment_param inc = {};
+    for (mbuf_t m = input; m; m = mbuf_nextpkt(m)) {
         const size_t length = mbuf_pkthdr_len(m);
         bpf_tap_in(ifp, DLT_EN10MB, m, nullptr, 0);
         mbuf_pkthdr_setheader(m, mbuf_data(m));
         mbuf_adj(m, ETHER_HDR_LEN);
-        struct ifnet_stat_increment_param inc = {};
-        inc.packets_in = 1;
-        inc.bytes_in = static_cast<uint32_t>(length);
-        (void)ifnet_input(ifp, m, &inc);
+        ++inc.packets_in;
+        inc.bytes_in += static_cast<uint32_t>(length);
     }
+    (void)ifnet_input(ifp, input, &inc);
 }
 
 void drain()
@@ -2267,6 +2277,16 @@ extern "C" int switch_wlan_awdl_vif_delete(const void *payload, size_t length)
     ifnet_detach(ifp);
     IOLog("SwitchWLAN: AWDL: %s deleted\n", gName);
     return 0;
+}
+
+extern "C" void switch_wlan_awdl_bt_active(int active)
+{
+    const bool want = active != 0;
+    if (gBtActive == want)
+        return;
+    gBtActive = want;
+    if (gCaps && gCaps->has_fullmac_awdl && gCore && awdl_core_running(gCore))
+        queueFullmac(SWITCH_A3_AWDL_OP_SET_COEX);
 }
 
 #if defined(SWITCH_IPSW_KIND_24B119)

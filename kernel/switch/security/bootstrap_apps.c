@@ -41,13 +41,26 @@ static bool switch_bootstrap_app_vnode(vnode_t vp, bool executable)
     return matched;
 }
 
+static bool switch_bootstrap_log_reader(proc_t p)
+{
+    char *path = zalloc(ZV_NAMEI);
+    int length = MAXPATHLEN;
+    const bool matched = !vn_getpath(p->p_textvp, path, &length) && !strcmp(path, "/usr/libexec/logd_helper");
+    zfree(ZV_NAMEI, path);
+    return matched;
+}
+
 bool switch_bootstrap_app_access(vnode_t vp, int mode)
 {
-    if ((mode & (FWRITE | O_TRUNC | O_APPEND | FEXEC)) || !switch_bootstrap_on_data(vp) ||
-        !switch_bootstrap_native_service(current_proc()))
+    if ((mode & (FWRITE | O_TRUNC | O_APPEND | FEXEC)) || !switch_bootstrap_on_data(vp))
+        return false;
+    proc_t p = current_proc();
+    if (!switch_bootstrap_native_service(p))
         return false;
     const uint8_t state = switch_bootstrap_cached_state(vp, true);
-    return (state & (SWITCH_BS_CACHE_ALIAS | SWITCH_BS_CACHE_APP)) != 0u;
+    if ((state & (SWITCH_BS_CACHE_ALIAS | SWITCH_BS_CACHE_APP)) != 0u)
+        return true;
+    return (state & SWITCH_BS_CACHE_MEMBER) != 0u && !vnode_isdir(vp) && switch_bootstrap_log_reader(p);
 }
 
 bool switch_bootstrap_read_access(vnode_t vp, int mode)

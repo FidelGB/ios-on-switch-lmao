@@ -81,4 +81,6 @@ static inline int switch_a3_mac_valid(const uint8_t mac[6])
     return nonzero != 0;
 }
 
+extern uint32_t switch_a3_en0_activity;
+
 #endif

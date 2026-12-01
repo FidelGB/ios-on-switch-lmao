@@ -360,6 +360,27 @@ void switch_a3_awdl_slot_exit(void *wlc)
 {
     (void)wlc;
 }
+
+void switch_a3_awdl_poll_load(void *wlc, uint64_t now)
+{
+    (void)wlc;
+    (void)now;
+}
+
+uint32_t switch_a3_awdl_home_poll_us(void)
+{
+    return 0u;
+}
+
+uint32_t switch_a3_awdl_excursion_cap_us(void)
+{
+    return 0u;
+}
+
+int switch_a3_awdl_is_data_active(void)
+{
+    return 1;
+}
 #else
 static const uint32_t switch_expected_features = SWITCH_A3_FEATURE_REQUIRED;
 #endif

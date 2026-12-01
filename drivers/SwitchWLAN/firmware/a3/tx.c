@@ -785,7 +785,9 @@ static void switch_a3_tx_submit(struct switch_a3_tx_pending *pending, const uint
     }
     pending->waiting = 1;
 #if defined(SWITCH_A3_FULLMAC_AWDL) && SWITCH_A3_FULLMAC_AWDL
-    if (!pending->group && (pending->is_eth || (pending->radio_packet->data[0] & 0x0cu) == 8u))
+    if (pending->group && pending->is_eth)
+        switch_a3_awdl_note_discovery(pending->wlc, 0);
+    else if (!pending->group && (pending->is_eth || (pending->radio_packet->data[0] & 0x0cu) == 8u))
         switch_a3_awdl_note_data(pending->wlc, pending->is_eth ? pending->eth_bytes : pending->radio_packet->data + 4,
                                  0);
 #endif
@@ -819,7 +821,7 @@ static int switch_a3_tx_private(struct switch_a3_tx_packet *packet, uint16_t *sk
     if ((uint32_t)*skip + 14u > packet->length)
         return 0;
     const uint8_t *ethernet = packet->data + *skip;
-    return !switch_a3_memcmp(ethernet, marker, 6) && ethernet[12] == 0x88 && ethernet[13] == 0xb5;
+    return ethernet[12] == 0x88u && ethernet[13] == 0xb5u && !switch_a3_memcmp(ethernet, marker, 6);
 }
 
 static int switch_a3_tx_bound(const struct switch_a3_tx_state_data *s, struct switch_a3_tx_packet *packet, void *wlc)
@@ -893,11 +895,13 @@ int switch_a3_tx_ingress(void *source_device, void *destination_device, void *op
     struct switch_a3_tx_state_data *const s = switch_a3_tx_state;
     struct switch_a3_tx_packet *packet = opaque_packets, *head = NULL, *tail = NULL;
     const uint8_t had_waking = s ? s->waking : 0;
-    int wake = 0;
+    int wake = 0, saw_private = 0;
+    uint32_t en0_count = 0;
     while (packet) {
         struct switch_a3_tx_packet *next = packet->link ? switch_a3_tx_packets[packet->link] : NULL;
         uint16_t skip;
         if (switch_a3_tx_private(packet, &skip)) {
+            saw_private = 1;
             packet->link = 0;
             if (switch_a3_tx_bound(s, packet, wlc)) {
                 s->waking = 1;
@@ -907,18 +911,29 @@ int switch_a3_tx_ingress(void *source_device, void *destination_device, void *op
                 switch_a3_tx_packet_free(osh, packet, 1);
             }
         } else {
-            if (tail)
-                tail->link = packet->id;
-            else
-                head = packet;
-            tail = packet;
+            ++en0_count;
+            if (saw_private) {
+                if (tail)
+                    tail->link = packet->id;
+                else
+                    head = packet;
+                tail = packet;
+            } else {
+                if (!head)
+                    head = packet;
+                tail = packet;
+            }
         }
         packet = next;
     }
+    if (en0_count)
+        switch_a3_en0_activity += en0_count;
     if (wake) {
         s->waking = had_waking;
         switch_a3_tx_maybe_wake(s, wlc);
     }
+    if (!saw_private)
+        return opaque_packets ? switch_a3_tx_original(source_device, destination_device, opaque_packets) : 0;
     if (tail) {
         tail->link = 0;
         return switch_a3_tx_original(source_device, destination_device, head);

@@ -261,8 +261,10 @@ void SwitchWLAN::startApplyMac(const uint8_t target[6], MacSource source, bool n
     macOp_.done = done;
     macOp_.wasUp = status_.state == SWLAN_STA_UP;
     memcpy(macOp_.bssid, status_.bssid, 6);
-    if (macOp_.wasUp)
+    if (macOp_.wasUp) {
         status_.state = SWLAN_STA_ASSOC;
+        syncTxAccept();
+    }
     if (recovery_.canSubmit(up_, gone_, halted_) && mb_.flow() != swlan::Msgbuf::FLOW_CLOSED &&
         mb_.flow() != swlan::Msgbuf::FLOW_REFUSED && mb_.flowDeleteSubmit()) {
         macOp_.phase = MacOpPhase::kWaitFlowDel;
@@ -323,6 +325,7 @@ void SwitchWLAN::applyMacAfterFlowReopen()
         if (!op.rollback)
             arpOffloadApplyAsync();
         status_.state = SWLAN_STA_UP;
+        syncTxAccept();
         if (events_ && events_->tx_ready)
             events_->tx_ready();
     }
@@ -734,7 +737,7 @@ void SwitchWLAN::joinHandleEvent(const FwEvent &e)
         joinFsm_->phase = JoinFsm::Phase::kOpenFlow;
         cmdIntAsync(WLC_SET_PM, 0);
         if (mb_.flow() == swlan::Msgbuf::FLOW_CLOSED || mb_.flow() == swlan::Msgbuf::FLOW_REFUSED)
-            mb_.flowCreateSubmit(joinFsm_->bssid, mac_);
+            mb_.flowCreateSubmit(status_.bssid, mac_);
         if (mb_.flow() == swlan::Msgbuf::FLOW_PENDING) {
             joinTimer_->setTimeoutMS(kFlowWaitMs);
         } else {
@@ -789,7 +792,7 @@ void SwitchWLAN::joinAfterBssRead(bool ok, const swlan_bss &readBss)
         joinFsm_->phase = JoinFsm::Phase::kOpenFlow;
         cmdIntAsync(WLC_SET_PM, 0);
         if (mb_.flow() == swlan::Msgbuf::FLOW_CLOSED || mb_.flow() == swlan::Msgbuf::FLOW_REFUSED)
-            mb_.flowCreateSubmit(joinFsm_->bssid, mac_);
+            mb_.flowCreateSubmit(status_.bssid, mac_);
         if (mb_.flow() == swlan::Msgbuf::FLOW_PENDING) {
             joinTimer_->setTimeoutMS(kFlowWaitMs);
         } else {
@@ -819,6 +822,8 @@ void SwitchWLAN::joinAfterFlowOpen()
                    const uint32_t mhz = s->status_.freq_mhz;
                    const int32_t rssi = s->status_.signal_dbm;
                    s->status_.state = SWLAN_STA_UP;
+                   s->syncTxAccept();
+                   switch_wlan_net_lqm(rssi);
                    s->last_ = s->joinFsm_->params;
                    s->haveLast_ = true;
                    __atomic_store_n(&gSwitchWlanInfraFreq, mhz, __ATOMIC_RELEASE);
@@ -857,8 +862,9 @@ void SwitchWLAN::joinFinish(int result)
         __atomic_store_n(&gSwitchWlanInfraFreq, 0u, __ATOMIC_RELEASE);
         switch_bluetooth_awdl_changed();
         if (status_.state != SWLAN_STA_OFF)
-            status_.state = SWLAN_STA_IDLE;
-        status_.phy_mode = 0;
+            setStateLocked(SWLAN_STA_IDLE);
+        else
+            status_.phy_mode = 0;
         coexModeAsync();
     }
     status_.result = result;
@@ -989,8 +995,9 @@ void SwitchWLAN::startLeaveAsync()
             __atomic_store_n(&gSwitchWlanInfraFreq, 0u, __ATOMIC_RELEASE);
             switch_bluetooth_awdl_changed();
             if (s->status_.state != SWLAN_STA_OFF)
-                s->status_.state = SWLAN_STA_IDLE;
-            s->status_.phy_mode = 0;
+                s->setStateLocked(SWLAN_STA_IDLE);
+            else
+                s->status_.phy_mode = 0;
             s->coexModeAsync();
             s->leaveStationPause();
         }
@@ -1083,6 +1090,7 @@ void SwitchWLAN::startRoamReadBss()
                            memcpy(w->status_.bssid, roamed.bssid, 6);
                            w->status_.freq_mhz = roamed.freq_mhz;
                            w->status_.signal_dbm = roamed.signal_dbm;
+                           switch_wlan_net_lqm(roamed.signal_dbm);
                            w->status_.bw_mhz = roamed.bw_mhz;
                            w->status_.center = roamed.center;
                            w->status_.phy_mode = phyMode;

@@ -373,6 +373,7 @@ enum : uint16_t {
     OP_BCM_LE_META = 0xfce9,           // Broadcom LE meta VSC: sub-operation first (bluetoothd _BCM_LEMeta*)
     OP_BCM_MULTI_ADV_PARAMS = 0xfd4a,  // bluetoothd _BCM_SetMultipleAdvInstanceParams
     OP_ACCEPT_CONNECTION = 0x0409,     // Accept Connection Request {address, role} (SwitchBluetoothLinks.h)
+    OP_LINK_KEY_REPLY = 0x040b,        // Link Key Request Reply {address, key[16]} (SwitchBluetoothLinks.h)
     OP_DISCONNECT = 0x0406,            // Disconnect {handle, reason}: Command Status, then Disconnection Complete
 };
 
@@ -1046,6 +1047,31 @@ OSDefineMetaClassAndStructors(SwitchBluetooth, IOService)
 
     int gStagedState = kStagedUnread;  // atomic; gStaged is written before kStagedFound is stored (release)
     uint8_t gStaged[6];
+
+    // Leaf lock guarding gRailKeys between SwitchJoyConRail workloops and SwitchBluetooth's workloop.
+    IOSimpleLock *gRailKeyLock = nullptr;
+    switch_bt_rail_keys gRailKeys = {};
+
+    bool patchRailLinkKey(uint8_t *params, uint8_t length)
+    {
+        IOSimpleLock *lock = __atomic_load_n(&gRailKeyLock, __ATOMIC_ACQUIRE);
+        if (!lock)
+            return false;
+        IOSimpleLockLock(lock);
+        const bool patched = switch_bt_rail_key_patch(&gRailKeys, params, length);
+        IOSimpleLockUnlock(lock);
+        return patched;
+    }
+
+    void clearRailLinkKey(const uint8_t addr[6])
+    {
+        IOSimpleLock *lock = __atomic_load_n(&gRailKeyLock, __ATOMIC_ACQUIRE);
+        if (!lock)
+            return;
+        IOSimpleLockLock(lock);
+        switch_bt_rail_key_clear(&gRailKeys, addr);
+        IOSimpleLockUnlock(lock);
+    }
 
     // kStagedAddressPath, read with the kernel's context: true with a unicast address in `out`. A missing file is the
     // normal case (no dump staged); anything else is one line and no staged address.
@@ -2635,19 +2661,26 @@ errno_t SwitchBluetooth::clientCommand(uint8_t *packet, size_t size)
     if (!fwOffload && fixAdvertising(opcode, params, length))
         ++st.advFixed;
     if (opcode == SWITCH_COEX_OP_LE_SCAN_PARAMS && length >= 5 && length <= sizeof(rawLeScan)) {
-        const bool clamp = switch_coex_le_scan_should_clamp(swlan_awdl_active() != 0, swlan_awdl_infra_freq());
+        const unsigned clamp = switch_coex_le_scan_clamp_mode(swlan_awdl_active() != 0, swlan_awdl_infra_freq());
         memcpy(rawLeScan, params, length);
         rawLeScanLen = length;
         haveRawLeScan = true;
-        switch_coex_le_scan_shape(clamp, opcode, params, length);
+        switch_coex_le_scan_shape_mode(clamp, opcode, params, length);
         memcpy(appliedLeScan, params, length);
         haveAppliedLeScan = true;
     } else if (opcode == SWITCH_COEX_OP_LE_EXT_SCAN_PARAMS) {
-        const bool clamp = switch_coex_le_scan_should_clamp(swlan_awdl_active() != 0, swlan_awdl_infra_freq());
-        switch_coex_le_scan_shape(clamp, opcode, params, length);
+        const unsigned clamp = switch_coex_le_scan_clamp_mode(swlan_awdl_active() != 0, swlan_awdl_infra_freq());
+        switch_coex_le_scan_shape_mode(clamp, opcode, params, length);
     }
     if (opcode == OP_ACCEPT_CONNECTION && acceptAsCentral(params, length))
         ++st.central;
+    if (opcode == OP_LINK_KEY_REPLY && patchRailLinkKey(params, length)) {
+#if DEVELOPMENT || DEBUG
+        char a[18];
+        switch_bt_format_addr(a, params);
+        os_log(OS_LOG_DEFAULT, "SwitchBluetooth: substituted current rail link key for %s", a);
+#endif
+    }
 #if DEVELOPMENT || DEBUG
     traceCommand(opcode, params, length, false);
     linkCommand(opcode, params, length);
@@ -2951,8 +2984,8 @@ void SwitchBluetooth::coexSync()
         if (haveRawLeScan && rawLeScanLen >= 5 && rawLeScanLen <= sizeof(rawLeScan)) {
             uint8_t target[sizeof(rawLeScan)];
             memcpy(target, rawLeScan, rawLeScanLen);
-            switch_coex_le_scan_shape(switch_coex_le_scan_should_clamp(swlan_awdl_active() != 0, infra),
-                                      SWITCH_COEX_OP_LE_SCAN_PARAMS, target, rawLeScanLen);
+            switch_coex_le_scan_shape_mode(switch_coex_le_scan_clamp_mode(swlan_awdl_active() != 0, infra),
+                                           SWITCH_COEX_OP_LE_SCAN_PARAMS, target, rawLeScanLen);
             if (!haveAppliedLeScan || memcmp(target, appliedLeScan, rawLeScanLen) != 0) {
                 switch_bt_hci_seq_start_coex_scan(&hciSeq, leScanning, leScanFilterDup, target, rawLeScanLen);
                 queued = true;
@@ -3137,6 +3170,10 @@ void SwitchBluetooth::linkEvent(uint8_t code, uint32_t length)
             l->encrypted = p[3];
         break;
     }
+    case SWITCH_BT_EV_LINK_KEY_NOTIFICATION:
+        if (length >= 23)
+            clearRailLinkKey(p);
+        break;
     default:
         break;
     }
@@ -5181,6 +5218,18 @@ bool bluetoothDisabled()
 }
 }  // namespace
 
+extern "C" void switch_bluetooth_rail_link_key(const uint8_t address[6], const uint8_t key[16])
+{
+    IOSimpleLock *lock = __atomic_load_n(&gRailKeyLock, __ATOMIC_ACQUIRE);
+    if (!lock)
+        return;
+    uint8_t hciAddr[6];
+    switch_bt_addr_from_display(hciAddr, address);
+    IOSimpleLockLock(lock);
+    switch_bt_rail_key_set(&gRailKeys, hciAddr, key);
+    IOSimpleLockUnlock(lock);
+}
+
 extern "C" int switch_bluetooth_start(void)
 {
     if (bluetoothDisabled())
@@ -5188,6 +5237,7 @@ extern "C" int switch_bluetooth_start(void)
     static volatile bool started;
     if (__atomic_exchange_n(&started, true, __ATOMIC_ACQ_REL))
         return 0;
+    __atomic_store_n(&gRailKeyLock, IOSimpleLockAlloc(), __ATOMIC_RELEASE);
     publishAddress();
     publishBtwake();
     thread_t thread = THREAD_NULL;

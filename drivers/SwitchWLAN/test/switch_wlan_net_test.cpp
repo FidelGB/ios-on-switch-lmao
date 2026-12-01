@@ -47,6 +47,8 @@ std::vector<swlan_tcp_keepalive> gTcpKeepaliveFixture;
 ifnet_t gTcpTimeoutIfp;
 std::vector<swlan_tcp_keepalive> gTcpTimeoutCalls;
 int gTcpTimeoutReturn;
+bool gDeferEn0Rx;
+unsigned gEn0RxSignals;
 
 std::vector<uint8_t> frame(uint32_t serial, size_t length)
 {
@@ -122,8 +124,12 @@ void reset()
     gTcpTimeoutIfp = nullptr;
     gTcpTimeoutCalls.clear();
     gTcpTimeoutReturn = 0;
+    gDeferEn0Rx = false;
+    gEn0RxSignals = 0;
     gInterface.attached = true;
     gInterface.outputHalted = true;
+    gInterface.flushes = 0;
+    gInterface.flushSizes.clear();
     gInterface.ifp = {};
     gController.onSetLinkStatus = {};
     for (mbuf_t m : gInterface.delivered)
@@ -286,6 +292,14 @@ void swlan::net::mac_changed(const uint8_t mac[6])
 bool swlan::net::signal_en0_events()
 {
     return false;
+}
+
+bool swlan::net::signal_en0_rx()
+{
+    if (!gDeferEn0Rx)
+        return false;
+    ++gEn0RxSignals;
+    return true;
 }
 
 void swlan::net::signal_addr_sync()
@@ -590,6 +604,8 @@ TEST_F(NetTest, SetLladdrValidatesAndNotifiesRadio)
 TEST_F(NetTest, AttachedStartsAddrMonitorAndForwardsIpv4AndIpv6Addresses)
 {
     swlan::net::attached(&gInterface.ifp);
+    EXPECT_EQ(gInterface.ifp.enqueueMultiQlen, 16u);
+    EXPECT_EQ(gInterface.ifp.enqueueMultiTimeoutUs, 400u);
     ASSERT_EQ(gAddrMonitorIfp, &gInterface.ifp);
     ASSERT_NE(gAddrMonitorV4Cb, nullptr);
     ASSERT_NE(gAddrMonitorV6Cb, nullptr);
@@ -633,7 +649,7 @@ TEST_F(NetTest, AttachRxLoanWrapsBufferDirectlyAndReleasesOnFree)
 
     EXPECT_EQ(swlan::net::attachRxLoan(dmaBuf.data(), kOff, 13, dmaBuf.size(), 12, release, &released), nullptr);
     EXPECT_EQ(swlan::net::attachRxLoan(dmaBuf.data(), 2000, 64, dmaBuf.size(), 12, release, &released), nullptr);
-    EXPECT_EQ(swlan::net::attachRxLoan(dmaBuf.data(), kOff, payload.size(), dmaBuf.size(), 512, release, &released),
+    EXPECT_EQ(swlan::net::attachRxLoan(dmaBuf.data(), kOff, payload.size(), dmaBuf.size(), 2048, release, &released),
               nullptr);
     gMbufExhausted = true;
     EXPECT_EQ(swlan::net::attachRxLoan(dmaBuf.data(), kOff, payload.size(), dmaBuf.size(), 12, release, &released),
@@ -769,4 +785,109 @@ TEST_F(NetTest, GetTcpKaoMaxReportsFirmwareSessionLimit)
     struct ifreq ifr = {};
     EXPECT_EQ(swlan::net::get_tcp_kao_max(&ifr), 0);
     EXPECT_EQ(ifr.ifr_tcp_kao_max, SWLAN_TCPKA_MAX_SESSIONS);
+}
+
+TEST_F(NetTest, DualRatesAndLinkQualityReportToInterfaceAndIfnet)
+{
+    swlan::net::set_link(true);
+    switch_wlan_net_rates(65000000ULL, 866500000ULL, 866500000ULL, 866500000ULL);
+    switch_wlan_net_lqm(-46);
+    ASSERT_FALSE(gController.reports.empty());
+    EXPECT_EQ(gController.reports.back().speed, 866500000ULL);
+    EXPECT_EQ(gInterface.rateOutMax, 866500000ULL);
+    EXPECT_EQ(gInterface.rateInMax, 866500000ULL);
+    EXPECT_EQ(gInterface.rateOutEff, 65000000ULL);
+    EXPECT_EQ(gInterface.rateInEff, 866500000ULL);
+    EXPECT_EQ(gInterface.ifp.linkQuality, 100);
+
+    switch_wlan_net_lqm(-72);
+    EXPECT_EQ(gInterface.ifp.linkQuality, 50);
+    switch_wlan_net_lqm(-88);
+    EXPECT_EQ(gInterface.ifp.linkQuality, 10);
+    swlan::net::set_link(false);
+    EXPECT_EQ(gInterface.ifp.linkQuality, -2);
+    EXPECT_EQ(gInterface.rateInMax, 0ULL);
+    EXPECT_EQ(gInterface.rateOutMax, 0ULL);
+}
+
+TEST_F(NetTest, LargeRxBurstSplitsFlushesWithinCompatRingLimit)
+{
+    constexpr uint32_t kTotal = 250;
+    std::vector<std::vector<uint8_t>> expected;
+    expected.reserve(kTotal);
+    for (uint32_t i = 0; i < kTotal; ++i) {
+        expected.push_back(frame(i, 64 + (i * 19) % 1400));
+        gEvents->rx(expected.back().data(), expected.back().size());
+    }
+    gEvents->rx_flush();
+
+    ASSERT_EQ(gInterface.delivered.size(), kTotal);
+    ASSERT_EQ(gInterface.flushSizes.size(), 3u);
+    EXPECT_EQ(gInterface.flushSizes[0], 96u);
+    EXPECT_EQ(gInterface.flushSizes[1], 96u);
+    EXPECT_EQ(gInterface.flushSizes[2], 58u);
+    for (uint32_t i = 0; i < kTotal; ++i)
+        ASSERT_EQ(received(gInterface.delivered[i]), expected[i]) << "frame " << i;
+}
+
+TEST_F(NetTest, DeferredRxRingCapsBackpressureAndYieldsPerBatch)
+{
+    constexpr uint32_t kCap = 1024;
+    constexpr uint32_t kOverflow = 16;
+    gDeferEn0Rx = true;
+
+    std::vector<std::vector<uint8_t>> dmaPool(kCap + kOverflow, std::vector<uint8_t>(2048, 0));
+    std::vector<std::vector<uint8_t>> expected;
+    expected.reserve(kCap);
+    std::vector<uint32_t> released;
+    const auto release = [](void *ctx, uint32_t id) {
+        static_cast<std::vector<uint32_t> *>(ctx)->push_back(id);
+    };
+
+    swlan_net_counters before = {}, after = {};
+    switch_wlan_net_counters(&before);
+
+    for (uint32_t i = 0; i < kCap + kOverflow; ++i) {
+        auto f = frame(i, 128 + (i % 64));
+        memcpy(dmaPool[i].data() + 18, f.data(), f.size());
+        const bool loaned = gEvents->rx_loan(dmaPool[i].data(), 18, f.size(), dmaPool[i].size(), i, release, &released);
+        if (i < kCap) {
+            ASSERT_TRUE(loaned) << "slot " << i;
+            expected.push_back(std::move(f));
+        } else {
+            EXPECT_FALSE(loaned) << "overflow slot " << i;
+            gEvents->rx(f.data(), f.size());
+        }
+    }
+    gEvents->rx_flush();
+    EXPECT_EQ(gEn0RxSignals, 1u);
+    EXPECT_TRUE(gInterface.delivered.empty());
+
+    switch_wlan_net_counters(&after);
+    EXPECT_EQ(after.rx_input_errors - before.rx_input_errors, kOverflow);
+
+    unsigned steps = 0;
+    while (gInterface.delivered.size() < kCap) {
+        const size_t prevDelivered = gInterface.delivered.size();
+        const unsigned prevSignals = gEn0RxSignals;
+        swlan::net::drain_en0_rx();
+        const size_t delta = gInterface.delivered.size() - prevDelivered;
+        EXPECT_GT(delta, 0u);
+        EXPECT_LE(delta, 96u);
+        if (gInterface.delivered.size() < kCap)
+            EXPECT_EQ(gEn0RxSignals, prevSignals + 1u);
+        else
+            EXPECT_EQ(gEn0RxSignals, prevSignals);
+        ASSERT_LT(++steps, 32u);
+    }
+
+    ASSERT_EQ(gInterface.delivered.size(), kCap);
+    for (uint32_t i = 0; i < kCap; ++i)
+        ASSERT_EQ(received(gInterface.delivered[i]), expected[i]) << "frame " << i;
+
+    for (mbuf_t m : gInterface.delivered)
+        mbuf_freem(m);
+    gInterface.delivered.clear();
+    EXPECT_EQ(released.size(), kCap);
+    EXPECT_EQ(gMbufLive, 0u);
 }

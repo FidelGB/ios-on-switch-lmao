@@ -26,6 +26,9 @@ inline void *kernel_task = nullptr;
 // The driver's register accesses: the harness counts them per block (the chip's RAM is the only Mmio Msgbuf uses).
 void swlan_test_mmio(const void *mmio, char kind, uint32_t offset);
 #define SWLAN_MMIO_TRACE(mmio, kind, offset) swlan_test_mmio(mmio, kind, offset)
+// Host tests run at EL0 where ARM64 DC IVAC traps; cache maintenance is a no-op on coherent host memory.
+#define SWITCH_DCACHE_OP(op, address) ((void)(address))
+#define SWITCH_DCACHE_BARRIER()       __asm__ volatile("" ::: "memory")
 
 inline std::vector<std::string> gLog;
 

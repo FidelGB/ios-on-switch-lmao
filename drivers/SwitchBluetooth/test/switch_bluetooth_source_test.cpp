@@ -110,4 +110,15 @@ TEST(SwitchBluetoothSource, EventDrivenWorkLoopNoSleepsOrLocks)
     EXPECT_THAT(source, Not(HasSubstr("thread_call_allocate")));
 }
 
+TEST(SwitchBluetoothSource, RailLinkKeysPatchRepliesAndClearOnOtaNotification)
+{
+    const std::string source = SourceText("../SwitchBluetooth.cpp");
+    const auto cmd = switch_ios::test::Block(source, "errno_t SwitchBluetooth::clientCommand(");
+    EXPECT_TRUE(cmd.has("OP_LINK_KEY_REPLY"));
+    EXPECT_TRUE(cmd.has("patchRailLinkKey(params, length)"));
+    const auto ev = switch_ios::test::Block(source, "void SwitchBluetooth::linkEvent(");
+    EXPECT_TRUE(ev.has("SWITCH_BT_EV_LINK_KEY_NOTIFICATION"));
+    EXPECT_TRUE(ev.has("clearRailLinkKey(p)"));
+}
+
 }  // namespace

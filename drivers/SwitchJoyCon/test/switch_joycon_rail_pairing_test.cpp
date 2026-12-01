@@ -115,4 +115,42 @@ TEST(SwitchJoyConRailLifecycle, HidReportCopyButtonsKickAndHelperCleanup)
     EXPECT_THAT(nfc, HasSubstr("dispatch_release(group)"));
 }
 
+TEST(SwitchJoyConRailPairing, RailKeysHandedToBluetoothAndSupersededRecordsSkipped)
+{
+    const std::string rail = SourceText("../SwitchJoyConRail.cpp");
+    const std::string finish = Body(rail, "void SwitchJoyConRail::finishPairing(");
+    const size_t notify = finish.find("switch_bluetooth_rail_link_key(s.mac, s.key);");
+    const size_t publish = finish.find("publishPairing(s, how);");
+    ASSERT_NE(notify, std::string::npos);
+    ASSERT_NE(publish, std::string::npos);
+    EXPECT_LT(notify, publish);
+
+    const std::string worker = Body(rail, "void SwitchJoyConRail::hidWorker(");
+    const size_t mark = worker.find("oldRecord->setProperty(\"Superseded\", true);");
+    const size_t term = worker.find("oldRecord->terminate();");
+    ASSERT_NE(mark, std::string::npos);
+    ASSERT_NE(term, std::string::npos);
+    EXPECT_LT(mark, term);
+
+    const std::string pubRecord = Body(rail, "void SwitchJoyConRail::publishPairingRecord(");
+    const size_t dropMark = pubRecord.find("drop->setProperty(\"Superseded\", true);");
+    const size_t dropTerm = pubRecord.find("drop->terminate();");
+    ASSERT_NE(dropMark, std::string::npos);
+    ASSERT_NE(dropTerm, std::string::npos);
+    EXPECT_LT(dropMark, dropTerm);
+
+    const std::string helper = SourceText("../helper/joyconpaird.c");
+    EXPECT_THAT(Body(helper, "static void sessionEvent("), HasSubstr("bluetoothReady()"));
+    EXPECT_THAT(Body(helper, "static bool bluetoothReady("), HasSubstr("BTLocalDeviceGetModulePower"));
+    EXPECT_THAT(Body(helper, "static bool bluetoothReady("), HasSubstr("bluetoothPowerIsOn(power)"));
+    EXPECT_THAT(Body(helper, "static bool bluetoothPowerIsOn("), HasSubstr("kPowerStateOn"));
+    EXPECT_THAT(Body(helper, "static bool bluetoothPowerIsOn("), HasSubstr("kPowerStateUnknown"));
+    EXPECT_THAT(helper, HasSubstr("0xcafebabe"));
+    EXPECT_THAT(Body(helper, "static void matched("), HasSubstr("recordSuperseded("));
+    EXPECT_THAT(Body(helper, "int main("), HasSubstr("QOS_CLASS_USER_INITIATED"));
+
+    const std::string plist = SourceText("../helper/com.brunostjohn.switch.joyconpaird.plist");
+    EXPECT_THAT(plist, HasSubstr("<key>ProcessType</key>\n\t<string>Interactive</string>"));
+}
+
 }  // namespace

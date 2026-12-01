@@ -16,6 +16,8 @@
 #include "SwitchWLANNet.h"
 #include "SwitchWLANStation.h"
 
+extern "C" void ifnet_enqueue_multi_setup(ifnet_t ifp, uint16_t delay_qlen, uint16_t delay_timeout);
+
 namespace {
 
 // IONetworkMedium.h (IONetworkingFamily 3.4): IFM_AVALID, IFM_ACTIVE.
@@ -25,9 +27,19 @@ IOEthernetController *gController;
 IOEthernetInterface *gInterface;
 uint32_t gRxFrames, gRxErrors, gRxNoBuffer, gTxOversize, gTxStarts, gTxBatches, gRxBatches;
 
+constexpr int kIfnetLqmOff = -2;
+constexpr int kIfnetLqmUnknown = -1;
+constexpr int kIfnetLqmBad = 10;
+constexpr int kIfnetLqmPoor = 50;
+constexpr int kIfnetLqmGood = 100;
+
 uint32_t gStarted;
 uint32_t gLinkUp;
-uint64_t gLinkBps;
+uint64_t gLinkTxBps;
+uint64_t gLinkRxBps;
+uint64_t gLinkTxMaxBps;
+uint64_t gLinkRxMaxBps;
+int32_t gLinkLqm = kIfnetLqmUnknown;
 uint32_t gLinkGen;
 uint32_t gLinkRatePending;
 uint64_t gActiveMacPacked;
@@ -71,11 +83,26 @@ void report_link()
     IOEthernetController *controller = __atomic_load_n(&gController, __ATOMIC_ACQUIRE);
     if (!controller)
         return;
+    IOEthernetInterface *interface = __atomic_load_n(&gInterface, __ATOMIC_ACQUIRE);
     for (;;) {
         const uint32_t gen = __atomic_load_n(&gLinkGen, __ATOMIC_ACQUIRE);
         const bool up = __atomic_load_n(&gLinkUp, __ATOMIC_ACQUIRE) != 0u;
-        const uint64_t bps = __atomic_load_n(&gLinkBps, __ATOMIC_ACQUIRE);
-        controller->setLinkStatus(kIONetworkLinkValid | (up ? kIONetworkLinkActive : 0), nullptr, up ? bps : 0);
+        const uint64_t txEff = __atomic_load_n(&gLinkTxBps, __ATOMIC_ACQUIRE);
+        const uint64_t rxEff = __atomic_load_n(&gLinkRxBps, __ATOMIC_ACQUIRE);
+        const uint64_t txMax = __atomic_load_n(&gLinkTxMaxBps, __ATOMIC_ACQUIRE);
+        const uint64_t rxMax = __atomic_load_n(&gLinkRxMaxBps, __ATOMIC_ACQUIRE);
+        const int32_t lqm = __atomic_load_n(&gLinkLqm, __ATOMIC_ACQUIRE);
+        uint64_t linkBps = txEff > rxEff ? txEff : rxEff;
+        if (txMax > linkBps)
+            linkBps = txMax;
+        if (rxMax > linkBps)
+            linkBps = rxMax;
+        controller->setLinkStatus(kIONetworkLinkValid | (up ? kIONetworkLinkActive : 0), nullptr, up ? linkBps : 0);
+        if (interface)
+            interface->reportDataTransferRates(up ? (txMax ? txMax : linkBps) : 0, up ? (rxMax ? rxMax : linkBps) : 0,
+                                               up ? txEff : 0, up ? rxEff : 0);
+        if (ifnet_t ifp = swlan::net::ifnet())
+            (void)ifnet_set_link_quality(ifp, up ? lqm : kIfnetLqmOff);
         if (__atomic_load_n(&gLinkGen, __ATOMIC_ACQUIRE) == gen)
             break;
     }
@@ -114,48 +141,75 @@ void on_addr_wake()
     swlan::net::signal_addr_sync();
 }
 
-constexpr unsigned kRxLoanSlots = 512;
+constexpr unsigned kRxLoanSlots = 2048;
+// SPSC handoff from SwitchWLAN::loop_ to gNetLoop so FlowSwitch RX never stalls RXPOST refill or TX submission.
+// Cap < (kRxLoanSlots - 255 posted - kRxFlushBatch) keeps spare DMA buffers available; batch < 127 fits Skywalk's
+// compat Wi-Fi RX ring (SK_NETIF_COMPAT_WIF_RX_RING_SZ = 128) without truncating a flush.
+constexpr uint32_t kRxRingCap = 1024u;
+constexpr uint32_t kRxRingMask = kRxRingCap - 1u;
+constexpr uint32_t kRxFlushBatch = 96u;
+static_assert((kRxRingCap & kRxRingMask) == 0u, "kRxRingCap must be a power of two");
 
-struct RxLoanSlot {
-    swlan_rx_release_fn release;
-    void *context;
-    uint32_t id;
-};
+mbuf_t gRxRing[kRxRingCap];
+uint32_t gRxRingHead;
+uint32_t gRxRingTail;
 
-RxLoanSlot gRxLoanSlots[kRxLoanSlots];
+swlan_rx_release_fn gRxLoanRelease;
+void *gRxLoanContext;
 
 void rx_cluster_free(caddr_t, u_int, caddr_t arg)
 {
-    auto *slot = reinterpret_cast<RxLoanSlot *>(arg);
-    if (slot && slot->release)
-        slot->release(slot->context, slot->id);
+    const uint32_t id = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg));
+    if (swlan_rx_release_fn release = __atomic_load_n(&gRxLoanRelease, __ATOMIC_ACQUIRE))
+        release(__atomic_load_n(&gRxLoanContext, __ATOMIC_RELAXED), id);
+}
+
+bool rx_ring_full()
+{
+    const uint32_t head = __atomic_load_n(&gRxRingHead, __ATOMIC_RELAXED);
+    const uint32_t tail = __atomic_load_n(&gRxRingTail, __ATOMIC_ACQUIRE);
+    return head - tail >= kRxRingCap;
+}
+
+bool rx_ring_push(mbuf_t m)
+{
+    const uint32_t head = __atomic_load_n(&gRxRingHead, __ATOMIC_RELAXED);
+    const uint32_t tail = __atomic_load_n(&gRxRingTail, __ATOMIC_ACQUIRE);
+    if (head - tail >= kRxRingCap)
+        return false;
+    gRxRing[head & kRxRingMask] = m;
+    __atomic_store_n(&gRxRingHead, head + 1u, __ATOMIC_RELEASE);
+    return true;
 }
 
 // Work loop only: zero-copy receive directly from a loaned SMMU-mapped DMA buffer.
 bool on_rx_loan(uint8_t *base, uint32_t offset, size_t length, size_t buffer_size, uint32_t id,
                 swlan_rx_release_fn release, void *release_context)
 {
-    if (!gInterface || !base || !release || id >= kRxLoanSlots || length < 14 || offset > buffer_size ||
-        length > buffer_size - offset)
+    if (!__atomic_load_n(&gInterface, __ATOMIC_ACQUIRE) || !base || !release || id >= kRxLoanSlots || length < 14 ||
+        offset > buffer_size || length > buffer_size - offset || rx_ring_full())
         return false;
     mbuf_t m = swlan::net::attachRxLoan(base, offset, length, buffer_size, id, release, release_context);
     if (!m) {
-        ++gRxNoBuffer;
+        __atomic_fetch_add(&gRxNoBuffer, 1u, __ATOMIC_RELAXED);
         return false;
     }
-    if (gInterface->enqueueInputPacket(m) == kIOReturnSuccess) {
-        ++gRxFrames;
-    } else {
-        ++gRxErrors;
+    if (!rx_ring_push(m)) {
+        mbuf_freem(m);
+        __atomic_fetch_add(&gRxErrors, 1u, __ATOMIC_RELAXED);
     }
     return true;
 }
 
-// Work loop only: a received frame onto the interface's input queue.
+// Work loop only: copy a received frame onto the handoff ring.
 void on_rx(const uint8_t *eth, size_t length)
 {
-    if (!gInterface || length < 14)
+    if (!__atomic_load_n(&gInterface, __ATOMIC_ACQUIRE) || length < 14)
         return;
+    if (rx_ring_full()) {
+        __atomic_fetch_add(&gRxErrors, 1u, __ATOMIC_RELAXED);
+        return;
+    }
 
     // Two bytes ahead of the Ethernet header put the IP header on a 4-byte boundary. The packet may come back as a
     // chain: each buffer gets only what fits in it (sheng i469: setting the whole length on the first one let the stack
@@ -166,7 +220,7 @@ void on_rx(const uint8_t *eth, size_t length)
 
     mbuf_t m = nullptr;
     if (mbuf_allocpacket(MBUF_DONTWAIT, length + Align, nullptr, &m) || !m) {
-        gRxNoBuffer++;
+        __atomic_fetch_add(&gRxNoBuffer, 1u, __ATOMIC_RELAXED);
         return;
     }
     size_t done = 0;
@@ -186,23 +240,23 @@ void on_rx(const uint8_t *eth, size_t length)
         first = false;
     }
     if (done != length) {
-        gRxNoBuffer++;
+        __atomic_fetch_add(&gRxNoBuffer, 1u, __ATOMIC_RELAXED);
         mbuf_freem(m);
         return;
     }
     mbuf_pkthdr_setlen(m, length);
-    if (gInterface->enqueueInputPacket(m) == kIOReturnSuccess) {
-        ++gRxFrames;
-    } else {
-        ++gRxErrors;
+    if (!rx_ring_push(m)) {
+        mbuf_freem(m);
+        __atomic_fetch_add(&gRxErrors, 1u, __ATOMIC_RELAXED);
     }
 }
 
-// Work loop, after each interrupt's frames: one input-thread wakeup for them all.
 void on_rx_flush()
 {
-    if (gInterface && gInterface->flushInputQueue())
-        ++gRxBatches;
+    if (__atomic_load_n(&gRxRingHead, __ATOMIC_RELAXED) == __atomic_load_n(&gRxRingTail, __ATOMIC_ACQUIRE))
+        return;
+    if (!swlan::net::signal_en0_rx())
+        swlan::net::drain_en0_rx();
 }
 
 // Work loop: the radio has room again (or the station is up): en0's start thread runs again.
@@ -319,6 +373,7 @@ void swlan::net::attached(ifnet_t ifp)
 {
     if (!ifp)
         return;
+    ifnet_enqueue_multi_setup(ifp, 16, 400);
     const int err = switch_wlan_addr_monitor_start(ifp, on_host_ipv4, on_host_ipv6, on_addr_wake);
     if (err)
         IOLog("SwitchWLAN: en0 address monitor failed to start (%d)\n", err);
@@ -352,9 +407,11 @@ IOReturn swlan::net::output(IOEthernetInterface *interface)
         const unsigned room = switch_wlan_tx_room();
         if (!room)
             return kIOReturnNoResources;
-        if (!gTxHeld) {
+        const bool fresh = !gTxHeld;
+        const unsigned take = room < kTxBatch ? room : kTxBatch;
+        if (fresh) {
             mbuf_t head = nullptr;
-            const IOReturn r = interface->dequeueOutputPackets(room < kTxBatch ? room : kTxBatch, &head);
+            const IOReturn r = interface->dequeueOutputPackets(take, &head);
             if (r != kIOReturnSuccess || !head)
                 return r == kIOReturnSuccess ? kIOReturnNoFrames : r;
             gTxHeld = head;
@@ -366,6 +423,8 @@ IOReturn swlan::net::output(IOEthernetInterface *interface)
         __atomic_fetch_add(&gTxBatches, 1u, __ATOMIC_RELAXED);
         if (gTxHeld && !c.packets && !c.dropped)
             return kIOReturnNoResources;
+        if (!gTxHeld && fresh && c.packets + c.dropped < take)
+            return kIOReturnNoFrames;
     }
 }
 
@@ -415,6 +474,41 @@ void swlan::net::drain_en0_events()
     }
     if (__atomic_exchange_n(&gLinkRatePending, 0u, __ATOMIC_ACQ_REL))
         report_link();
+}
+
+void swlan::net::drain_en0_rx()
+{
+    IOEthernetInterface *interface = __atomic_load_n(&gInterface, __ATOMIC_ACQUIRE);
+    for (;;) {
+        uint32_t tail = __atomic_load_n(&gRxRingTail, __ATOMIC_RELAXED);
+        const uint32_t head = __atomic_load_n(&gRxRingHead, __ATOMIC_ACQUIRE);
+        if (tail == head)
+            return;
+        uint32_t taken = 0;
+        uint32_t enqueued = 0;
+        while (tail != head && taken < kRxFlushBatch) {
+            mbuf_t m = gRxRing[tail & kRxRingMask];
+            gRxRing[tail & kRxRingMask] = nullptr;
+            ++tail;
+            ++taken;
+            if (!interface) {
+                mbuf_freem(m);
+                __atomic_fetch_add(&gRxErrors, 1u, __ATOMIC_RELAXED);
+            } else if (interface->enqueueInputPacket(m) == kIOReturnSuccess) {
+                __atomic_fetch_add(&gRxFrames, 1u, __ATOMIC_RELAXED);
+                ++enqueued;
+            } else {
+                __atomic_fetch_add(&gRxErrors, 1u, __ATOMIC_RELAXED);
+            }
+        }
+        __atomic_store_n(&gRxRingTail, tail, __ATOMIC_RELEASE);
+        if (enqueued && interface->flushInputQueue())
+            __atomic_fetch_add(&gRxBatches, 1u, __ATOMIC_RELAXED);
+        if (__atomic_load_n(&gRxRingHead, __ATOMIC_ACQUIRE) == tail)
+            return;
+        if (swlan::net::signal_en0_rx())
+            return;
+    }
 }
 
 void swlan::net::set_link(bool up)
@@ -508,10 +602,12 @@ mbuf_t swlan::net::attachRxLoan(uint8_t *base, uint32_t offset, size_t length, s
     mbuf_t m = nullptr;
     if (mbuf_gethdr(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m) || !m)
         return nullptr;
-    RxLoanSlot &slot = gRxLoanSlots[id];
-    slot = {release, releaseContext, id};
+    if (__atomic_load_n(&gRxLoanContext, __ATOMIC_RELAXED) != releaseContext)
+        __atomic_store_n(&gRxLoanContext, releaseContext, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&gRxLoanRelease, __ATOMIC_RELAXED) != release)
+        __atomic_store_n(&gRxLoanRelease, release, __ATOMIC_RELEASE);
     if (mbuf_attachcluster(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m, reinterpret_cast<caddr_t>(base), rx_cluster_free,
-                           bufferSize, reinterpret_cast<caddr_t>(&slot))) {
+                           bufferSize, reinterpret_cast<caddr_t>(static_cast<uintptr_t>(id)))) {
         mbuf_freem(m);
         return nullptr;
     }
@@ -522,22 +618,48 @@ mbuf_t swlan::net::attachRxLoan(uint8_t *base, uint32_t offset, size_t length, s
 
 extern "C" void switch_wlan_net_counters(struct swlan_net_counters *out)
 {
-    out->rx_input = gRxFrames;
-    out->rx_no_mbuf = gRxNoBuffer;
-    out->rx_input_errors = gRxErrors;
+    out->rx_input = __atomic_load_n(&gRxFrames, __ATOMIC_RELAXED);
+    out->rx_no_mbuf = __atomic_load_n(&gRxNoBuffer, __ATOMIC_RELAXED);
+    out->rx_input_errors = __atomic_load_n(&gRxErrors, __ATOMIC_RELAXED);
     out->tx_oversize = __atomic_load_n(&gTxOversize, __ATOMIC_RELAXED);
     out->tx_starts = __atomic_load_n(&gTxStarts, __ATOMIC_RELAXED);
     out->tx_batches = __atomic_load_n(&gTxBatches, __ATOMIC_RELAXED);
-    out->rx_batches = gRxBatches;
+    out->rx_batches = __atomic_load_n(&gRxBatches, __ATOMIC_RELAXED);
 }
 
-// The link's transmit PHY rate: the controller's IOLinkSpeed and the ifnet's bandwidths.
+extern "C" void switch_wlan_net_rates(uint64_t tx_bps, uint64_t rx_bps, uint64_t max_tx_bps, uint64_t max_rx_bps)
+{
+    if ((!tx_bps && !rx_bps && !max_tx_bps && !max_rx_bps) || !__atomic_load_n(&gStarted, __ATOMIC_ACQUIRE))
+        return;
+    const uint64_t txMax = max_tx_bps >= tx_bps ? max_tx_bps : tx_bps;
+    const uint64_t rxMax = max_rx_bps >= rx_bps ? max_rx_bps : rx_bps;
+    const uint64_t pTx = __atomic_exchange_n(&gLinkTxBps, tx_bps, __ATOMIC_ACQ_REL);
+    const uint64_t pRx = __atomic_exchange_n(&gLinkRxBps, rx_bps, __ATOMIC_ACQ_REL);
+    const uint64_t pTxMax = __atomic_exchange_n(&gLinkTxMaxBps, txMax, __ATOMIC_ACQ_REL);
+    const uint64_t pRxMax = __atomic_exchange_n(&gLinkRxMaxBps, rxMax, __ATOMIC_ACQ_REL);
+    if (pTx == tx_bps && pRx == rx_bps && pTxMax == txMax && pRxMax == rxMax)
+        return;
+    __atomic_fetch_add(&gLinkGen, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gLinkRatePending, 1u, __ATOMIC_RELEASE);
+    if (!swlan::net::signal_en0_events()) {
+        __atomic_store_n(&gLinkRatePending, 0u, __ATOMIC_RELAXED);
+        report_link();
+    }
+}
+
 extern "C" void switch_wlan_net_rate(uint64_t bps)
 {
-    if (!bps || !__atomic_load_n(&gStarted, __ATOMIC_ACQUIRE))
+    switch_wlan_net_rates(bps, bps, bps, bps);
+}
+
+extern "C" void switch_wlan_net_lqm(int32_t rssi_dbm)
+{
+    if (!__atomic_load_n(&gStarted, __ATOMIC_ACQUIRE))
         return;
-    const uint64_t prev = __atomic_exchange_n(&gLinkBps, bps, __ATOMIC_ACQ_REL);
-    if (prev == bps)
+    const int32_t next = rssi_dbm == 0
+                             ? kIfnetLqmUnknown
+                             : (rssi_dbm >= -65 ? kIfnetLqmGood : (rssi_dbm >= -80 ? kIfnetLqmPoor : kIfnetLqmBad));
+    if (__atomic_exchange_n(&gLinkLqm, next, __ATOMIC_ACQ_REL) == next)
         return;
     __atomic_fetch_add(&gLinkGen, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gLinkRatePending, 1u, __ATOMIC_RELEASE);

@@ -369,12 +369,15 @@ public:
     static void onJoinTimer(OSObject *owner, IOTimerEventSource *sender);
     static void onA3ExpiryTimer(OSObject *owner, IOTimerEventSource *sender);
     static void onAwdlTimer(OSObject *owner, IOTimerEventSource *sender);
+    static void onCoalesceTimer(OSObject *owner, IOTimerEventSource *sender);
+    static void msiAckThunk(void *context);
 
     static void onEvent(void *context, const swlan::Event &event);
     static void onFrame(void *context, const uint8_t *frame, size_t length, uint8_t ifidx, uint8_t kind);
     static bool onFrameLoan(void *context, uint8_t *base, uint32_t offset, size_t length, size_t bufferSize,
                             uint32_t id, uint8_t ifidx, uint8_t kind, swlan::Msgbuf::RxReleaseFn release,
                             void *releaseContext);
+    static void onRxFlush(void *context);
 
     // Boot / recovery / watchdog (SwitchWLAN.cpp).
     void dispatch();
@@ -388,12 +391,34 @@ public:
     void finishBootSuccess();
     void disableMsi();
     void attachInterrupt();
+    void serviceInterrupt(bool fromMsi);
+    void exitCoalesceLocked(bool rearm);
     void armWatchdog();
     void watchdog();
     void lost(const char *why);
     void escanResult(const swlan::Event &event);
     void keepBss(const swlan_bss &bss, uint64_t now);
     void setStateLocked(uint32_t state);
+
+    void syncTxAccept()
+    {
+        __atomic_store_n(&txAcceptAtomic_,
+                         (recovery_.canSubmit(up_, gone_, halted_) && status_.state == SWLAN_STA_UP) ? 1u : 0u,
+                         __ATOMIC_RELEASE);
+    }
+
+    void publishRates(uint32_t txKbps, uint32_t rxKbps)
+    {
+        uint32_t tx = txKbps ? txKbps : (rxKbps ? rxKbps : linkBestKbps_);
+        uint32_t rx = rxKbps ? rxKbps : (txKbps ? txKbps : linkBestKbps_);
+        if (tx <= 24000u && rx >= 65000u && linkBestKbps_ > tx)
+            tx = linkBestKbps_;
+        const uint32_t maxTx = linkBestKbps_ > tx ? linkBestKbps_ : tx;
+        const uint32_t maxRx = linkBestKbps_ > rx ? linkBestKbps_ : rx;
+        switch_wlan_net_rates(static_cast<uint64_t>(tx) * 1000u, static_cast<uint64_t>(rx) * 1000u,
+                              static_cast<uint64_t>(maxTx) * 1000u, static_cast<uint64_t>(maxRx) * 1000u);
+    }
+
     void handleLinkEvent(const FwEvent &e);
 
     // Station FSM (SwitchWLANStationFsm.cpp).
@@ -475,6 +500,7 @@ public:
     IOTimerEventSource *stepTimer_ = nullptr;
     IOTimerEventSource *ioctlTimer_ = nullptr;
     IOTimerEventSource *landingTimer_ = nullptr;
+    IOTimerEventSource *coalesceTimer_ = nullptr;
     IOTimerEventSource *watchdogTimer_ = nullptr;
     IOTimerEventSource *statsTimer_ = nullptr;
     IOTimerEventSource *scanTimer_ = nullptr;
@@ -482,6 +508,9 @@ public:
     IOTimerEventSource *a3ExpiryTimer_ = nullptr;
     IOTimerEventSource *awdlTimer_ = nullptr;
     bool msiEnabled_ = false;
+    bool msiCoalescing_ = false;
+    uint64_t burstWindowNs_ = 0;
+    uint32_t burstFrames_ = 0;
 
     swlan::TegraPcie pcie_;
     swlan::TegraPcie::Endpoint ep_ = {};
@@ -518,6 +547,8 @@ public:
     WowFsm *wowFsm_ = nullptr;
 
     bool up_ = false, gone_ = false, halted_ = false, netStarted_ = false;
+    uint32_t txAcceptAtomic_ = 0;
+    uint32_t linkBestKbps_ = 0;
     uint8_t permMac_[6] = {}, mac_[6] = {}, chipMac_[6] = {};
     MacSource macSource_ = kMacHardware;
     uint64_t interrupts_ = 0;
@@ -647,6 +678,7 @@ public:
     bool awdlProbeStarted_ = false;
     bool awdlProbeControlsValid_ = true;
     bool radioInitBasicOk_ = true;
+    uint8_t radioTuneMask_ = 0;
     uint8_t *nvramBuf_ = nullptr;
     size_t nvramLen_ = 0;
 };

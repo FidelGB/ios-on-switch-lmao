@@ -11,11 +11,15 @@ switch_a3_en0_rx_hook:
     mov r2, r4
     mov r3, r8
     bl switch_a3_en0_rx_filter
-    cmp r0, #0
+    cmp r0, #1
     pop.w {r0, r1, r2, lr}
-    beq 1f
+    bne 1f
     b.w switch_a3_en0_pkt_filter_original
 1:
+    bhi 2f
     movs r0, #0
+    bx lr
+2:
+    movs r0, #1
     bx lr
 .size switch_a3_en0_rx_hook, .-switch_a3_en0_rx_hook

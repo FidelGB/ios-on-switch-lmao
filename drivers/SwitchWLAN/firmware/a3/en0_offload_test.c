@@ -824,6 +824,26 @@ static uint32_t test_rx_hook_trampoline(void)
     const int drp = call_rx_hook_asm(fake_pfi, &pkt, fake_wl, fake_dev, &out_r4, &out_r8);
     SWITCH_REQUIRE(drp == 0 && mock_pktfilter_orig_calls == 0u && mock_sendpkt_calls == 1u);
     SWITCH_REQUIRE(out_r4 == (uint32_t)(uintptr_t)fake_wl && out_r8 == (uint32_t)(uintptr_t)fake_dev);
+
+    uint8_t tcp4[64];
+    switch_a3_memzero(tcp4, sizeof tcp4);
+    tcp4[0] = 0x02u;
+    switch_a3_wr_be16(tcp4 + 12, 0x0800u);
+    tcp4[14] = 0x45u;
+    tcp4[23] = 6u;
+    pkt.data = tcp4;
+    pkt.length = 54u;
+    pkt.flags = 0x2000u;
+    mock_pktfilter_orig_calls = 0;
+    const int fast = call_rx_hook_asm(fake_pfi, &pkt, fake_wl, fake_dev, &out_r4, &out_r8);
+    SWITCH_REQUIRE(fast == 1 && mock_pktfilter_orig_calls == 0u);
+    SWITCH_REQUIRE(out_r4 == (uint32_t)(uintptr_t)fake_wl && out_r8 == (uint32_t)(uintptr_t)fake_dev);
+
+    reset_env(SWITCH_A3_EN0_OFFLOAD_ALL | SWITCH_A3_EN0_OFFLOAD_WOW, 1u);
+    mock_pktfilter_orig_rc = 42;
+    mock_pktfilter_orig_calls = 0;
+    const int wow = call_rx_hook_asm(fake_pfi, &pkt, fake_wl, fake_dev, &out_r4, &out_r8);
+    SWITCH_REQUIRE(wow == 42 && mock_pktfilter_orig_calls == 1u);
     return 0;
 }
 

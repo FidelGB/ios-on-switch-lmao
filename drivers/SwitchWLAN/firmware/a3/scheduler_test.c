@@ -9,9 +9,9 @@
 static uint32_t switch_wlc[512], switch_band[8], switch_pi, switch_bsscfg[128];
 static uint64_t switch_now, switch_tbtt, switch_timer_due;
 static uint16_t switch_phy, switch_home, switch_restricted;
-static uint32_t switch_pending_tx;
+static uint32_t switch_pending_tx, switch_dwell_cap, switch_home_poll;
 static int switch_clock_error, switch_beacon_error, switch_start_error, switch_cancel_deferred;
-static int switch_ack_error;
+static int switch_ack_error, switch_awdl_data;
 static unsigned switch_clock_step, switch_native_arms;
 static uint8_t switch_timer_queue[56], switch_timer_handle;
 static void (*switch_timer_callback)(void *);
@@ -227,10 +227,48 @@ static void switch_fire(uint64_t now)
     }
 }
 
+void switch_a3_awdl_slot_enter(void *wlc, uint16_t chanspec, uint64_t until, uint32_t session, uint32_t epoch)
+{
+    (void)wlc;
+    (void)chanspec;
+    (void)until;
+    (void)session;
+    (void)epoch;
+}
+
+void switch_a3_awdl_slot_exit(void *wlc)
+{
+    (void)wlc;
+}
+
+void switch_a3_awdl_poll_load(void *wlc, uint64_t now)
+{
+    (void)wlc;
+    (void)now;
+}
+
+uint32_t switch_a3_awdl_home_poll_us(void)
+{
+    return switch_home_poll;
+}
+
+uint32_t switch_a3_awdl_excursion_cap_us(void)
+{
+    return switch_dwell_cap;
+}
+
+int switch_a3_awdl_is_data_active(void)
+{
+    return switch_awdl_data;
+}
+
 static struct switch_a3_schedule switch_reset(void)
 {
     switch_a3_scheduler_stop();
     switch_native_pending = 0;
+    switch_dwell_cap = 0;
+    switch_home_poll = 0;
+    switch_awdl_data = 0;
     switch_now = 1000;
     switch_clock_step = switch_native_arms = 0;
     switch_tbtt = 100000;
@@ -613,6 +651,70 @@ static uint32_t switch_test_pm_retry(void)
     switch_now = 4000;
     switch_complete_channel(SWITCH_A3_EXCURSION_ENTRY_FAILED, SWITCH_A3_CHANNEL_RESTRICTED);
     SWITCH_REQUIRE(switch_due && switch_due->snapshot.armed && switch_due->snapshot.requested_tsf == 161000);
+
+    schedule = switch_reset();
+    schedule.slots[0].chanspec = 0x1006;
+    schedule.period_us = 200000;
+    schedule.slots[0].dwell_us = 160000;
+    schedule.slots[1].dwell_us = 40000;
+    *((uint8_t *)switch_bsscfg + 8) = 1;
+    switch_awdl_data = 1;
+    SWITCH_REQUIRE(!switch_start(&schedule) && switch_starts == 1);
+    switch_now = 4000;
+    switch_complete_channel(SWITCH_A3_EXCURSION_ENTRY_FAILED, SWITCH_A3_CHANNEL_NO_PM_ACK);
+    SWITCH_REQUIRE(switch_due && switch_due->snapshot.armed && switch_due->snapshot.requested_tsf == 20384);
+
+    schedule = switch_reset();
+    schedule.slots[0].chanspec = 0x1006;
+    schedule.period_us = 200000;
+    schedule.slots[0].dwell_us = 160000;
+    schedule.slots[1].dwell_us = 40000;
+    *((uint8_t *)switch_bsscfg + 8) = 1;
+    switch_dwell_cap = 48000;
+    SWITCH_REQUIRE(!switch_start(&schedule) && switch_starts == 1 && switch_request.expiry_tsf == 49000);
+    switch_now = 4000;
+    switch_complete_channel(SWITCH_A3_EXCURSION_ENTRY_FAILED, SWITCH_A3_CHANNEL_NO_PM_ACK);
+    SWITCH_REQUIRE(switch_due && switch_due->snapshot.armed && switch_due->snapshot.requested_tsf == 14000);
+    switch_fire(switch_timer_due);
+    SWITCH_REQUIRE(switch_starts == 2 && switch_native_pending);
+    switch_now = 16000;
+    switch_complete_channel(SWITCH_A3_EXCURSION_ENTRY_FAILED, SWITCH_A3_CHANNEL_NO_PM_ACK);
+    SWITCH_REQUIRE(switch_due && switch_due->snapshot.armed && switch_due->snapshot.requested_tsf == 161000);
+
+    schedule = switch_reset();
+    schedule.slots[0].chanspec = 0;
+    schedule.slots[1].chanspec = 0x1006;
+    schedule.period_us = 400000;
+    schedule.slots[0].dwell_us = 300000;
+    schedule.slots[1].dwell_us = 100000;
+    switch_home_poll = 131072;
+    SWITCH_REQUIRE(!switch_start(&schedule) && !switch_starts && switch_due->snapshot.armed &&
+                   switch_due->snapshot.requested_tsf == 132072);
+
+    schedule = switch_reset();
+    schedule.slots[0].chanspec = 0x1006;
+    schedule.period_us = 200000;
+    schedule.slots[0].dwell_us = 160000;
+    schedule.slots[1].dwell_us = 40000;
+    *((uint8_t *)switch_bsscfg + 8) = 1;
+    switch_dwell_cap = 44000;
+    SWITCH_REQUIRE(!switch_start(&schedule) && switch_starts == 1 && switch_request.expiry_tsf == 45000);
+    switch_now = 45007;
+    switch_complete(SWITCH_A3_EXCURSION_EXPIRED);
+    SWITCH_REQUIRE(switch_due && switch_due->snapshot.armed && switch_due->snapshot.requested_tsf == 161000);
+
+    schedule = switch_reset();
+    schedule.slots[0].chanspec = 0x1006;
+    schedule.period_us = 200000;
+    schedule.slots[0].dwell_us = 160000;
+    schedule.slots[1].dwell_us = 40000;
+    *((uint8_t *)switch_bsscfg + 8) = 1;
+    switch_tbtt = 30000;
+    switch_dwell_cap = 44000;
+    SWITCH_REQUIRE(!switch_start(&schedule) && switch_starts == 1 && switch_request.expiry_tsf == 19760);
+    switch_now = 19767;
+    switch_complete(SWITCH_A3_EXCURSION_EXPIRED);
+    SWITCH_REQUIRE(switch_due && switch_due->snapshot.armed && switch_due->snapshot.requested_tsf == 35000);
     return 0;
 }
 

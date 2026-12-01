@@ -506,8 +506,9 @@ TEST(BootstrapPolicy, PackageToolsAreSeparateFromAppBundles)
 
 TEST(BootstrapPolicy, FollowsInjectorExclusionsAndPreservesExactLibraryEntries)
 {
-    for (const auto *path : {"/sbin/launchd", "/usr/libexec/xpcproxy", "/usr/libexec/logd", "/usr/sbin/notifyd",
-                             "/usr/libexec/switch-appregd", "/System/X/WebKit/run", "/private/X/GSSCRED"})
+    for (const auto *path : {"/sbin/launchd", "/usr/libexec/xpcproxy", "/usr/libexec/logd", "/usr/libexec/logd_helper",
+                             "/usr/libexec/diagnosticd", "/usr/sbin/notifyd", "/usr/libexec/switch-appregd",
+                             "/System/X/WebKit/run", "/private/X/GSSCRED"})
         EXPECT_FALSE(switch_bootstrap_injectable(path)) << path;
     EXPECT_TRUE(switch_bootstrap_injectable("/System/Library/CoreServices/SpringBoard.app/SpringBoard"));
     EXPECT_TRUE(switch_bootstrap_injectable("/Applications/App.app/App"));

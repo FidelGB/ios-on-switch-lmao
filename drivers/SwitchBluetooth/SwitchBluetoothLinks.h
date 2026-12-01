@@ -226,6 +226,110 @@ static inline bool switch_bt_accept_as_central(struct switch_bt_requests *reques
     return false;
 }
 
+// ---- Rail-paired link keys ----------------------------------------------------------------------------------------
+//
+// Joy-Con rail pairing writes a fresh link key to the Joy-Con synchronously, while joyconpaird persists it to
+// bluetoothd/securityd asynchronously. If the Joy-Con detaches and pages before that write completes, bluetoothd
+// answers HCI_Link_Key_Request with its previous key; five stale replies lock the Joy-Con out with 0x17 (Repeated
+// Attempts). Keeping the latest rail key per address lets SwitchBluetooth substitute it in-place on outgoing 0x040B
+// replies. HCI_Link_Key_Notification (0x18) clears the slot so over-the-air Settings pairings always win.
+
+#define SWITCH_BT_RAIL_KEYS 8
+
+struct switch_bt_rail_key {
+    uint8_t addr[6];  // HCI byte order (least significant byte first)
+    uint8_t key[16];  // HCI byte order
+    uint8_t valid;
+};
+
+struct switch_bt_rail_keys {
+    struct switch_bt_rail_key entry[SWITCH_BT_RAIL_KEYS];
+    uint32_t next;
+};
+
+static inline void switch_bt_addr_from_display(uint8_t hci[6], const uint8_t display[6])
+{
+    for (unsigned i = 0; i < 6; ++i)
+        hci[i] = display[5 - i];
+}
+
+static inline void switch_bt_rail_key_set(struct switch_bt_rail_keys *keys, const uint8_t addr[6],
+                                          const uint8_t key[16])
+{
+    struct switch_bt_rail_key *slot = NULL;
+    struct switch_bt_rail_key *empty = NULL;
+    // NOLINTNEXTLINE(modernize-loop-convert): C too (the host harness)
+    for (unsigned i = 0; i < SWITCH_BT_RAIL_KEYS; ++i) {
+        struct switch_bt_rail_key *e = &keys->entry[i];
+        if (!e->valid) {
+            if (!empty)
+                empty = e;
+            continue;
+        }
+        bool same = true;
+        for (unsigned b = 0; b < 6 && same; ++b)
+            same = e->addr[b] == addr[b];
+        if (same) {
+            slot = e;
+            break;
+        }
+    }
+    if (!slot)
+        slot = empty ? empty : &keys->entry[keys->next++ % SWITCH_BT_RAIL_KEYS];
+    for (unsigned b = 0; b < 6; ++b)
+        slot->addr[b] = addr[b];
+    for (unsigned b = 0; b < 16; ++b)
+        slot->key[b] = key[b];
+    slot->valid = 1;
+}
+
+static inline void switch_bt_rail_key_clear(struct switch_bt_rail_keys *keys, const uint8_t addr[6])
+{
+    // NOLINTNEXTLINE(modernize-loop-convert): C too (the host harness)
+    for (unsigned i = 0; i < SWITCH_BT_RAIL_KEYS; ++i) {
+        struct switch_bt_rail_key *e = &keys->entry[i];
+        if (!e->valid)
+            continue;
+        bool same = true;
+        for (unsigned b = 0; b < 6 && same; ++b)
+            same = e->addr[b] == addr[b];
+        if (!same)
+            continue;
+        e->valid = 0;
+        for (unsigned b = 0; b < 16; ++b)
+            e->key[b] = 0;
+        return;
+    }
+}
+
+static inline bool switch_bt_rail_key_patch(const struct switch_bt_rail_keys *keys, uint8_t *params, uint32_t length)
+{
+    if (length < 22)
+        return false;
+    // NOLINTNEXTLINE(modernize-loop-convert): C too (the host harness)
+    for (unsigned i = 0; i < SWITCH_BT_RAIL_KEYS; ++i) {
+        const struct switch_bt_rail_key *e = &keys->entry[i];
+        if (!e->valid)
+            continue;
+        bool same = true;
+        for (unsigned b = 0; b < 6 && same; ++b)
+            same = e->addr[b] == params[b];
+        if (!same)
+            continue;
+        bool differs = false;
+        for (unsigned b = 0; b < 16; ++b) {
+            if (params[6 + b] != e->key[b])
+                differs = true;
+        }
+        if (!differs)
+            return false;
+        for (unsigned b = 0; b < 16; ++b)
+            params[6 + b] = e->key[b];
+        return true;
+    }
+    return false;
+}
+
 // ---- Tracing ------------------------------------------------------------------------------------------------------
 
 enum {

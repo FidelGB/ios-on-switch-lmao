@@ -19,12 +19,17 @@ int32_t switch_a3_awdl_set(const void *input, uint32_t input_length);
 int32_t switch_a3_awdl_get(void *output, uint32_t output_length);
 void switch_a3_awdl_slot_enter(void *wlc, uint16_t chanspec, uint64_t until, uint32_t session, uint32_t epoch);
 void switch_a3_awdl_slot_exit(void *wlc);
+void switch_a3_awdl_poll_load(void *wlc, uint64_t now);
+uint32_t switch_a3_awdl_home_poll_us(void);
+uint32_t switch_a3_awdl_excursion_cap_us(void);
+int switch_a3_awdl_is_data_active(void);
 int switch_a3_awdl_rx_action(void *wlc, const uint8_t *frame, uint32_t length, uint64_t tsf, int8_t rssi,
                              uint16_t chanspec);
 void switch_a3_awdl_rx_data(void *wlc, const uint8_t *frame, uint32_t length, uint64_t tsf);
 uint32_t switch_a3_awdl_rx_decap(void *wlc, const uint8_t *frame, uint32_t length, uint64_t tsf,
                                  struct switch_a3_awdl_msdu *out, uint32_t max_msdus);
 void switch_a3_awdl_note_data(void *wlc, const uint8_t peer_addr[6], uint64_t now);
+void switch_a3_awdl_note_discovery(void *wlc, uint64_t now);
 int switch_a3_awdl_tx_admit(void *wlc, const uint8_t dst[6], uint64_t now, uint16_t chanspec, uint64_t *until,
                             uint64_t *retry_at);
 uint16_t switch_a3_awdl_tx_next_seq(void);

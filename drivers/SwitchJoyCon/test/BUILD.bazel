@@ -98,6 +98,7 @@ host_test(
     data = [
         "//drivers/SwitchJoyCon:SwitchJoyConHID.cpp",
         "//drivers/SwitchJoyCon:SwitchJoyConRail.cpp",
+        "//drivers/SwitchJoyCon:helper/com.brunostjohn.switch.joyconpaird.plist",
         "//drivers/SwitchJoyCon:helper/joyconnfc.c",
         "//drivers/SwitchJoyCon:helper/joyconpaird.c",
     ],

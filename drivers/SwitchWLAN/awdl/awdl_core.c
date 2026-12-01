@@ -198,10 +198,6 @@ void awdl_run_election(struct awdl_core *c, uint64_t now)
         parent = current;
     best = parent ? through(parent) : me;
     const enum awdl_role was = c->role;
-    uint8_t old_parent[6];
-    uint8_t old_root[6];
-    memcpy(old_parent, c->adv.parent, 6);
-    memcpy(old_root, c->adv.root, 6);
     c->role = parent ? AWDL_ROLE_FOLLOWER : AWDL_ROLE_ROOT;
     memcpy(c->adv.root, best.root, 6);
     memcpy(c->adv.parent, best.via, 6);
@@ -210,7 +206,7 @@ void awdl_run_election(struct awdl_core *c, uint64_t now)
     c->adv.root_metric = best.metric;
     c->adv.self_metric = c->cfg.self_metric;
     c->adv.self_counter = c->self_counter;
-    if (was != c->role || !awdl_addr_eq(old_parent, c->adv.parent) || !awdl_addr_eq(old_root, c->adv.root)) {
+    if (was != c->role) {
         awdl_log(c, "AWDL: %s, root %02x:%02x:%02x:%02x:%02x:%02x metric %u counter %u, %u hops",
                  c->role == AWDL_ROLE_ROOT ? "root" : "follower", best.root[0], best.root[1], best.root[2],
                  best.root[3], best.root[4], best.root[5], best.metric, best.counter, c->adv.hops);
@@ -550,7 +546,7 @@ void switch_awdl_core_fw_role(struct awdl_core *c, enum awdl_role role, const ui
 {
     if (!c || !c->running || !root || !parent)
         return;
-    const int changed = c->role != role || !awdl_addr_eq(c->adv.root, root) || !awdl_addr_eq(c->adv.parent, parent);
+    const int changed = c->role != role;
     c->role = role;
     memcpy(c->adv.root, root, 6);
     memcpy(c->adv.parent, parent, 6);

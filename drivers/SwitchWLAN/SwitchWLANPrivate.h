@@ -126,6 +126,8 @@ public:
         uint16_t vendor, device;
         uint32_t bar0, bar2;  // physical addresses given to the chip's BAR0 (32 KiB registers) and BAR2 (4 MiB RAM)
         uint8_t linkSpeed, linkWidth;
+        uint16_t mpsBytes, mrrsBytes;
+        bool relaxedOrdering, extTag;
     };
 
     StepStatus startBringUp(Endpoint &ep, char *why, size_t whyLength, uint32_t &waitMs);
@@ -170,6 +172,7 @@ private:
         kPhaseLinkDlUp,
         kPhaseLinkDlActive,
         kPhaseLinkRetryRst,
+        kPhaseGen2Retrain,
     };
 
     Mmio car_, pmc_, gpio_, pinmux_, padctl_, pcie_, cs_, mselect_;
@@ -178,6 +181,7 @@ private:
     PcieMode mode_ = kModeNone;
     PciePhase phase_ = kPhaseIdle;
     uint8_t linkAttempt_ = 0;
+    bool gen2Tried_ = false;
     uint64_t linkDeadlineNs_ = 0;
 
     bool map();
@@ -193,6 +197,7 @@ private:
     void portEnableBegin();
     void portEnableFinish();
     bool enumerate(Endpoint &ep, char *why, size_t whyLength);
+    bool configurePcieCap(Endpoint &ep);
     uint32_t rpRead(uint32_t offset) const;
     void rpWrite(uint32_t offset, uint32_t value) const;
     void rpModify(uint32_t offset, uint32_t clear, uint32_t set) const;
@@ -337,9 +342,12 @@ struct AreaLayout {
     uint16_t rxBuffers, txBuffers;
 };
 
-constexpr AreaLayout kAreaLarge = {2u * 1024 * 1024, 512, 256};
+constexpr AreaLayout kAreaLarge = {6u * 1024 * 1024, 2048, 480};
+constexpr AreaLayout kAreaMedium = {2u * 1024 * 1024, 512, 256};
 constexpr AreaLayout kAreaSmall = {512u * 1024, 64, 32};
 constexpr uint32_t kTxBufferSize = 2048, kRxBufferSize = 2048;  // BRCMF_MSGBUF_MAX_PKT_SIZE
+// Two bytes ahead of each TX Ethernet header put data_buf_addr (after the 14-byte header) on a 16-byte boundary.
+constexpr uint32_t kTxAlign = 2, kTxFrameMax = kTxBufferSize - kTxAlign;
 
 // The data path's counters (monotonic, except the peak): what one stats window moved and what it cost.
 struct DataCounters {
@@ -361,6 +369,8 @@ public:
     using RxReleaseFn = void (*)(void *context, uint32_t id);
     using RxLoanHandler = bool (*)(void *context, uint8_t *base, uint32_t offset, size_t length, size_t bufferSize,
                                    uint32_t id, uint8_t ifidx, uint8_t kind, RxReleaseFn release, void *releaseContext);
+    using RxFlushHandler = void (*)(void *context);
+    using MsiAckHandler = void (*)(void *context);
 
     enum DsState : uint8_t {
         DS_AWAKE,
@@ -389,6 +399,11 @@ public:
     void setRxLoanHandler(RxLoanHandler handler)
     {
         rxLoan_ = handler;
+    }
+
+    void setRxFlushHandler(RxFlushHandler handler)
+    {
+        rxFlush_ = handler;
     }
 
     void returnRxBuffer(uint32_t id);
@@ -432,13 +447,24 @@ public:
 
     void enableInterrupts();
     void disableInterrupts();
+    void rearmInterrupts();
     // One line for the bring-up log: the layout taken and what the firmware asked for.
     void describe(char *out, size_t length) const;
 
     // Work loop, on the MSI: mailbox status taken (mask dropped meanwhile, as brcmf_pcie_isr_thread, so an event
     // during the drain makes a fresh MSI), mailbox data answered, completion rings drained. Returns the mailbox
     // status that was seen; *halted set when the firmware reported a halt.
-    uint32_t service(bool *halted);
+    uint32_t service(bool *halted, bool rearm = true, MsiAckHandler ackMsi = nullptr, void *ackContext = nullptr);
+
+    unsigned lastDrainFrames() const
+    {
+        return lastDrainFrames_;
+    }
+
+    bool ioctlPending() const
+    {
+        return ioctlPending_;
+    }
 
     bool landingPending() const
     {
@@ -583,6 +609,11 @@ public:
     // The data path's counters; the peak of frames in flight starts again from those in flight now.
     DataCounters takeCounters();
 
+    unsigned txRoomFast() const
+    {
+        return __atomic_load_n(&txRoomAtomic_, __ATOMIC_ACQUIRE);
+    }
+
     unsigned rxBufferCount() const
     {
         return rxPostLimit_;
@@ -592,6 +623,8 @@ public:
     {
         return txCount_;
     }
+
+    unsigned en0TxLimit() const;
 
 private:
     struct Ring {
@@ -616,6 +649,7 @@ private:
     EventHandler events_ = nullptr;
     FrameHandler frames_ = nullptr;
     RxLoanHandler rxLoan_ = nullptr;
+    RxFlushHandler rxFlush_ = nullptr;
     void *context_ = nullptr;
     uint8_t *area_ = nullptr;
     uint32_t areaPA_ = 0, areaUsed_ = 0, msiPA_ = 0;
@@ -644,17 +678,21 @@ private:
     // (sent()) is not reused at once; each id's state and last status live in the same allocation (txSlots_).
     uint32_t rxBase_ = 0, txBase_ = 0;
     unsigned rxCount_ = 0, rxPostLimit_ = 0, txCount_ = 0;
-    uint16_t rxFree_[kAreaLarge.rxBuffers] = {};
+    uint16_t *rxFree_ = nullptr;
+    uint16_t *rxLoanBytes_ = nullptr;
+    uint8_t *rxInStack_ = nullptr;
+    void *rxSlots_ = nullptr;
     unsigned rxFreeHead_ = 0, rxFreeCount_ = 0;
     // Lock-free multi-producer bitmask for zero-copy RX buffers returned asynchronously by XNU.
     uint64_t rxReturnedMask_[kAreaLarge.rxBuffers / 64] = {};
-    uint8_t rxInStack_[kAreaLarge.rxBuffers] = {};
     uint64_t rxLoaned_ = 0, rxCopied_ = 0;
     uint16_t *txFree_ = nullptr;  // FIFO of free ids
     uint16_t *txStatus_ = nullptr;
     uint8_t *txRing_ = nullptr;
     void *txSlots_ = nullptr;
-    unsigned txFreeHead_ = 0, txFreeCount_ = 0;
+    unsigned txFreeHead_ = 0, txFreeCount_ = 0, en0TxInFlight_ = 0;
+    unsigned lastDrainFrames_ = 0;
+    uint32_t txRoomAtomic_ = 0;
     bool txWanted_ = false;
     bool awdlTxWanted_ = false;
     bool awdlTxWake_ = false;
@@ -671,6 +709,13 @@ private:
     int16_t replyStatus_ = 0;
     uint8_t reply_[1536] = {};
     size_t replyLength_ = 0;
+
+    unsigned en0TxRoom() const;
+
+    void syncTxRoom()
+    {
+        __atomic_store_n(&txRoomAtomic_, en0TxRoom(), __ATOMIC_RELEASE);
+    }
 
     bool allocateArea(char *why, size_t whyLength);
     bool allocate(uint32_t length, uint32_t align, Buffer &out);
@@ -704,7 +749,7 @@ private:
     bool postControl(uint32_t id);
     bool postRx(uint32_t id);
     void reclaimReturnedRx();
-    void refillRx();
+    void refillRx(bool reclaim = true);
     bool sendMbData(uint32_t data);
     void wakeDongle();
     static void rxReleaseThunk(void *context, uint32_t token);

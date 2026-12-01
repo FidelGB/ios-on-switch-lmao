@@ -181,8 +181,10 @@ struct swlan_net_counters {
 };
 
 void switch_wlan_net_counters(struct swlan_net_counters *out);
-// The link's transmit PHY rate (b/s) as en0's baud rate, what the stack and its clients read for the link speed.
+// The link's transmit and receive PHY rates (b/s) and signal quality for en0's baud rate, bandwidths, and LQM.
 void switch_wlan_net_rate(uint64_t bps);
+void switch_wlan_net_rates(uint64_t tx_bps, uint64_t rx_bps, uint64_t max_tx_bps, uint64_t max_rx_bps);
+void switch_wlan_net_lqm(int32_t rssi_dbm);
 
 // SwitchWLAN.cpp: the radio driver (publishes the fuse MAC in the device tree, then brings the chip up on its own
 // thread). Returns 0 when boot-arg switch-no-wlan is set or the driver started. Thread context, IOKit up, before userland.

@@ -405,6 +405,36 @@ TEST_F(BootstrapApps, NativeLifecycleReadersNeedNoServiceNameAllowlistOrTweakRea
     EXPECT_EQ(switch_bootstrap_exec_check(&image), EPERM);
 }
 
+TEST_F(BootstrapApps, NativeLogdHelperReadsBootstrapFilesOnly)
+{
+    vnode usr_lib{&mount, 20, root.id, SWITCH_BOOTSTRAP_ROOT "/usr/lib"};
+    vnode injector{&mount, 21, usr_lib.id, SWITCH_BOOTSTRAP_ROOT "/usr/lib/ellekit/libinjector.dylib"};
+    injector.directory = false;
+    mount.nodes.push_back(&usr_lib);
+    mount.nodes.push_back(&injector);
+
+    launcher.path = "/usr/libexec/lsd";
+    EXPECT_FALSE(switch_bootstrap_app_access(&injector, FREAD));
+    EXPECT_FALSE(switch_bootstrap_read_access(&injector, FREAD));
+
+    launcher.path = "/usr/libexec/logd_helper";
+    EXPECT_TRUE(switch_bootstrap_app_access(&injector, FREAD));
+    EXPECT_TRUE(switch_bootstrap_read_access(&injector, FREAD));
+    EXPECT_FALSE(switch_bootstrap_app_access(&usr_lib, FREAD));
+    EXPECT_FALSE(switch_bootstrap_app_access(&root, FREAD));
+    for (int mode : {FWRITE, FREAD | FWRITE, O_TRUNC, O_APPEND, FEXEC})
+        EXPECT_FALSE(switch_bootstrap_app_access(&injector, mode));
+
+    native.csb_reconstituted = 2;
+    EXPECT_FALSE(switch_bootstrap_app_access(&injector, FREAD));
+    native.csb_reconstituted = 0;
+    injector.uid = 501;
+    EXPECT_FALSE(switch_bootstrap_app_access(&injector, FREAD));
+    injector.uid = 0;
+    injector.links = 2;
+    EXPECT_FALSE(switch_bootstrap_app_access(&injector, FREAD));
+}
+
 TEST_F(BootstrapApps, MembershipAndMetadataChangesRevokeBothPhasesAndResourceReads)
 {
     for (vnode_t node : {&parent, &root, &applications, &app, &executable}) {

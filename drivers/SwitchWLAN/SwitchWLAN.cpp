@@ -172,18 +172,20 @@ bool SwitchWLAN::start(IOService *provider)
     stepTimer_ = loop_ ? IOTimerEventSource::timerEventSource(this, &SwitchWLAN::onStepTimer) : nullptr;
     ioctlTimer_ = loop_ ? IOTimerEventSource::timerEventSource(this, &SwitchWLAN::onIoctlTimer) : nullptr;
     landingTimer_ = loop_ ? IOTimerEventSource::timerEventSource(this, &SwitchWLAN::onLandingTimer) : nullptr;
+    coalesceTimer_ = loop_ ? IOTimerEventSource::timerEventSource(this, &SwitchWLAN::onCoalesceTimer) : nullptr;
     watchdogTimer_ = loop_ ? IOTimerEventSource::timerEventSource(this, &SwitchWLAN::onWatchdogTimer) : nullptr;
     statsTimer_ = loop_ ? IOTimerEventSource::timerEventSource(this, &SwitchWLAN::onStatsTimer) : nullptr;
     scanTimer_ = loop_ ? IOTimerEventSource::timerEventSource(this, &SwitchWLAN::onScanTimer) : nullptr;
     joinTimer_ = loop_ ? IOTimerEventSource::timerEventSource(this, &SwitchWLAN::onJoinTimer) : nullptr;
     a3ExpiryTimer_ = loop_ ? IOTimerEventSource::timerEventSource(this, &SwitchWLAN::onA3ExpiryTimer) : nullptr;
     awdlTimer_ = loop_ ? IOTimerEventSource::timerEventSource(this, &SwitchWLAN::onAwdlTimer) : nullptr;
-    if (!gate_ || !signal_ || !stepTimer_ || !ioctlTimer_ || !landingTimer_ || !watchdogTimer_ || !statsTimer_ ||
-        !scanTimer_ || !joinTimer_ || !a3ExpiryTimer_ || !awdlTimer_ ||
+    if (!gate_ || !signal_ || !stepTimer_ || !ioctlTimer_ || !landingTimer_ || !coalesceTimer_ || !watchdogTimer_ ||
+        !statsTimer_ || !scanTimer_ || !joinTimer_ || !a3ExpiryTimer_ || !awdlTimer_ ||
         loop_->addEventSource(gate_) != kIOReturnSuccess || loop_->addEventSource(signal_) != kIOReturnSuccess ||
         loop_->addEventSource(stepTimer_) != kIOReturnSuccess ||
         loop_->addEventSource(ioctlTimer_) != kIOReturnSuccess ||
         loop_->addEventSource(landingTimer_) != kIOReturnSuccess ||
+        loop_->addEventSource(coalesceTimer_) != kIOReturnSuccess ||
         loop_->addEventSource(watchdogTimer_) != kIOReturnSuccess ||
         loop_->addEventSource(statsTimer_) != kIOReturnSuccess ||
         loop_->addEventSource(scanTimer_) != kIOReturnSuccess ||
@@ -205,8 +207,11 @@ bool SwitchWLAN::start(IOService *provider)
 void SwitchWLAN::setStateLocked(uint32_t state)
 {
     status_.state = state;
-    if (state < SWLAN_STA_ASSOC)
+    if (state < SWLAN_STA_ASSOC) {
         status_.phy_mode = 0;
+        linkBestKbps_ = 0;
+    }
+    syncTxAccept();
 }
 
 void SwitchWLAN::onSignal(void *context, uint32_t bits)
@@ -331,6 +336,7 @@ void SwitchWLAN::pumpIoctl()
         ioctlHead_ = (ioctlHead_ + 1) % kIoctlQueueCap;
         --ioctlCount_;
         const uint8_t *req = activeIoctl_.heapReq ? activeIoctl_.heapReq : activeIoctl_.inlineReq;
+        exitCoalesceLocked(true);
         activeIoctl_.submittedNs = swlan::nowNs();
         const bool ok = mb_.ioctlSubmit(activeIoctl_.cmd, activeIoctl_.ifidx, activeIoctl_.reqLen ? req : nullptr,
                                         activeIoctl_.reqLen, activeIoctl_.outLen, why_, sizeof(why_));
@@ -455,46 +461,110 @@ void SwitchWLAN::onIoctlTimer(OSObject *owner, IOTimerEventSource *)
     self->triggerDispatch();
 }
 
-void SwitchWLAN::msiFired(OSObject *owner, IOInterruptEventSource *, int)
+void SwitchWLAN::msiAckThunk(void *context)
 {
-    auto *self = OSDynamicCast(SwitchWLAN, owner);
-    if (!self)
+    static_cast<SwitchWLAN *>(context)->pcie_.msiTake();
+}
+
+void SwitchWLAN::exitCoalesceLocked(bool rearm)
+{
+    const bool was = msiCoalescing_;
+    msiCoalescing_ = false;
+    burstFrames_ = 0;
+    burstWindowNs_ = 0;
+    if (coalesceTimer_)
+        coalesceTimer_->cancelTimeout();
+    if (was && rearm && recovery_.canService(up_, gone_, halted_))
+        mb_.rearmInterrupts();
+}
+
+void SwitchWLAN::serviceInterrupt(bool fromMsi)
+{
+    if (fromMsi) {
+        ++interrupts_;
+        if (!recovery_.canService(up_, gone_, halted_)) {
+            pcie_.msiTake();
+            return;
+        }
+    } else if (!msiCoalescing_ || !recovery_.canService(up_, gone_, halted_)) {
+        msiCoalescing_ = false;
         return;
-    self->pcie_.msiTake();
-    ++self->interrupts_;
-    if (!self->recovery_.canService(self->up_, self->gone_, self->halted_))
-        return;
-    const swlan::Msgbuf::Flow prevFlow = self->mb_.flow();
-    const swlan::Msgbuf::DsState prevDs = self->mb_.dsState();
+    }
+    if (msiCoalescing_) {
+        coalesceTimer_->cancelTimeout();
+        msiCoalescing_ = false;
+    }
+    const swlan::Msgbuf::Flow prevFlow = mb_.flow();
+    const swlan::Msgbuf::DsState prevDs = mb_.dsState();
     bool halted = false;
-    const uint32_t status = self->mb_.service(&halted);
-    if (self->mb_.landingPending())
-        self->landingTimer_->setTimeoutUS(50);
+    const uint32_t status = mb_.service(&halted, false, fromMsi ? &SwitchWLAN::msiAckThunk : nullptr, this);
+    if (mb_.landingPending())
+        landingTimer_->setTimeoutUS(50);
     switch_wlan_a3_radio_dma_ready();
     if (status == 0xFFFFFFFF) {
-        self->gone_ = true;
-        self->failAllIoctls();
-        self->triggerDispatch();
+        gone_ = true;
+        syncTxAccept();
+        failAllIoctls();
+        triggerDispatch();
     } else if (halted) {
-        self->halted_ = true;
-        self->failAllIoctls();
-        self->triggerDispatch();
+        halted_ = true;
+        syncTxAccept();
+        failAllIoctls();
+        triggerDispatch();
     } else {
-        if (self->mb_.replyReady())
-            self->completeIoctlFromMsi();
-        if (self->mb_.flow() != prevFlow)
-            self->onFlowStateChanged();
-        if (prevDs != swlan::Msgbuf::DS_D3_ACKED && self->mb_.dsState() == swlan::Msgbuf::DS_D3_ACKED)
-            self->onWowD3Acked();
+        if (mb_.replyReady())
+            completeIoctlFromMsi();
+        if (mb_.flow() != prevFlow)
+            onFlowStateChanged();
+        if (prevDs != swlan::Msgbuf::DS_D3_ACKED && mb_.dsState() == swlan::Msgbuf::DS_D3_ACKED)
+            onWowD3Acked();
     }
-    if (const swlan_events *events = self->events_) {
-        if (events->rx_flush)
-            events->rx_flush();
-        if (self->mb_.txResume() && events->tx_ready)
+    if (const swlan_events *events = events_) {
+        if (mb_.txResume() && events->tx_ready)
             events->tx_ready();
     }
-    if (status != 0xFFFFFFFF && !halted && self->mb_.awdlTxResume())
+    if (status != 0xFFFFFFFF && !halted && mb_.awdlTxResume())
         switch_wlan_a3_radio_tx_wake();
+    if (status == 0xFFFFFFFF || halted)
+        return;
+
+    const uint64_t now = swlan::nowNs();
+    const uint32_t drained = mb_.lastDrainFrames();
+    if (!fromMsi && drained < 3u) {
+        burstWindowNs_ = now;
+        burstFrames_ = drained;
+    } else if (!burstWindowNs_ || now - burstWindowNs_ >= 1000000ULL) {
+        burstWindowNs_ = now;
+        burstFrames_ = drained;
+    } else {
+        burstFrames_ += drained;
+    }
+    uint32_t holdoffUs = 0;
+    if (recovery_.canService(up_, gone_, halted_) && !mb_.ioctlPending() && !mb_.landingPending() &&
+        mb_.dsState() == swlan::Msgbuf::DS_AWAKE) {
+        if (drained >= 12u || burstFrames_ >= 12u)
+            holdoffUs = 750u;
+        else if (drained >= 3u || burstFrames_ >= 4u)
+            holdoffUs = 400u;
+    }
+    if (holdoffUs) {
+        msiCoalescing_ = true;
+        coalesceTimer_->setTimeoutUS(holdoffUs);
+    } else {
+        mb_.rearmInterrupts();
+    }
+}
+
+void SwitchWLAN::msiFired(OSObject *owner, IOInterruptEventSource *, int)
+{
+    if (auto *self = OSDynamicCast(SwitchWLAN, owner))
+        self->serviceInterrupt(true);
+}
+
+void SwitchWLAN::onCoalesceTimer(OSObject *owner, IOTimerEventSource *)
+{
+    if (auto *self = OSDynamicCast(SwitchWLAN, owner))
+        self->serviceInterrupt(false);
 }
 
 void SwitchWLAN::onLandingTimer(OSObject *owner, IOTimerEventSource *)
@@ -512,8 +582,6 @@ void SwitchWLAN::onLandingTimer(OSObject *owner, IOTimerEventSource *)
     if (self->mb_.flow() != prevFlow)
         self->onFlowStateChanged();
     if (const swlan_events *events = self->events_) {
-        if (events->rx_flush)
-            events->rx_flush();
         if (self->mb_.txResume() && events->tx_ready)
             events->tx_ready();
     }
@@ -523,6 +591,7 @@ void SwitchWLAN::onLandingTimer(OSObject *owner, IOTimerEventSource *)
 
 void SwitchWLAN::disableMsi()
 {
+    exitCoalesceLocked(false);
     if (msi_ && msiEnabled_) {
         msi_->disable();
         msiEnabled_ = false;
@@ -586,6 +655,8 @@ void SwitchWLAN::onEvent(void *context, const swlan::Event &event)
             self->status_.signal_dbm = clamped;
             if (self->current_)
                 self->current_->signal_dbm = clamped;
+            if (self->status_.state == SWLAN_STA_UP)
+                switch_wlan_net_lqm(clamped);
         }
         break;
     case E_SET_SSID:
@@ -664,6 +735,15 @@ bool SwitchWLAN::onFrameLoan(void *context, uint8_t *base, uint32_t offset, size
     ++(frame[0] & 1 ? self->rxGroup_ : self->rxUnicast_);
     self->rxBytes_ += length;
     return true;
+}
+
+void SwitchWLAN::onRxFlush(void *context)
+{
+    auto *self = static_cast<SwitchWLAN *>(context);
+    if (const swlan_events *events = self->events_) {
+        if (events->rx_flush)
+            events->rx_flush();
+    }
 }
 
 void SwitchWLAN::escanResult(const swlan::Event &event)
@@ -797,8 +877,10 @@ void SwitchWLAN::stepBoot()
             }
         }
         if (!bootIsRecovery_) {
-            IOLog("SwitchWLAN: PCIe link up on port 1 (Gen%u x%u): %04x:%04x, BAR0 %#x BAR2 %#x\n", bootEp_.linkSpeed,
-                  bootEp_.linkWidth, bootEp_.vendor, bootEp_.device, bootEp_.bar0, bootEp_.bar2);
+            IOLog("SwitchWLAN: PCIe link up on port 1 (Gen%u x%u, MPS %u MRRS %u%s%s): %04x:%04x, BAR0 %#x BAR2 %#x\n",
+                  bootEp_.linkSpeed, bootEp_.linkWidth, bootEp_.mpsBytes, bootEp_.mrrsBytes,
+                  bootEp_.relaxedOrdering ? " RO" : "", bootEp_.extTag ? " ExtTag" : "", bootEp_.vendor, bootEp_.device,
+                  bootEp_.bar0, bootEp_.bar2);
             if (bootEp_.vendor != 0x14E4 || bootEp_.device != 0x43EC) {
                 snprintf(why_, sizeof(why_), "endpoint %04x:%04x is not the BCM4356 (14e4:43ec)", bootEp_.vendor,
                          bootEp_.device);
@@ -853,6 +935,7 @@ void SwitchWLAN::stepBoot()
 void SwitchWLAN::bootAttachRingsAndMsi()
 {
     mb_.setRxLoanHandler(&SwitchWLAN::onFrameLoan);
+    mb_.setRxFlushHandler(&SwitchWLAN::onRxFlush);
     if (!mb_.attach(&chip_, &SwitchWLAN::onEvent, &SwitchWLAN::onFrame, this, why_, sizeof(why_))) {
         bootFail("rings");
         return;
@@ -935,6 +1018,14 @@ void SwitchWLAN::startRadioInit()
     };
     const uint8_t roamOff[4] = {1, 0, 0, 0};
     const uint8_t joinPref[8] = {4, 2, 8, 1, 1, 2, 0, 0};
+    const uint8_t zeroLe[4] = {0, 0, 0, 0};
+    const uint8_t threeLe[4] = {3, 0, 0, 0};
+    radioTuneMask_ = 0;
+    const auto trackTune = [](SwitchWLAN *self, bool ok, int16_t, const uint8_t *, size_t, uint64_t, uint64_t,
+                              void *arg) {
+        if (ok)
+            self->radioTuneMask_ |= static_cast<uint8_t>(reinterpret_cast<uintptr_t>(arg));
+    };
 
     struct {
         uint32_t rate_limit_msec;
@@ -964,6 +1055,8 @@ void SwitchWLAN::startRadioInit()
     arpOffloadInitAsync();
     pktFilterInitAsync();
     setVarAsync("join_pref", joinPref, sizeof(joinPref));
+    setVarAsync("wme_apsd", zeroLe, sizeof(zeroLe), trackTune, reinterpret_cast<void *>(uintptr_t{1u << 0}));
+    setVarAsync("ampdu_rx_factor", threeLe, sizeof(threeLe), trackTune, reinterpret_cast<void *>(uintptr_t{1u << 1}));
     cmdIntAsync(WLC_UP, 1, [](SwitchWLAN *self, bool ok, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *) {
         if (self->bootPhase_ != BootPhase::kRadioInit)
             return;
@@ -971,6 +1064,9 @@ void SwitchWLAN::startRadioInit()
             self->bootFail("radio setup");
             return;
         }
+        const uint8_t m = self->radioTuneMask_;
+        IOLog("SwitchWLAN: radio tuning: wme_apsd=0(%s) ampdu_rx_factor=3(%s)\n", (m & (1u << 0)) ? "ok" : "no",
+              (m & (1u << 1)) ? "ok" : "no");
         self->bcnLiInitAsync();
         self->coexBringUpAsync();
         self->coexConfigureAsync();
@@ -1116,6 +1212,8 @@ void SwitchWLAN::lost(const char *why)
     up_ = false;
     status_.state = SWLAN_STA_OFF;
     status_.phy_mode = 0;
+    linkBestKbps_ = 0;
+    syncTxAccept();
     ++losses_;
     awdlActive_ = false;
     __atomic_store_n(&gSwitchWlanAwdlActive, 0u, __ATOMIC_RELEASE);
@@ -1130,6 +1228,7 @@ void SwitchWLAN::lost(const char *why)
     scanTimer_->cancelTimeout();
     joinTimer_->cancelTimeout();
     landingTimer_->cancelTimeout();
+    exitCoalesceLocked(false);
     failAllIoctls();
     statsInFlight_ = false;
 
@@ -1520,6 +1619,11 @@ int SwitchWLAN::transmit(const uint8_t *frame, size_t length)
 
 unsigned SwitchWLAN::txRoom()
 {
+    if (__atomic_load_n(&txAcceptAtomic_, __ATOMIC_ACQUIRE)) {
+        const unsigned fast = mb_.txRoomFast();
+        if (fast)
+            return fast;
+    }
     unsigned room = 0;
     locked([&] {
         if (recovery_.canSubmit(up_, gone_, halted_) && status_.state == SWLAN_STA_UP)
@@ -1536,7 +1640,7 @@ unsigned SwitchWLAN::transmitFrames(swlan_tx_fill_fn fill, void *context, unsign
             return;
         while (taken < max && mb_.txRoom()) {
             uint8_t *buffer = mb_.txBuffer();
-            const size_t length = buffer ? fill(context, buffer, swlan::kTxBufferSize) : 0;
+            const size_t length = buffer ? fill(context, buffer, swlan::kTxFrameMax) : 0;
             if (!length)
                 break;
             if (!mb_.txPost(length))

@@ -5,6 +5,7 @@
 #include <string.h>
 #include "../SwitchSuspend/SwitchWake.h"
 #include "SwitchWLANA3.h"
+#include "SwitchWLANAwdlRadio.h"
 #include "SwitchWLANCore.h"
 #include "SwitchWLANNet.h"
 #if DEVELOPMENT || DEBUG
@@ -334,10 +335,19 @@ void stepLinkLog(SwitchWLAN *self, LinkLogCtx *c)
                 const uint32_t raw = ok && n >= 4 ? swlan::le32(r) : 0u;
                 const bool haveRate = raw != 0u && raw <= 20000u;
                 const uint32_t rateKbps = haveRate ? raw * 500u : 0u;
-                if (haveRate) {
-                    s->status_.tx_rate_kbps = rateKbps;
-                    switch_wlan_net_rate(static_cast<uint64_t>(rateKbps) * 1000u);
+                char peer[120];
+                swlan_peer_describe(&ctx->ap, peer, sizeof(peer));
+                const uint32_t best = swlan_link_best_kbps(&ctx->ap, static_cast<uint16_t>(ctx->bwMhz));
+                s->linkBestKbps_ = best;
+                if (haveRate || best) {
+                    const uint32_t txKbps = haveRate ? rateKbps : best;
+                    const uint32_t rxKbps = best ? best : rateKbps;
+                    s->status_.tx_rate_kbps = txKbps;
+                    s->status_.rx_rate_kbps = rxKbps;
+                    s->publishRates(txKbps, rxKbps);
                 }
+                if (s->status_.state == SWLAN_STA_UP)
+                    switch_wlan_net_lqm(s->status_.signal_dbm);
                 if (ctx->at < sizeof(ctx->text)) {
                     if (haveRate)
                         linkLogAdd(ctx, snprintf(ctx->text + ctx->at, sizeof(ctx->text) - ctx->at, "rate %u.%u Mb/s",
@@ -345,9 +355,6 @@ void stepLinkLog(SwitchWLAN *self, LinkLogCtx *c)
                     else
                         linkLogAdd(ctx, snprintf(ctx->text + ctx->at, sizeof(ctx->text) - ctx->at, "rate -"));
                 }
-                char peer[120];
-                swlan_peer_describe(&ctx->ap, peer, sizeof(peer));
-                const uint32_t best = swlan_link_best_kbps(&ctx->ap, static_cast<uint16_t>(ctx->bwMhz));
                 if (ctx->at < sizeof(ctx->text))
                     linkLogAdd(ctx,
                                snprintf(ctx->text + ctx->at, sizeof(ctx->text) - ctx->at,
@@ -527,9 +534,12 @@ void stepStatsTick(SwitchWLAN *self, StatsTickCtx *c)
                         s->telemetry_.sta = sta;
                         s->telemetry_.updatedNs = swlan::nowNs();
                         s->telemetry_.valid = true;
-                        s->status_.tx_rate_kbps = sta.tx_rate_kbps;
-                        s->status_.rx_rate_kbps = sta.rx_rate_kbps;
-                        switch_wlan_net_rate(static_cast<uint64_t>(sta.tx_rate_kbps) * 1000u);
+                        const uint32_t txKbps = sta.tx_rate_kbps ? sta.tx_rate_kbps : s->linkBestKbps_;
+                        const uint32_t rxKbps = sta.rx_rate_kbps ? sta.rx_rate_kbps : s->linkBestKbps_;
+                        s->status_.tx_rate_kbps = txKbps;
+                        s->status_.rx_rate_kbps = rxKbps;
+                        s->publishRates(txKbps, rxKbps);
+                        switch_wlan_net_lqm(s->status_.signal_dbm);
                     }
                     stepStatsTick(s, ctx);
                 },
@@ -1030,6 +1040,7 @@ void SwitchWLAN::coexModeAsync()
     const unsigned links = __atomic_load_n(&btLinksAtomic_, __ATOMIC_ACQUIRE);
     const uint32_t freqMhz = status_.state == SWLAN_STA_UP ? status_.freq_mhz : 0u;
     btChanged_ = false;
+    switch_wlan_awdl_bt_active(links != 0u ? 1 : 0);
     const bool tdm = links != 0u && swlan_coex_is_2g(freqMhz);
     if (tdm)
         coexProfileAsync(links, freqMhz);
@@ -1320,9 +1331,12 @@ void SwitchWLAN::startStatsTick()
                 s->telemetry_.sta = sta;
                 s->telemetry_.updatedNs = swlan::nowNs();
                 s->telemetry_.valid = true;
-                s->status_.tx_rate_kbps = sta.tx_rate_kbps;
-                s->status_.rx_rate_kbps = sta.rx_rate_kbps;
-                switch_wlan_net_rate(static_cast<uint64_t>(sta.tx_rate_kbps) * 1000u);
+                const uint32_t txKbps = sta.tx_rate_kbps ? sta.tx_rate_kbps : s->linkBestKbps_;
+                const uint32_t rxKbps = sta.rx_rate_kbps ? sta.rx_rate_kbps : s->linkBestKbps_;
+                s->status_.tx_rate_kbps = txKbps;
+                s->status_.rx_rate_kbps = rxKbps;
+                s->publishRates(txKbps, rxKbps);
+                switch_wlan_net_lqm(s->status_.signal_dbm);
             }
             reinterpret_cast<void (*)(SwitchWLAN *)>(arg)(s);
         },
@@ -1388,6 +1402,7 @@ void SwitchWLAN::startSleepFsm()
     scanTimer_->cancelTimeout();
     joinTimer_->cancelTimeout();
     landingTimer_->cancelTimeout();
+    exitCoalesceLocked(true);
 
     const bool canWow =
         up_ && !gone_ && !halted_ && powerOn_ && wowEnabled_ && (status_.state == SWLAN_STA_UP || awdlActive_);
@@ -1770,6 +1785,7 @@ void SwitchWLAN::resumeWowFinishIovars()
                             const uint32_t phyMode = swlan_link_phy_mode(&x->peer_, joined.freq_mhz);
                             *x->current_ = joined;
                             x->status_.signal_dbm = joined.signal_dbm;
+                            switch_wlan_net_lqm(joined.signal_dbm);
                             x->status_.freq_mhz = joined.freq_mhz;
                             x->status_.bw_mhz = joined.bw_mhz;
                             x->status_.center = joined.center;

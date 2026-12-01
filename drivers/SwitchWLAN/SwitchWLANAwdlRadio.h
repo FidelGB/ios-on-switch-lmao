@@ -223,6 +223,7 @@ void swlan_awdl_set_active(int active);
 // firmware's AWDL interface (interface_create v3 or awdl_if) and the stack's memory is there. Decided once, as soon as
 // the radio can answer (swlan_awdl_query); 0 before that; cheap after. Touches no firmware state.
 int switch_wlan_awdl_capable(void);
+void switch_wlan_awdl_bt_active(int active);
 // en0's VIRTUAL_IF_CREATE (94) / VIRTUAL_IF_DELETE (95), the payload already copied in; create may write the new
 // interface's name back into it (the caller copies it out). 0 or an errno.
 int switch_wlan_awdl_vif_create(void *payload, size_t length);

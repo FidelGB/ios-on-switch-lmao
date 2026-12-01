@@ -250,6 +250,28 @@ TEST_F(Coex, LeScanShapingWhileAwdlActive)
     EXPECT_EQ(coex_le_scan_should_clamp(1, 0), 1);
     EXPECT_EQ(coex_le_scan_should_clamp(1, 5320), 1);
     EXPECT_EQ(coex_le_scan_should_clamp(1, 2437), 1);
+
+    EXPECT_EQ(coex_le_scan_clamp_mode(0, 0), 0u);
+    EXPECT_EQ(coex_le_scan_clamp_mode(0, 5320), 0u);
+    EXPECT_EQ(coex_le_scan_clamp_mode(1, 5320), 1u);
+    EXPECT_EQ(coex_le_scan_clamp_mode(1, 0), 1u);
+    EXPECT_EQ(coex_le_scan_clamp_mode(0, 2437), 2u);
+    EXPECT_EQ(coex_le_scan_clamp_mode(1, 2437), 2u);
+
+    Bytes p75_5g = scanParams(64, 48, 0);
+    EXPECT_EQ(coex_le_scan_shape_mode(1u, 0x200b, p75_5g.data(), (uint32_t)p75_5g.size()), 1);
+    EXPECT_EQ(u16(p75_5g, 1), 64u);
+    EXPECT_EQ(u16(p75_5g, 3), 16u);
+
+    Bytes p10_5g = scanParams(480, 48, 0);
+    EXPECT_EQ(coex_le_scan_shape_mode(1u, 0x200b, p10_5g.data(), (uint32_t)p10_5g.size()), 1);
+    EXPECT_EQ(u16(p10_5g, 1), 160u);
+    EXPECT_EQ(u16(p10_5g, 3), 16u);
+
+    Bytes act_5g = scanParams(48, 48, 1);
+    EXPECT_EQ(coex_le_scan_shape_mode(1u, 0x200b, act_5g.data(), (uint32_t)act_5g.size()), 1);
+    EXPECT_EQ(u16(act_5g, 1), 48u);
+    EXPECT_EQ(u16(act_5g, 3), 16u);
 }
 
 // --- Bluetooth: classic scans --------------------------------------------------------------------------------------

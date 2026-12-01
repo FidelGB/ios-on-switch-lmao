@@ -23,6 +23,10 @@ void bt_requests_reset(void);
 void bt_request_note(const uint8_t *addr, uint32_t cod);
 int bt_accept_as_central(uint8_t *params, uint32_t length, uint32_t *cod);
 int bt_cod_is_gamepad(uint32_t cod);
+void bt_rail_keys_reset(void);
+void bt_rail_key_set_display(const uint8_t *display_addr, const uint8_t *key);
+void bt_rail_key_clear(const uint8_t *hci_addr);
+int bt_rail_key_patch(uint8_t *params, uint32_t length);
 
 #ifdef __cplusplus
 }

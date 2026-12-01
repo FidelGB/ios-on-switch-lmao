@@ -423,9 +423,12 @@ private:
         }
         if (item[0] != 0x0F)
             throw std::runtime_error("flow ring: not a TX post");
+        const uint32_t dataPa = le32(item + 32);
+        if (dataPa & 15u)
+            throw std::runtime_error("TX post payload DMA address is not 16-byte aligned");
         Frame f;
         f.bytes.assign(item + 8, item + 22);
-        const uint8_t *payload = va(le32(item + 32));
+        const uint8_t *payload = va(dataPa);
         f.bytes.insert(f.bytes.end(), payload, payload + le16(item + 42));
         txSeen.push_back(std::move(f));
         txHeld.push_back({le32(item + 4), static_cast<uint16_t>(id)});
@@ -551,7 +554,7 @@ void resetCounts()
 struct Result {
     uint64_t frames = 0, tcmReads = 0, tcmWrites = 0, regReads = 0, regWrites = 0, doorbells = 0, msis = 0;
     uint64_t copiedBytes = 0, indexReads = 0;
-    unsigned rxPosted = 0, rxBuffers = 0, txBuffers = 0, txInFlight = 0, txPeak = 0;
+    unsigned rxPosted = 0, rxBuffers = 0, txBuffers = 0, en0TxLimit = 0, txInFlight = 0, txPeak = 0;
     uint64_t txFull = 0, txRefused = 0, rxStarved = 0;
     unsigned minPosted = 0, batches = 0, resumes = 0;
     // attach, small
@@ -585,6 +588,7 @@ Result counts(uint64_t frames)
     r.rxPosted = d.rxPosted;
     r.rxBuffers = gMb.rxBufferCount();
     r.txBuffers = gMb.txBufferCount();
+    r.en0TxLimit = gMb.en0TxLimit();
     r.txInFlight = d.txInFlight;
     r.txPeak = d.txPeak > gPeak ? d.txPeak : gPeak;
     r.txFull = d.txFull;
@@ -711,10 +715,10 @@ Result eapolScenario()
     return r;
 }
 
-// No 2 MiB contiguous: the old layout, one line.
+// No 6 MiB or 2 MiB contiguous: the old layout, one line.
 Result smallScenario()
 {
-    gFailAllocationsFrom = swlan::kAreaLarge.length;
+    gFailAllocationsFrom = swlan::kAreaMedium.length;
     gLog.clear();
     REQUIRE(bringUp());
     Result r = counts(0);
@@ -859,14 +863,14 @@ TEST(SwitchWlanMsgbuf, AttachPostsEveryReceiveBufferInOneDoorbell)
         EXPECT_EQ(gDmaMapCalls, 1u);
         EXPECT_EQ(gDmaMappedPa, kFakeAreaPA);
         EXPECT_EQ(gDmaMappedLength, gAreaLength);
-        EXPECT_EQ(gDmaMappedLength, 2u * 1024 * 1024);
+        EXPECT_EQ(gDmaMappedLength, 6u * 1024 * 1024);
         EXPECT_EQ(gDmaWritesAtMap, 0u);
         EXPECT_EQ(r.rxBuffers, 255u);  // the firmware's max_rxbufpost (was 64)
         EXPECT_EQ(r.postedAtAttach, 255u);
-        EXPECT_EQ(r.txBuffers, 256u);  // was 32
+        EXPECT_EQ(r.txBuffers, 480u);
         EXPECT_EQ(r.lines, 0u);
         EXPECT_EQ(r.doorbells, 1u + 16u);  // the receive buffers together, then each of 16 control buffers
-        EXPECT_NE(r.describe.find("2048 KiB DMA area"), std::string::npos) << r.describe;
+        EXPECT_NE(r.describe.find("6144 KiB DMA area"), std::string::npos) << r.describe;
         EXPECT_NE(r.describe.find("255 receive buffers posted (the firmware takes 255)"), std::string::npos)
             << r.describe;
     });
@@ -1530,7 +1534,7 @@ TEST(SwitchWlanMsgbuf, UploadIntoASlowAirRunsOutAndResumes)
     ExpectPassesInFreshProcess([] {
         const Result r = txScenario(4000, 512, 4);
         EXPECT_TRUE(r.intact);
-        EXPECT_EQ(r.txPeak, r.txBuffers);
+        EXPECT_EQ(r.txPeak, r.en0TxLimit);
         EXPECT_GT(r.txFull, 0u);
         EXPECT_GT(r.resumes, 0u);
         EXPECT_EQ(r.txRefused, 0u);
@@ -1573,7 +1577,7 @@ TEST(SwitchWlanMsgbuf, NoContiguous2MiBTakesTheOldLayoutWithOneLine)
         EXPECT_EQ(r.txBuffers, 32u);
         EXPECT_EQ(r.postedAtAttach, 64u);
         EXPECT_EQ(r.lines, 1u);
-        EXPECT_NE(r.log.find("2048 KiB contiguous below 4 GiB not available"), std::string::npos) << r.log;
+        EXPECT_NE(r.log.find("6144 KiB contiguous below 4 GiB not available"), std::string::npos) << r.log;
     });
 }
 
@@ -1657,12 +1661,13 @@ TEST(SwitchWlanMsgbuf, ZeroCopyRxLoanDeliversWithoutCopyRecyclesAndFallsBackWhen
         REQUIRE(bringUp());
         resetCounts();
         gReceived.clear();
-        for (unsigned i = 0; i < 257; ++i) {
+        constexpr unsigned kSpare = swlan::kAreaLarge.rxBuffers - 255u;
+        for (unsigned i = 0; i < kSpare; ++i) {
             REQUIRE(gFw.receive(makeFrame(i, 1500)));
             firmware();
             firmware();
         }
-        EXPECT_EQ(held.size(), 257u);
+        EXPECT_EQ(held.size(), kSpare);
         EXPECT_EQ(gReceived.size(), 0u);
         EXPECT_EQ(gCount.copiedBytes, 0u);
         EXPECT_EQ(gFw.rxBuffers.size(), 255u);
@@ -1671,7 +1676,7 @@ TEST(SwitchWlanMsgbuf, ZeroCopyRxLoanDeliversWithoutCopyRecyclesAndFallsBackWhen
         firmware();
         EXPECT_EQ(gReceived.size(), 1u);
         EXPECT_EQ(gCount.copiedBytes, 1500u);
-        for (unsigned i = 0; i < 257; ++i) {
+        for (unsigned i = 0; i < kSpare; ++i) {
             const auto expected = makeFrame(i, 1500);
             ASSERT_EQ(memcmp(held[i].base + held[i].offset, expected.bytes.data(), 1500), 0);
             held[i].release(held[i].ctx, held[i].id);
@@ -1963,5 +1968,69 @@ TEST(SwitchWlanMsgbuf, AwdlPostDirectBatchRingsOneDoorbellAndWakesOnFree)
         gFw.transmitted(1);
         interrupts();
         EXPECT_TRUE(gMb.awdlTxResume());
+    });
+}
+
+TEST(SwitchWlanMsgbuf, En0TxCapReservesHeadroomForAwdlAndOrderedMsiAck)
+{
+    ExpectPassesInFreshProcess([] {
+        REQUIRE(bringUp());
+        REQUIRE(openFlow());
+        static const uint8_t kMarker[6] = {0x00, 0x17, 0xf2, 0x53, 0x57, 0x41};
+        static const uint8_t kUs[6] = {0x98, 0xb6, 0xe9, 0x5c, 0x10, 0xc8};
+        REQUIRE(gMb.awdlOpenMarkerFlow(0, kMarker, kUs));
+        firmware();
+        interrupts();
+
+        gFw.holdLimit = 4096;
+        const unsigned limit = gMb.en0TxLimit();
+        EXPECT_LT(limit, gMb.txBufferCount());
+        unsigned posted = 0;
+        while (gMb.txRoom()) {
+            uint8_t *buf = gMb.txBuffer();
+            REQUIRE(buf != nullptr);
+            const Frame f = makeFrame(1000 + posted, 96);
+            memcpy(buf, f.bytes.data(), f.bytes.size());
+            REQUIRE(gMb.txPost(f.bytes.size()));
+            ++posted;
+        }
+        gMb.txFlush();
+        EXPECT_EQ(posted, limit);
+        EXPECT_EQ(gMb.txRoom(), 0u);
+        EXPECT_EQ(gMb.txBuffer(), nullptr);
+
+        struct FillCtx {
+            unsigned remaining = 16;
+        } ctx;
+
+        const auto fill = [](void *c, uint8_t *dst, size_t room) -> size_t {
+            auto *f = static_cast<FillCtx *>(c);
+            if (!f->remaining || room < 96)
+                return 0;
+            Frame frame = makeFrame(2000 + f->remaining, 96);
+            memcpy(frame.bytes.data(), kMarker, 6);
+            memcpy(dst, frame.bytes.data(), frame.bytes.size());
+            --f->remaining;
+            return frame.bytes.size();
+        };
+        int lastError = 0;
+        EXPECT_EQ(gMb.awdlPostDirectBatch(0, kMarker, kUs, fill, &ctx, 16, &lastError), 16u);
+        EXPECT_EQ(lastError, 0);
+        EXPECT_EQ(gMb.sendsRefused(), 0u);
+
+        firmware();
+        gFw.transmitted(16);
+        bool ackSawMasked = false;
+        bool halted = false;
+        const auto ack = [](void *arg) {
+            *static_cast<bool *>(arg) = (gFw.mbMask == 0 && gFw.mbInt == 0);
+        };
+        gMb.service(&halted, false, ack, &ackSawMasked);
+        EXPECT_FALSE(halted);
+        EXPECT_TRUE(ackSawMasked);
+        EXPECT_EQ(gFw.mbMask, 0u);
+        EXPECT_EQ(gMb.lastDrainFrames(), 16u);
+        gMb.rearmInterrupts();
+        EXPECT_NE(gFw.mbMask, 0u);
     });
 }

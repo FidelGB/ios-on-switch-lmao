@@ -763,7 +763,8 @@ int switch_a3_eapol_rx_hook(void *wlc, void *scb, void *frminfo)
             goto passthrough;
         skip = (pbody[3] & 0x20u) ? 8u : 4u;
     }
-    if (avail < skip + 8u || !sec_eq(pbody + skip, llc_eapol, 8u))
+    if (avail < skip + 8u || pbody[skip + 6] != 0x88u || pbody[skip + 7] != 0x8eu ||
+        !sec_eq(pbody + skip, llc_eapol, 8u))
         goto passthrough;
     /* Split PCIe LFRAGs keep the tail in host DDR; return 0 so wlc_recvdata_ordered pktfetches and re-enters. */
     if ((pkt_flags & 0x2000u) && *(const uint16_t *)((const uint8_t *)pkt + 80) != 0u)

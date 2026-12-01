@@ -265,6 +265,12 @@ void switch_a3_awdl_note_data(void *wlc, const uint8_t peer_addr[6], uint64_t no
     ++switch_awdl_note_data_calls;
 }
 
+void switch_a3_awdl_note_discovery(void *wlc, uint64_t now)
+{
+    (void)wlc;
+    (void)now;
+}
+
 int switch_a3_awdl_tx_admit(void *wlc, const uint8_t dst[6], uint64_t now, uint16_t chanspec, uint64_t *until,
                             uint64_t *retry_at)
 {

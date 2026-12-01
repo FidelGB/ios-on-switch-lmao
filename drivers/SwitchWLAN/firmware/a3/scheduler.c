@@ -18,7 +18,7 @@ extern uint16_t switch_a3_tx_phy_chanspec(void *pi);
 extern void *switch_a3_malloc_zero(uint32_t length);
 
 struct switch_a3_scheduler_state {
-    uint8_t installed, running, allowed, stepping, parked, clock_valid, quiescing, beacon_wait;
+    uint8_t installed, running, allowed, stepping, parked, clock_valid, quiescing, beacon_wait, capped, pm_retried;
     uint16_t home, target, reason;
     void *wlc, *context;
     void (*changed)(void *, int);
@@ -198,18 +198,33 @@ static void switch_a3_scheduler_excursion(void *context, uint32_t event,
         const uint16_t reason = fault_reasons[fault_idx];
         switch_a3_scheduler_fault(reason == SWITCH_A3_FAULT_CLOCK_BACKWARD ? -35 : -1, reason);
     } else if (s->running && !s->stepping) {
-        if (result->reason == SWITCH_A3_EXCURSION_OK) {
+        if (result->reason == SWITCH_A3_EXCURSION_OK && !s->capped && s->until >= s->window_end) {
             switch_a3_scheduler_step();
         } else {
             uint64_t next = s->window_end;
-            if (result->reason == SWITCH_A3_EXCURSION_EXPIRED && s->until < next &&
+#if defined(SWITCH_A3_FULLMAC_AWDL) && SWITCH_A3_FULLMAC_AWDL
+            const int capped = s->capped;
+            const uint32_t dwell_cap = switch_a3_awdl_excursion_cap_us();
+            const int retry_pm = dwell_cap == 0u || !s->pm_retried;
+            const uint32_t pm_retry = dwell_cap ? 10000u : (switch_a3_awdl_is_data_active() ? 16384u : 5000u);
+            const uint32_t pm_min_left = dwell_cap ? 16000u : 2000u;
+#else
+            const int capped = 0;
+            const uint32_t dwell_cap = 0u;
+            const int retry_pm = 1;
+            const uint32_t pm_retry = 5000u;
+            const uint32_t pm_min_left = 2000u;
+#endif
+            if (!capped && result->reason == SWITCH_A3_EXCURSION_EXPIRED && s->until < next &&
                 next - s->until > 10240u + 5000u + 8000u) {
                 next = s->until + 10240u + 5000u;
                 s->beacon_wait = 1;
-            } else if (result->reason == SWITCH_A3_EXCURSION_ENTRY_FAILED &&
+            } else if (retry_pm && result->reason == SWITCH_A3_EXCURSION_ENTRY_FAILED &&
                        result->channel_result == SWITCH_A3_CHANNEL_NO_PM_ACK && result->returned_tsf &&
-                       next > result->returned_tsf && next - result->returned_tsf > 7000u) {
-                next = result->returned_tsf + 5000u;
+                       next > result->returned_tsf && next - result->returned_tsf > pm_retry + pm_min_left) {
+                if (dwell_cap)
+                    s->pm_retried = 1;
+                next = result->returned_tsf + pm_retry;
             }
             switch_a3_scheduler_arm(next);
         }
@@ -224,6 +239,7 @@ static void switch_a3_scheduler_step(void)
     if (!s->running || s->stepping || s->parked)
         return;
     s->beacon_wait = 0;
+    s->capped = 0;
     uint64_t now, boundary;
     if (switch_a3_clock_read(s->wlc, &now)) {
         switch_a3_scheduler_fault(-1, SWITCH_A3_FAULT_CLOCK_UNSTABLE);
@@ -237,6 +253,11 @@ static void switch_a3_scheduler_step(void)
     }
     s->observed_tsf = now;
     s->clock_valid = 1;
+#if defined(SWITCH_A3_FULLMAC_AWDL) && SWITCH_A3_FULLMAC_AWDL
+    s->stepping = 1;
+    switch_a3_awdl_poll_load(s->wlc, now);
+    s->stepping = 0;
+#endif
     int allowed;
     const uint16_t target = switch_a3_scheduler_window(now, &boundary, &allowed);
     s->allowed = 0;
@@ -263,6 +284,8 @@ static void switch_a3_scheduler_step(void)
     uint64_t block_next = boundary;
     if (allowed && !switch_a3_scheduler_chan_ok(s->wlc, s->home, switch_a3_channel_control(target)))
         goto blocked;
+    if (boundary != s->window_end || target == s->home)
+        s->pm_retried = 0;
     s->target = target;
     s->window_end = boundary;
     s->until = boundary;
@@ -273,7 +296,15 @@ static void switch_a3_scheduler_step(void)
             return;
         }
         s->allowed = allowed;
-        switch_a3_scheduler_arm(boundary);
+        uint64_t wake = boundary;
+#if defined(SWITCH_A3_FULLMAC_AWDL) && SWITCH_A3_FULLMAC_AWDL
+        if (!allowed) {
+            const uint32_t poll_us = switch_a3_awdl_home_poll_us();
+            if (poll_us && boundary - now > poll_us)
+                wake = now + poll_us;
+        }
+#endif
+        switch_a3_scheduler_arm(wake);
         if (s->running && allowed)
             switch_a3_scheduler_enter_slot(s);
         return;
@@ -305,6 +336,13 @@ static void switch_a3_scheduler_step(void)
         if (guarded < s->until)
             s->until = guarded;
     }
+#if defined(SWITCH_A3_FULLMAC_AWDL) && SWITCH_A3_FULLMAC_AWDL
+    const uint32_t dwell_cap = switch_a3_awdl_excursion_cap_us();
+    if (dwell_cap && now + dwell_cap < s->until) {
+        s->until = now + dwell_cap;
+        s->capped = 1;
+    }
+#endif
     if (s->until <= now || s->until - now < 8000u)
         goto blocked;
     const struct switch_a3_excursion_request request = {
@@ -387,7 +425,7 @@ int switch_a3_scheduler_quiesce(void)
     struct switch_a3_scheduler_state *const s = switch_a3_scheduler;
     if (!s)
         return 0;
-    s->running = s->allowed = s->beacon_wait = 0;
+    s->running = s->allowed = s->beacon_wait = s->pm_retried = 0;
     s->quiescing = 1;
     const int status = switch_a3_timer_cancel_owned(&s->timer, s->wlc);
 #if defined(SWITCH_A3_FULLMAC_AWDL) && SWITCH_A3_FULLMAC_AWDL
@@ -436,7 +474,7 @@ int switch_a3_scheduler_install(void *wlc, const struct switch_a3_schedule *sche
     s->installed = 1;
     s->fault = 0;
     s->reason = SWITCH_A3_FAULT_NONE;
-    s->parked = s->clock_valid = s->quiescing = s->beacon_wait = 0;
+    s->parked = s->clock_valid = s->quiescing = s->beacon_wait = s->pm_retried = 0;
     unsigned active = 0;
     for (unsigned index = 0; index < schedule->slot_count; ++index)
         active |= schedule->slots[index].chanspec;
@@ -572,6 +610,7 @@ __attribute__((noinline)) void switch_a3_scheduler_observed(void *wlc)
     }
     if (s->beacon_wait) {
         s->beacon_wait = 0;
+        s->capped = 0;
         switch_a3_scheduler_defer();
     }
 }

@@ -60,6 +60,8 @@ void mac_changed(const uint8_t mac[6]);
 // SwitchWLANNet.cpp <-> SwitchWLANUserClient.cpp (netLoop signals and en0 event pipe).
 bool signal_en0_events();
 void drain_en0_events();
+bool signal_en0_rx();
+void drain_en0_rx();
 void signal_addr_sync();
 void schedule_cached_scan(uint32_t delay_ms);
 void post_en0_iouc_event(uint32_t code, const char *ifname, const void *payload, uint32_t length);

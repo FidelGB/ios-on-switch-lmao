@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "util.h"
 
+uint32_t switch_a3_en0_activity;
+
 #if !defined(SWITCH_A3_ROM_LIBC) || !SWITCH_A3_ROM_LIBC
 __attribute__((noinline)) void switch_a3_memcpy(void *dst, const void *src, size_t n)
 {

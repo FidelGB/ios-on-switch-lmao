@@ -245,7 +245,7 @@ TEST(SwitchWLANAwdlInputDriver, HostDeliverAndDeliverPacketsAreWhatTheTestModels
     EXPECT_FALSE(deliver.has("mbuf_copyback("));
     const auto input = switch_ios::test::Block(source, "void deliverPackets(ifnet_t ifp, mbuf_t input)");
     EXPECT_TRUE(input.before("mbuf_pkthdr_setheader(m, mbuf_data(m));", "mbuf_adj(m, ETHER_HDR_LEN);"));
-    EXPECT_TRUE(input.before("mbuf_adj(m, ETHER_HDR_LEN);", "ifnet_input(ifp, m, &inc);"));
+    EXPECT_TRUE(input.before("mbuf_adj(m, ETHER_HDR_LEN);", "ifnet_input(ifp, input, &inc);"));
     EXPECT_TRUE(switch_ios::test::Block(source, "void hostQueued(void *, char *line, size_t size)")
                     .has("switch_wlan_awdl_input_describe(gQueued, line, size);"));
 }

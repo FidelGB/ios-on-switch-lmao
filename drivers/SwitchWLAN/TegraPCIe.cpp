@@ -186,6 +186,10 @@ constexpr uint32_t kPadsRefclkCfg0B01 = 0xB0B880B8;  // tegra210b01-soc-prods.dt
 // Root port registers (pci-tegra.c:141-370).
 enum : uint32_t {
     RP_INTR_BCR = 0x03C,
+    RP_PCIE_CAP = 0x080,
+    RP_DEVICE_CAPABILITIES = 0x084,
+    RP_DEVICE_CONTROL_STATUS = 0x088,
+    RP_LINK_CAPABILITIES = 0x08C,
     RP_LINK_CONTROL_STATUS = 0x090,
     RP_LINK_CONTROL_STATUS_2 = 0x0B0,
     RP_L1_PM_SS_CYA = 0xC00,
@@ -205,7 +209,12 @@ enum : uint32_t {
     RP_PRIV_MISC = 0xFE0,
 };
 
-constexpr uint32_t kLinkDlActive = 1u << 29, kVendXpDlUp = 1u << 30;
+constexpr uint32_t kLinkRetrain = 1u << 5, kLinkTraining = 1u << 27, kLinkDlActive = 1u << 29;
+constexpr uint32_t kVendXpDlUp = 1u << 30;
+constexpr uint32_t kCapPcie = 0x10;
+constexpr uint32_t kDevCapMpsMask = 0x7u;
+constexpr uint32_t kDevCtlRelaxedOrdering = 1u << 4, kDevCtlMpsMask = 0x7u << 5, kDevCtlExtTag = 1u << 8;
+constexpr uint32_t kDevCtlMrrsMask = 0x7u << 12;
 constexpr uint32_t kVendXpOppAck = 1u << 27, kVendXpOppUpdateFc = 1u << 28, kVendXpUpdateFcMask = 0xFFu << 18;
 constexpr uint32_t kPrivMiscPrsntMask = 0xF, kPrivMiscPrsnt = 0xE;
 constexpr uint32_t kPrivMiscClkClamps = (1u << 23) | (1u << 31);
@@ -678,7 +687,52 @@ bool TegraPcie::enumerate(Endpoint &ep, char *why, size_t whyLength)
     const uint32_t link = rpRead(RP_LINK_CONTROL_STATUS);
     ep.linkSpeed = static_cast<uint8_t>((link >> 16) & 0xF);
     ep.linkWidth = static_cast<uint8_t>((link >> 20) & 0x3F);
+    ep.mpsBytes = 128;
+    ep.mrrsBytes = 512;
+    ep.relaxedOrdering = false;
+    ep.extTag = false;
     return true;
+}
+
+bool TegraPcie::configurePcieCap(Endpoint &ep)
+{
+    if ((rpRead(RP_PCIE_CAP) & 0xFFu) != kCapPcie)
+        return false;
+    uint32_t at = epConfigRead(CFG_CAP_PTR) & 0xFCu;
+    uint32_t cap = 0;
+    for (int hops = 0; hops < 16 && at >= 0x40u; ++hops) {
+        const uint32_t header = epConfigRead(at);
+        if ((header & 0xFFu) == kCapPcie) {
+            cap = at;
+            break;
+        }
+        at = (header >> 8) & 0xFCu;
+    }
+    if (!cap)
+        return false;
+
+    const uint32_t rpDevCap = rpRead(RP_DEVICE_CAPABILITIES);
+    const uint32_t epDevCap = epConfigRead(cap + 0x04u);
+    const uint32_t rpMps = rpDevCap & kDevCapMpsMask;
+    const uint32_t epMps = epDevCap & kDevCapMpsMask;
+    const uint32_t mps = rpMps < epMps ? rpMps : epMps;
+    // Match Linux pci-tegra.c (tegra_pcie_relax_enable): enable Relaxed Ordering and keep MRRS at 512 B on Tegra210's
+    // 128-byte-MPS AFI so endpoint TX memory reads do not split into 16-completion stalls.
+    constexpr uint32_t kMrrs512 = 2u;
+
+    const uint32_t clearBits = kDevCtlRelaxedOrdering | kDevCtlMpsMask | kDevCtlExtTag | kDevCtlMrrsMask;
+    const uint32_t setBits = kDevCtlRelaxedOrdering | (mps << 5) | (kMrrs512 << 12);
+    rpWrite(RP_DEVICE_CONTROL_STATUS, ((rpRead(RP_DEVICE_CONTROL_STATUS) & 0xFFFFu) & ~clearBits) | setBits);
+    epConfigWrite(cap + 0x08u, ((epConfigRead(cap + 0x08u) & 0xFFFFu) & ~clearBits) | setBits);
+
+    ep.mpsBytes = static_cast<uint16_t>(128u << mps);
+    ep.mrrsBytes = static_cast<uint16_t>(128u << kMrrs512);
+    ep.relaxedOrdering = true;
+    ep.extTag = false;
+
+    const uint32_t rpMaxSpeed = rpRead(RP_LINK_CAPABILITIES) & 0xFu;
+    const uint32_t epMaxSpeed = epConfigRead(cap + 0x0Cu) & 0xFu;
+    return ep.linkSpeed < 2u && rpMaxSpeed >= 2u && epMaxSpeed >= 2u;
 }
 
 void TegraPcie::suspendForWow()
@@ -714,6 +768,7 @@ StepStatus TegraPcie::startBringUp(Endpoint &ep, char *why, size_t whyLength, ui
 {
     mode_ = kModeBringUp;
     phase_ = kPhaseIdle;
+    gen2Tried_ = false;
     if (!map()) {
         snprintf(why, whyLength, "register mapping failed");
         return StepStatus::kFailed;
@@ -734,6 +789,7 @@ StepStatus TegraPcie::startResumeFromWow(Endpoint &ep, char *why, size_t whyLeng
 {
     mode_ = kModeWowResume;
     phase_ = kPhaseIdle;
+    gen2Tried_ = false;
     if (!map()) {
         snprintf(why, whyLength, "register mapping failed");
         return StepStatus::kFailed;
@@ -753,6 +809,8 @@ StepStatus TegraPcie::startResumeFromWow(Endpoint &ep, char *why, size_t whyLeng
 StepStatus TegraPcie::startRestart(Endpoint &, char *, size_t, uint32_t &waitMs)
 {
     mode_ = kModeRestart;
+    gen2Tried_ = false;
+    rpModify(RP_LINK_CONTROL_STATUS_2, 0xFu, 1u);
     pcie_.modify(kAfi + AFI_PEX1_CTRL, kPexRst, 0);
     (void)pcie_.r32(kAfi + AFI_PEX1_CTRL);
     moduleResetLow();
@@ -847,8 +905,23 @@ StepStatus TegraPcie::step(Endpoint &ep, char *why, size_t whyLength, uint32_t &
             if ((pcie_.r32(kRp + RP_LINK_CONTROL_STATUS) & kLinkDlActive) == kLinkDlActive) {
                 if (mode_ == kModeRestart)
                     cfgPage_ = ~0u;
+                if (!enumerate(ep, why, whyLength)) {
+                    phase_ = kPhaseIdle;
+                    return StepStatus::kFailed;
+                }
+                if (!gen2Tried_ && configurePcieCap(ep)) {
+                    gen2Tried_ = true;
+                    rpModify(RP_LINK_CONTROL_STATUS_2, 0xFu, 2u);
+                    rpWrite(RP_LINK_CONTROL_STATUS, (rpRead(RP_LINK_CONTROL_STATUS) & 0xFFFFu) | kLinkRetrain);
+                    linkDeadlineNs_ = nowNs() + 50000000ULL;
+                    phase_ = kPhaseGen2Retrain;
+                    waitMs = 2;
+                    return StepStatus::kWaitMs;
+                }
+                if (gen2Tried_)
+                    (void)configurePcieCap(ep);
                 phase_ = kPhaseIdle;
-                return enumerate(ep, why, whyLength) ? StepStatus::kDone : StepStatus::kFailed;
+                return StepStatus::kDone;
             }
             if (nowNs() < linkDeadlineNs_) {
                 waitMs = 2;
@@ -861,6 +934,25 @@ StepStatus TegraPcie::step(Endpoint &ep, char *why, size_t whyLength, uint32_t &
                 return StepStatus::kWaitMs;
             }
             break;
+        case kPhaseGen2Retrain: {
+            const uint32_t link = rpRead(RP_LINK_CONTROL_STATUS);
+            if (!(link & kLinkTraining) && (link & kLinkDlActive)) {
+                ep.linkSpeed = static_cast<uint8_t>((link >> 16) & 0xF);
+                ep.linkWidth = static_cast<uint8_t>((link >> 20) & 0x3F);
+                phase_ = kPhaseIdle;
+                return StepStatus::kDone;
+            }
+            if (nowNs() < linkDeadlineNs_) {
+                waitMs = 2;
+                return StepStatus::kWaitMs;
+            }
+            rpModify(RP_LINK_CONTROL_STATUS_2, 0xFu, 1u);
+            rpWrite(RP_LINK_CONTROL_STATUS, (rpRead(RP_LINK_CONTROL_STATUS) & 0xFFFFu) | kLinkRetrain);
+            linkDeadlineNs_ = nowNs() + 200000000ULL;
+            phase_ = kPhaseLinkDlActive;
+            waitMs = 2;
+            return StepStatus::kWaitMs;
+        }
         case kPhaseLinkRetryRst:
             pcie_.modify(kAfi + AFI_PEX1_CTRL, 0, kPexRst);
             linkDeadlineNs_ = nowNs() + 200000000ULL;

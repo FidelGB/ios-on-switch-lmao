@@ -207,8 +207,10 @@ bool IO80211Controller::configureInterface(IONetworkInterface *interface)
     // The stack's output queue (512 frames, its AQM and flow control deciding what waits) and its start thread calling
     // outputStart, which takes what the radio has DMA buffers for. r8a: with frames past the radio's 32 buffers
     // dropped instead, 40% of en0's frames were lost at 40 Mb/s.
-    constexpr uint32_t kSendQueue = 512;
-    if (ethernet->configureOutputPullModel(0, 0, kSendQueue, 0) != kIOReturnSuccess) {
+    constexpr uint32_t kSendQueue = 1024;
+    // Non-zero target qdelay (ms) keeps FQ-CoDel delay-based AQM enabled when sndq_maxlen != default.
+    constexpr uint32_t kTargetQdelayMs = 10;
+    if (ethernet->configureOutputPullModel(0, 0, kSendQueue, 0, kTargetQdelayMs) != kIOReturnSuccess) {
         IOLog("SwitchWLAN: en0's output queue was refused\n");
         return false;
     }

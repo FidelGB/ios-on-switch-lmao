@@ -346,6 +346,19 @@ int switch_a3_en0_rx_filter(void *pfi, void *pkt_arg, void *wl, void *dev)
     struct switch_a3_tx_packet *const pkt = pkt_arg;
     if (!s || !s->stats.flags || !pfi || !pkt || !wl || dev != *(void *const *)((const uint8_t *)wl + 16))
         return 1;
+    ++switch_a3_en0_activity;
+    /* Awake pkt_filter rules match only non-IP ethertypes or multicast/broadcast MACs; bypass them for unicast IPv4
+     * and non-ICMPv6 IPv6 packets that cannot be multicast-to-unicast mDNS frames. */
+    if (!(s->stats.flags & SWITCH_A3_EN0_OFFLOAD_WOW) && !pkt->next && !pkt->link && pkt->data) {
+        const uint8_t *const frame = pkt->data;
+        if (pkt->length >= 34u && !(frame[0] & 1u)) {
+            if (frame[12] == 0x08u && frame[13] == 0x00u && (frame[23] != 17u || frame[30] != 0xe0u))
+                return 2;
+            if (pkt->length >= 54u && frame[12] == 0x86u && frame[13] == 0xddu && frame[20] != 58u &&
+                (frame[20] != 17u || frame[38] != 0xffu))
+                return 2;
+        }
+    }
     if ((pkt->flags & 0x2000u) || pkt->next || pkt->link || !pkt->data || pkt->length < 54u)
         return 1;
     const uint8_t *const frame = pkt->data;
@@ -395,8 +408,19 @@ int switch_a3_en0_pktfetch_hook(void *wlc, void *bsscfg, void *scb, void *ctx)
         return 0;
     const uint8_t *const snap = body + iv_len;
     const uintptr_t off = (uintptr_t)snap - (uintptr_t)pkt->data;
-    if (off > (uintptr_t)(pkt->length - 8u) || !en0_classify(s, snap + 6, (size_t)(pkt->length - 8u - off)) ||
-        switch_a3_memcmp(snap, en0_llc_snap, 6) != 0)
+    if (off > (uintptr_t)(pkt->length - 8u))
+        return 0;
+    const size_t rem = (size_t)(pkt->length - 8u - off);
+    if (snap[6] == 0x08u && snap[7] == 0x00u) {
+        if (rem < 24u || snap[17] != 17u || snap[24] != 0xe0u)
+            return 0;
+    } else if (snap[6] == 0x86u && snap[7] == 0xddu) {
+        if (rem < 41u || (snap[14] != 58u && (snap[14] != 17u || snap[32] != 0xffu)))
+            return 0;
+    } else {
+        return 0;
+    }
+    if (!en0_classify(s, snap + 6, rem) || switch_a3_memcmp(snap, en0_llc_snap, 6) != 0)
         return 0;
     /* wlc_recvdata_ordered checks cached pkt->flags2 bit 17 before calling wlc_pktfetch_required again. */
     *(uint32_t *)((uint8_t *)pkt + 24) |= 0x30000u;

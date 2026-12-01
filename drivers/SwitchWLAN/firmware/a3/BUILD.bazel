@@ -461,6 +461,7 @@ _CONTROL_LINK_COPTS = {
     "reclaim_cpu": [
         "-Wl,--defsym=switch_a3_init_start=0x220000,--defsym=switch_a3_island_end=0x220400",
     ],
+    "scheduler_cpu": ["-DSWITCH_A3_FULLMAC_AWDL=1"],
     "timer_native_cpu": ["-Wl,--section-start=.switch_native_timeout=0x5444c"],
 }
 

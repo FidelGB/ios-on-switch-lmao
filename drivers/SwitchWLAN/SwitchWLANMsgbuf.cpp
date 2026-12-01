@@ -118,15 +118,21 @@ constexpr uint32_t kScratchLength = 8, kRingUpdLength = 1024;
 constexpr uint32_t kLandingSpinUs = 10000;
 // Completions taken from one ring before the others get their turn (a busy receive direction cannot hold back the
 // transmit completions that free buffers for the other direction's ACKs).
+constexpr unsigned kTxDrainBudget = 256;
 constexpr unsigned kDrainBudget = 64;
+constexpr unsigned kMaxDrainRepolls = 4;
 // en0's queue is started again once this many transmit buffers are free: a batch worth a thread wakeup.
-constexpr unsigned kTxResumeFree = 32;
+constexpr unsigned kTxResumeFree = 16;
+constexpr unsigned kAwdlTxReserve = 32;
+constexpr unsigned kEn0TxMaxInFlight = 128;
 
-constexpr AreaLayout kLayouts[] = {kAreaLarge, kAreaSmall};
+constexpr AreaLayout kLayouts[] = {kAreaLarge, kAreaMedium, kAreaSmall};
 // The station's flow ring holds at most the frames in flight, so with fewer transmit buffers than ring slots a free
 // buffer always has a slot: txRoom() is the free buffers (the ring's read index is read only when a post finds it
 // full by the index last seen).
-static_assert(kAreaLarge.txBuffers < kFlowItems && kAreaSmall.txBuffers < kFlowItems, "flow ring under the buffers");
+static_assert(kAreaLarge.txBuffers < kFlowItems && kAreaMedium.txBuffers < kFlowItems &&
+                  kAreaSmall.txBuffers < kFlowItems,
+              "flow ring under the buffers");
 
 // Firmware event frames (brcmf_fweh_process_skb): Ethernet header, 10-byte Broadcom header, the big-endian event
 // message, then its data.
@@ -141,28 +147,42 @@ bool Msgbuf::allocateArea(char *why, size_t whyLength)
 {
     uint64_t pa = 0;
     IOByteCount segment = 0;
+    uint64_t failedPa = 0;
+    IOByteCount failedSegment = 0;
     for (const AreaLayout &layout : kLayouts) {
-        auto *memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-            kernel_task,
-            static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous) |
-                static_cast<IOOptionBits>(kIOMemoryMapperNone),
-            layout.length, 0x00000000FFFFF000ULL);
-        segment = 0;
-        pa = memory ? memory->getPhysicalSegment(0, &segment, kIOMemoryMapperNone) : 0;
-        if (memory && pa && segment >= layout.length && pa + layout.length <= (1ULL << 32)) {
-            memory_ = memory;
-            area_ = static_cast<uint8_t *>(memory->getBytesNoCopy());
-            areaPA_ = static_cast<uint32_t>(pa);
-            layout_ = layout;
+        const uint64_t masks[2] = {layout.length >= (4u << 20) ? 0x00000000FFC00000ULL : 0x00000000FFFFF000ULL,
+                                   0x00000000FFFFF000ULL};
+        const unsigned attempts = masks[0] != masks[1] ? 2u : 1u;
+        for (unsigned attempt = 0; attempt < attempts; ++attempt) {
+            auto *memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+                kernel_task,
+                static_cast<IOOptionBits>(kIODirectionInOut) |
+                    static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous) |
+                    static_cast<IOOptionBits>(kIOMemoryMapperNone),
+                layout.length, masks[attempt]);
+            segment = 0;
+            pa = memory ? memory->getPhysicalSegment(0, &segment, kIOMemoryMapperNone) : 0;
+            if (memory && pa && segment >= layout.length && pa + layout.length <= (1ULL << 32)) {
+                memory_ = memory;
+                area_ = static_cast<uint8_t *>(memory->getBytesNoCopy());
+                areaPA_ = static_cast<uint32_t>(pa);
+                layout_ = layout;
+                if (layout.length != kAreaLarge.length) {
+                    IOLog("SwitchWLAN: msgbuf: %u KiB contiguous below 4 GiB not available (pa %#llx, run %llu); "
+                          "taking %u KiB with %u receive and %u transmit buffers\n",
+                          kAreaLarge.length / 1024, failedPa, static_cast<unsigned long long>(failedSegment),
+                          layout.length / 1024, layout.rxBuffers, layout.txBuffers);
+                }
+                break;
+            }
+            if (layout.length == kAreaLarge.length && attempt + 1 == attempts) {
+                failedPa = pa;
+                failedSegment = segment;
+            }
+            OSSafeReleaseNULL(memory);
+        }
+        if (memory_)
             break;
-        }
-        OSSafeReleaseNULL(memory);
-        if (layout.length == kAreaLarge.length) {
-            IOLog("SwitchWLAN: msgbuf: %u KiB contiguous below 4 GiB not available (pa %#llx, run %llu); taking %u KiB "
-                  "with %u receive and %u transmit buffers\n",
-                  kAreaLarge.length / 1024, pa, static_cast<unsigned long long>(segment), kAreaSmall.length / 1024,
-                  kAreaSmall.rxBuffers, kAreaSmall.txBuffers);
-        }
     }
     if (!memory_) {
         snprintf(why, whyLength, "DMA area: %u bytes contiguous below 4 GiB not available (pa %#llx, run %llu)",
@@ -178,6 +198,15 @@ bool Msgbuf::allocateArea(char *why, size_t whyLength)
     txFree_ = static_cast<uint16_t *>(txSlots_);
     txStatus_ = txFree_ + kSlots;
     txRing_ = reinterpret_cast<uint8_t *>(txStatus_ + kSlots);
+    constexpr size_t kRxSlots = kAreaLarge.rxBuffers;
+    rxSlots_ = IOMallocZeroData(kRxSlots * (2 * sizeof(uint16_t) + 1));
+    if (!rxSlots_) {
+        snprintf(why, whyLength, "no memory for the receive ids");
+        return false;
+    }
+    rxFree_ = static_cast<uint16_t *>(rxSlots_);
+    rxLoanBytes_ = rxFree_ + kRxSlots;
+    rxInStack_ = reinterpret_cast<uint8_t *>(rxLoanBytes_ + kRxSlots);
     return true;
 }
 
@@ -264,6 +293,9 @@ bool Msgbuf::attach(Chip *chip, EventHandler events, FrameHandler frames, void *
     }
     flow_ = FLOW_CLOSED;
     flowStatus_ = 0;
+    en0TxInFlight_ = 0;
+    lastDrainFrames_ = 0;
+    syncTxRoom();
     replyReady_ = false;
     ioctlPending_ = false;
     ioctlOutLength_ = 0;
@@ -410,6 +442,11 @@ void Msgbuf::disableInterrupts()
     chip_->write(pcie2_ + kMailboxMask, 0);
 }
 
+void Msgbuf::rearmInterrupts()
+{
+    chip_->write(pcie2_ + kMailboxMask, kMbD2HDoorbells | kMbFn0);
+}
+
 bool Msgbuf::chipSignalling(uint32_t *mailboxInt, uint32_t *mailboxMask)
 {
     *mailboxInt = chip_->read(pcie2_ + kMailboxInt);
@@ -470,9 +507,13 @@ void Msgbuf::returnRxBuffer(uint32_t id)
 
 void Msgbuf::reclaimReturnedRx()
 {
+    if (!rxSlots_)
+        return;
     constexpr unsigned kWords = kAreaLarge.rxBuffers / 64;
     bool reclaimed = false;
     for (unsigned w = 0; w < kWords; ++w) {
+        if (!__atomic_load_n(&rxReturnedMask_[w], __ATOMIC_RELAXED))
+            continue;
         uint64_t bits = __atomic_exchange_n(&rxReturnedMask_[w], 0ULL, __ATOMIC_ACQ_REL);
         while (bits) {
             const unsigned bit = static_cast<unsigned>(__builtin_ctzll(bits));
@@ -480,8 +521,10 @@ void Msgbuf::reclaimReturnedRx()
             const uint32_t id = (w << 6) | bit;
             if (id < rxCount_ && rxInStack_[id]) {
                 rxInStack_[id] = 0;
-                /* Flush any XNU-dirtied cache lines before returning the buffer to chip DMA. */
-                switch_dcache_clean_invalidate_lines(rxVa(id), kRxBufferSize);
+                const uint32_t dirtyBytes = rxLoanBytes_[id] ? rxLoanBytes_[id] : kRxBufferSize;
+                rxLoanBytes_[id] = 0;
+                const uint32_t aligned = (dirtyBytes + SWITCH_DCACHE_LINE - 1u) & ~(SWITCH_DCACHE_LINE - 1u);
+                switch_dcache_invalidate_lines(rxVa(id), aligned < kRxBufferSize ? aligned : kRxBufferSize);
                 reclaimed = true;
                 if (rxFreeCount_ < kAreaLarge.rxBuffers) {
                     const unsigned tail = (rxFreeHead_ + rxFreeCount_) % kAreaLarge.rxBuffers;
@@ -495,9 +538,10 @@ void Msgbuf::reclaimReturnedRx()
         switch_dcache_sync();
 }
 
-void Msgbuf::refillRx()
+void Msgbuf::refillRx(bool reclaim)
 {
-    reclaimReturnedRx();
+    if (reclaim)
+        reclaimReturnedRx();
     while (data_.rxPosted < rxPostLimit_ && rxFreeCount_ > 0) {
         const uint16_t id = rxFree_[rxFreeHead_];
         if (!postRx(id))
@@ -628,10 +672,10 @@ void Msgbuf::refresh(unsigned ring)
     const uint32_t from = static_cast<uint32_t>(r.pos) * r.size;
     const uint32_t to = static_cast<uint32_t>(write) * r.size;
     if (write >= r.pos) {
-        switch_dcache_clean_invalidate_lines(r.va + from, to - from);
+        switch_dcache_invalidate_lines(r.va + from, to - from);
     } else {
-        switch_dcache_clean_invalidate_lines(r.va + from, static_cast<uint32_t>(r.items) * r.size - from);
-        switch_dcache_clean_invalidate_lines(r.va, to);
+        switch_dcache_invalidate_lines(r.va + from, static_cast<uint32_t>(r.items) * r.size - from);
+        switch_dcache_invalidate_lines(r.va, to);
     }
 }
 
@@ -688,10 +732,13 @@ void Msgbuf::txRelease(uint32_t id, uint16_t status)
 {
     if (id < 1 || id > txCount_ || !txRing_[id - 1])
         return;  // not one of ours in flight (a stale completion)
+    if (txRing_[id - 1] == FLOW + 1 && en0TxInFlight_)
+        --en0TxInFlight_;
     txRing_[id - 1] = 0;
     txStatus_[id - 1] = status;
     txFree_[switch_ring_advance(txFreeHead_, txFreeCount_, txCount_)] = static_cast<uint16_t>(id);
     ++txFreeCount_;
+    syncTxRoom();
     --data_.txInFlight;
     ++data_.txDone;
     if (status) {
@@ -707,11 +754,15 @@ void Msgbuf::txRelease(uint32_t id, uint16_t status)
 void Msgbuf::drain()
 {
     landingPending_ = false;
+    lastDrainFrames_ = 0;
     uint8_t item[40];
     refresh(CONTROL_COMPLETE);
     refresh(TX_COMPLETE);
     refresh(RX_COMPLETE);
     switch_dcache_sync();
+    unsigned repolls = 0;
+    unsigned totalData = 0;
+    unsigned totalRx = 0;
     for (bool more = true; more;) {
         while (next(CONTROL_COMPLETE, item)) {
             const uint32_t id = le32(item + 4);
@@ -770,14 +821,17 @@ void Msgbuf::drain()
             } else if (item[0] == MSG_FLOW_RING_CREATE_CMPLT) {
                 flowStatus_ = le16(item + 8);
                 flow_ = flowStatus_ ? FLOW_REFUSED : FLOW_OPEN;
+                syncTxRoom();
             } else if (item[0] == MSG_FLOW_RING_DELETE_CMPLT && le16(item + 10) > kFlowRingId) {
                 const unsigned k = le16(item + 10) - kFlowRingId - 1u;
                 if (k < awdlRings_ && awdl_[k].state == FLOW_DELETING)
                     awdl_[k].state = le16(item + 8) ? FLOW_DELETE_FAILED : FLOW_CLOSED;
             } else if (item[0] == MSG_FLOW_RING_DELETE_CMPLT && le16(item + 10) == kFlowRingId) {
                 flowStatus_ = le16(item + 8);
-                if (flow_ == FLOW_DELETING)
+                if (flow_ == FLOW_DELETING) {
                     flow_ = FLOW_CLOSED;
+                    syncTxRoom();
+                }
             }
             // MSG_IOCTLPTR_REQ_ACK and status messages (general and ring status) need no answer.
         }
@@ -788,11 +842,13 @@ void Msgbuf::drain()
         // Transmit completions first: they free the buffers the next batch (and the receive direction's ACKs) go
         // out of.
         unsigned n = 0;
-        while (n < kDrainBudget && next(TX_COMPLETE, item)) {
+        while (n < kTxDrainBudget && next(TX_COMPLETE, item)) {
             ++n;
             if (item[0] == MSG_TX_STATUS)
                 txRelease(le32(item + 4), le16(item + 8));
         }
+        totalData += n;
+        lastDrainFrames_ += n;
         retire(TX_COMPLETE);
         for (unsigned k = 0; k < awdlRings_ && txFreeCount_; ++k) {
             AwdlFlow &f = awdl_[k];
@@ -822,11 +878,18 @@ void Msgbuf::drain()
             if (offset >= kRxBufferSize || length > kRxBufferSize - offset) {
                 offset = length = 0;
             } else if (length) {
-                switch_dcache_clean_invalidate_lines(rxVa(id) + offset, length);
+                const uintptr_t start = switch_dcache_line_of(reinterpret_cast<uintptr_t>(rxVa(id) + offset));
+                const uintptr_t end =
+                    switch_dcache_line_of(reinterpret_cast<uintptr_t>(rxVa(id) + offset + length - 1)) +
+                    SWITCH_DCACHE_LINE;
+                switch_dcache_invalidate_lines(reinterpret_cast<const void *>(start), end - start);
             }
             arrivals[arrived++] = {id, static_cast<uint16_t>(offset), static_cast<uint16_t>(length), item[1],
                                    static_cast<uint8_t>(le16(item + kRxFlags) & kRxFrameMask)};
         }
+        totalData += arrived;
+        lastDrainFrames_ += arrived;
+        totalRx += arrived;
         if (arrived)
             switch_dcache_sync();
         reclaimReturnedRx();
@@ -837,13 +900,16 @@ void Msgbuf::drain()
             data_.rxBytes += a.length;
             bool loaned = false;
             if (rxLoan_ && a.ifidx == 0 && a.length >= kEthHeader && rxFreeCount_ > 0) {
+                const size_t loanBytes = static_cast<size_t>(a.offset) + a.length;
                 rxInStack_[a.id] = 1;
-                loaned = rxLoan_(context_, rxVa(a.id), a.offset, a.length, kRxBufferSize, a.id, a.ifidx, a.kind,
+                rxLoanBytes_[a.id] = static_cast<uint16_t>(loanBytes);
+                loaned = rxLoan_(context_, rxVa(a.id), a.offset, a.length, loanBytes, a.id, a.ifidx, a.kind,
                                  &Msgbuf::rxReleaseThunk, this);
                 if (loaned) {
                     ++rxLoaned_;
                 } else {
                     rxInStack_[a.id] = 0;
+                    rxLoanBytes_[a.id] = 0;
                 }
             }
             if (!loaned && frames_ && a.length >= kEthHeader) {
@@ -859,15 +925,31 @@ void Msgbuf::drain()
                 }
             } else if (postRx(a.id)) {
                 ++data_.rxReposted;
+            } else if (rxFreeCount_ < kAreaLarge.rxBuffers) {
+                const unsigned tail = (rxFreeHead_ + rxFreeCount_) % kAreaLarge.rxBuffers;
+                rxFree_[tail] = static_cast<uint16_t>(a.id);
+                ++rxFreeCount_;
             }
         }
-        refillRx();
+        refillRx(false);
         retire(RX_COMPLETE);
         publish(RXPOST_SUBMIT);
         // Another round while either ring still has completions announced at the interrupt.
         more = !landingPending_ && (rings_[TX_COMPLETE].pos != rings_[TX_COMPLETE].seen ||
                                     rings_[RX_COMPLETE].pos != rings_[RX_COMPLETE].seen);
+        if (!more && !landingPending_ && totalData >= kDrainBudget && repolls < kMaxDrainRepolls) {
+            ++repolls;
+            totalData = 0;
+            refresh(TX_COMPLETE);
+            refresh(RX_COMPLETE);
+            more = rings_[TX_COMPLETE].pos != rings_[TX_COMPLETE].seen ||
+                   rings_[RX_COMPLETE].pos != rings_[RX_COMPLETE].seen;
+            if (more)
+                switch_dcache_sync();
+        }
     }
+    if (totalRx && rxFlush_)
+        rxFlush_(context_);
 }
 
 void Msgbuf::drainPending()
@@ -875,16 +957,21 @@ void Msgbuf::drainPending()
     drain();
 }
 
-uint32_t Msgbuf::service(bool *halted)
+uint32_t Msgbuf::service(bool *halted, bool rearm, MsiAckHandler ackMsi, void *ackContext)
 {
     *halted = false;
     ++data_.drains;
     chip_->write(pcie2_ + kMailboxMask, 0);
     const uint32_t status = chip_->read(pcie2_ + kMailboxInt);
-    if (status == 0xFFFFFFFF)
+    if (status == 0xFFFFFFFF) {
+        if (ackMsi)
+            ackMsi(ackContext);
         return status;  // the chip is gone; the caller reports it, the mask stays off
+    }
     if (status)
         chip_->write(pcie2_ + kMailboxInt, status);
+    if (ackMsi)
+        ackMsi(ackContext);
     if (status & kMbFn0) {
         const Mmio &tcm = chip_->tcm();
         const uint32_t data = tcm.r32(dtohMailbox_);
@@ -902,8 +989,8 @@ uint32_t Msgbuf::service(bool *halted)
     /* Runtime deep-sleep requests are not granted: ring indices live in TCM, and waking without waiting for
      * DS_EXIT_NOTE stalls or races PCIe accesses. D3/D0 handshakes remain active for system suspend. */
     drain();
-    if (!*halted)
-        chip_->write(pcie2_ + kMailboxMask, kMbD2HDoorbells | kMbFn0);
+    if (rearm && !*halted)
+        rearmInterrupts();
     return status;
 }
 
@@ -969,6 +1056,7 @@ bool Msgbuf::flowCreateSubmit(const uint8_t destination[6], const uint8_t source
     put32(p + 32, f.pa);
     put32(p + 36, 0);
     flow_ = FLOW_PENDING;
+    syncTxRoom();
     commit(CONTROL_SUBMIT);
     return true;
 }
@@ -984,6 +1072,7 @@ bool Msgbuf::flowDeleteSubmit()
     p[1] = 0;
     put16(p + 8, kFlowRingId);
     flow_ = FLOW_DELETING;
+    syncTxRoom();
     commit(CONTROL_SUBMIT);
     return true;
 }
@@ -997,9 +1086,27 @@ uint32_t Msgbuf::send(const uint8_t *frame, size_t length)
     return post(FLOW, 0, frame, length);
 }
 
+unsigned Msgbuf::en0TxLimit() const
+{
+    const unsigned reserve = txCount_ > kAwdlTxReserve * 2u ? kAwdlTxReserve : 0u;
+    const unsigned avail = txCount_ > reserve ? txCount_ - reserve : txCount_;
+    return avail > kEn0TxMaxInFlight ? kEn0TxMaxInFlight : avail;
+}
+
+unsigned Msgbuf::en0TxRoom() const
+{
+    if (flow_ != FLOW_OPEN)
+        return 0u;
+    const unsigned reserve = txCount_ > kAwdlTxReserve * 2u ? kAwdlTxReserve : 0u;
+    const unsigned freeForEn0 = txFreeCount_ > reserve ? txFreeCount_ - reserve : 0u;
+    const unsigned limit = en0TxLimit();
+    const unsigned capRoom = limit > en0TxInFlight_ ? limit - en0TxInFlight_ : 0u;
+    return freeForEn0 < capRoom ? freeForEn0 : capRoom;
+}
+
 unsigned Msgbuf::txRoom()
 {
-    const unsigned room = flow_ == FLOW_OPEN ? txFreeCount_ : 0;
+    const unsigned room = en0TxRoom();
     if (!room && flow_ == FLOW_OPEN) {
         if (!txWanted_)
             ++data_.txFull;
@@ -1010,7 +1117,7 @@ unsigned Msgbuf::txRoom()
 
 uint8_t *Msgbuf::txBuffer()
 {
-    return flow_ == FLOW_OPEN && txFreeCount_ ? txVa(txFree_[txFreeHead_]) : nullptr;
+    return en0TxRoom() ? txVa(txFree_[txFreeHead_]) + kTxAlign : nullptr;
 }
 
 uint32_t Msgbuf::txPost(size_t length)
@@ -1019,7 +1126,10 @@ uint32_t Msgbuf::txPost(size_t length)
         ++data_.txRefused;
         return 0;
     }
-    return postFrame(FLOW, 0, length);
+    const uint32_t id = postFrame(FLOW, 0, length);
+    if (!id)
+        txWanted_ = true;
+    return id;
 }
 
 void Msgbuf::txFlush()
@@ -1029,8 +1139,9 @@ void Msgbuf::txFlush()
 
 bool Msgbuf::txResume()
 {
-    const unsigned enough = kTxResumeFree < txCount_ / 2 ? kTxResumeFree : txCount_ / 2;
-    if (!txWanted_ || flow_ != FLOW_OPEN || txFreeCount_ < enough)
+    const unsigned limit = en0TxLimit();
+    const unsigned enough = kTxResumeFree < limit / 2 ? kTxResumeFree : (limit / 2 ? limit / 2 : 1u);
+    if (!txWanted_ || flow_ != FLOW_OPEN || en0TxRoom() < enough)
         return false;
     txWanted_ = false;
     return true;
@@ -1048,7 +1159,7 @@ DataCounters Msgbuf::takeCounters()
 // The ring's write index waits for publish().
 uint32_t Msgbuf::postFrame(unsigned ring, uint8_t ifidx, size_t length)
 {
-    if (!txFreeCount_ || length < kEthHeader || length > kTxBufferSize) {
+    if (!txFreeCount_ || length < kEthHeader || length > kTxFrameMax) {
         ++data_.txRefused;
         return 0;
     }
@@ -1060,8 +1171,12 @@ uint32_t Msgbuf::postFrame(unsigned ring, uint8_t ifidx, size_t length)
     const uint16_t id = txFree_[txFreeHead_];
     txFreeHead_ = switch_ring_next(txFreeHead_, txCount_);
     --txFreeCount_;
-    const uint8_t *frame = txVa(id);
-    switch_dcache_clean_lines(frame, length);
+    if (ring == FLOW)
+        ++en0TxInFlight_;
+    syncTxRoom();
+    const uint8_t *frame = txVa(id) + kTxAlign;
+    if (length > kEthHeader)
+        switch_dcache_clean_lines(frame + kEthHeader, length - kEthHeader);
     txRing_[id - 1] = static_cast<uint8_t>(ring + 1);
     p[0] = MSG_TX_POST;
     p[1] = ifidx;
@@ -1069,7 +1184,7 @@ uint32_t Msgbuf::postFrame(unsigned ring, uint8_t ifidx, size_t length)
     memcpy(p + 8, frame, kEthHeader);
     p[22] = kPktFrame8023;
     p[23] = 1;  // one segment
-    put32(p + 32, txPa(id) + kEthHeader);
+    put32(p + 32, txPa(id) + kTxAlign + kEthHeader);
     put32(p + 36, 0);
     put16(p + 42, static_cast<uint16_t>(length - kEthHeader));
     advance(ring);
@@ -1083,11 +1198,11 @@ uint32_t Msgbuf::postFrame(unsigned ring, uint8_t ifidx, size_t length)
 // One frame copied into a transmit buffer and onto `ring` at once (handshake frames, AWDL).
 uint32_t Msgbuf::post(unsigned ring, uint8_t ifidx, const uint8_t *frame, size_t length)
 {
-    if (!txFreeCount_ || length < kEthHeader || length > kTxBufferSize) {
+    if (!txFreeCount_ || length < kEthHeader || length > kTxFrameMax) {
         ++data_.txRefused;
         return 0;
     }
-    memcpy(txVa(txFree_[txFreeHead_]), frame, length);
+    memcpy(txVa(txFree_[txFreeHead_]) + kTxAlign, frame, length);
     const uint32_t id = postFrame(ring, ifidx, length);
     if (id)
         publish(ring);
@@ -1233,13 +1348,13 @@ unsigned Msgbuf::awdlPostDirectBatch(uint8_t ifidx, const uint8_t da[6], const u
             break;
         }
         const uint16_t id = txFree_[txFreeHead_];
-        const size_t n = fill(ctx, txVa(id), kTxBufferSize);
+        const size_t n = fill(ctx, txVa(id) + kTxAlign, kTxFrameMax);
         if (!n) {
             if (!sent)
                 err = -EAGAIN;
             break;
         }
-        if (n < kEthHeader || n > kTxBufferSize) {
+        if (n < kEthHeader || n > kTxFrameMax) {
             ++data_.txRefused;
             err = -EMSGSIZE;
             break;
@@ -1277,7 +1392,7 @@ bool Msgbuf::awdlTxResume()
 
 int Msgbuf::awdlSend(uint8_t ifidx, const uint8_t *frame, size_t length, const uint8_t *source)
 {
-    if (!frame || length < kEthHeader || length > kTxBufferSize) {
+    if (!frame || length < kEthHeader || length > kTxFrameMax) {
         ++awdlRefused_;
         return -1;
     }

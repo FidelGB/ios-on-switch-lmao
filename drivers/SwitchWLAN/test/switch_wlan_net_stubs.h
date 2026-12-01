@@ -267,9 +267,19 @@ struct ifnet {
     unsigned starts = 0, purges = 0, lladdrSets = 0;
     uint32_t errorsOut = 0;
     uint8_t lladdr[6] = {};
+    int linkQuality = -1;
+    uint16_t enqueueMultiQlen = 0, enqueueMultiTimeoutUs = 0;
 };
 
 using ifnet_t = ifnet *;
+
+extern "C" inline void ifnet_enqueue_multi_setup(ifnet_t ifp, uint16_t delay_qlen, uint16_t delay_timeout)
+{
+    if (!ifp)
+        return;
+    ifp->enqueueMultiQlen = delay_qlen;
+    ifp->enqueueMultiTimeoutUs = delay_timeout;
+}
 
 inline errno_t ifnet_start(ifnet_t ifp)
 {
@@ -295,6 +305,14 @@ inline errno_t ifnet_set_lladdr(ifnet_t ifp, const void *lladdr, size_t len)
 inline errno_t ifnet_stat_increment_out(ifnet_t ifp, uint32_t, uint32_t, uint32_t errors)
 {
     ifp->errorsOut += errors;
+    return 0;
+}
+
+inline errno_t ifnet_set_link_quality(ifnet_t ifp, int quality)
+{
+    if (!ifp)
+        return 22;
+    ifp->linkQuality = quality;
     return 0;
 }
 
@@ -330,7 +348,18 @@ public:
     bool outputHalted = true;  // IONetworkInterface::init leaves the start thread halted
     std::deque<mbuf_t> output;
     std::vector<mbuf_t> input, delivered;
+    std::vector<UInt32> flushSizes;
     unsigned flushes = 0, dequeues = 0;
+    uint64_t rateOutMax = 0, rateInMax = 0, rateOutEff = 0, rateInEff = 0;
+
+    void reportDataTransferRates(uint64_t outputRateMax, uint64_t inputRateMax, uint64_t outputRateEffective = 0,
+                                 uint64_t inputRateEffective = 0)
+    {
+        rateOutMax = outputRateMax;
+        rateInMax = inputRateMax;
+        rateOutEff = outputRateEffective;
+        rateInEff = inputRateEffective;
+    }
 
     IOReturn enqueueInputPacket(mbuf_t m, void * = nullptr, IOOptionBits = 0)
     {
@@ -345,8 +374,10 @@ public:
     UInt32 flushInputQueue()
     {
         const auto n = static_cast<UInt32>(input.size());
-        if (n)
+        if (n) {
             ++flushes;
+            flushSizes.push_back(n);
+        }
         delivered.insert(delivered.end(), input.begin(), input.end());
         input.clear();
         return n;

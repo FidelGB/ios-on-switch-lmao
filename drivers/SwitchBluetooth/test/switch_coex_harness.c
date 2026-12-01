@@ -24,9 +24,19 @@ int coex_le_scan_should_clamp(int awdl_active, uint32_t infra_freq_mhz)
     return switch_coex_le_scan_should_clamp(awdl_active != 0, infra_freq_mhz) ? 1 : 0;
 }
 
+unsigned coex_le_scan_clamp_mode(int awdl_active, uint32_t infra_freq_mhz)
+{
+    return switch_coex_le_scan_clamp_mode(awdl_active != 0, infra_freq_mhz);
+}
+
 int coex_le_scan_shape(int awdl_active, uint16_t opcode, uint8_t *params, uint32_t length)
 {
     return switch_coex_le_scan_shape(awdl_active != 0, opcode, params, length) ? 1 : 0;
+}
+
+int coex_le_scan_shape_mode(unsigned mode, uint16_t opcode, uint8_t *params, uint32_t length)
+{
+    return switch_coex_le_scan_shape_mode(mode, opcode, params, length) ? 1 : 0;
 }
 
 int coex_describe(char *out, size_t size)

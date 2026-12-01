@@ -51,6 +51,9 @@
 #define SWITCH_JOYCON_STATS 0
 #endif
 
+extern "C" __attribute__((weak)) void switch_bluetooth_rail_link_key(const uint8_t[6], const uint8_t[16])
+{}
+
 namespace {
 constexpr vm_offset_t kCarPA = 0x60006000, kGpioPA = 0x6000D000, kApbMiscPA = 0x70000000, kPinmuxPA = 0x70003000,
                       kUartPA = 0x70006000, kPmcPA = 0x7000E000;
@@ -1836,6 +1839,7 @@ void SwitchJoyConRail::finishPairing(Side &s, bool paired, const char *how)
     }
 #endif
     if (paired) {
+        switch_bluetooth_rail_link_key(s.mac, s.key);
         publishPairing(s, how);
 #if DEVELOPMENT || DEBUG
         uint8_t host[6] = {};
@@ -1982,6 +1986,7 @@ void SwitchJoyConRail::publishPairingRecord(Side &s, const uint8_t macBytes[6], 
     }
     IOLockUnlock(s.hidLock);
     if (drop) {
+        drop->setProperty("Superseded", true);
         drop->terminate();
         drop->release();
     }
@@ -2024,6 +2029,7 @@ void SwitchJoyConRail::hidWorker(Side &s)
             s.record = nullptr;
             IOLockUnlock(s.hidLock);
             if (oldRecord) {
+                oldRecord->setProperty("Superseded", true);
                 oldRecord->terminate();
                 oldRecord->release();
             }

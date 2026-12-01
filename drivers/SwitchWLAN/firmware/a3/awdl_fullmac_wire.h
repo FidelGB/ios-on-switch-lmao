@@ -19,6 +19,7 @@ enum {
     SWITCH_A3_AWDL_OP_CONFIGURE = 1,
     SWITCH_A3_AWDL_OP_UPDATE_TLVS = 2,
     SWITCH_A3_AWDL_OP_SET_WAKE = 3,
+    SWITCH_A3_AWDL_OP_SET_COEX = 4,
 };
 
 enum {
@@ -34,6 +35,7 @@ enum {
     SWITCH_A3_AWDL_CFG_WAKE_ON_AWDL = 1u << 3,
     SWITCH_A3_AWDL_CFG_RESET_PEERS = 1u << 4,
     SWITCH_A3_AWDL_CFG_UNASSOC = 1u << 5,
+    SWITCH_A3_AWDL_CFG_BT_ACTIVE = 1u << 6,
 };
 
 struct switch_a3_awdl_chan {
