@@ -143,8 +143,8 @@ bool switch_nvdec_completions_start()
     gWorkerLock = IOLockAlloc();
     if (!gWorkerLock)
         return false;
-    gWorker = thread_call_allocate_with_options(workerRun, nullptr, THREAD_CALL_PRIORITY_KERNEL,
-                                                THREAD_CALL_OPTIONS_ONCE);
+    gWorker =
+        thread_call_allocate_with_options(workerRun, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
     if (!gWorker) {
         IOLockFree(gWorkerLock);
         gWorkerLock = nullptr;

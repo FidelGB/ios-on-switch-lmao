@@ -87,8 +87,7 @@ TEST(SwitchJoyConRailLifecycle, OffloadsHidAndPairingServicesOffRailWorkLoop)
 TEST(SwitchJoyConRailLifecycle, SerializesUartMmioBoundsDrainsAndUsesAsyncSettle)
 {
     const std::string rail = SourceText("../SwitchJoyConRail.cpp");
-    EXPECT_THAT(Body(rail, "bool SwitchJoyConRail::filter("),
-                HasSubstr("IOSimpleLockLockDisableInterrupt(s.hwLock)"));
+    EXPECT_THAT(Body(rail, "bool SwitchJoyConRail::filter("), HasSubstr("IOSimpleLockLockDisableInterrupt(s.hwLock)"));
     EXPECT_THAT(Body(rail, "void SwitchJoyConRail::send("), HasSubstr("IOSimpleLockLockDisableInterrupt(s.hwLock)"));
     EXPECT_THAT(Body(rail, "bool SwitchJoyConRail::deliveryPending("),
                 HasSubstr("IOSimpleLockLockDisableInterrupt(s.hwLock)"));

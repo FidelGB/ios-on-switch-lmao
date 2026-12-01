@@ -109,7 +109,7 @@ bool startPlls(volatile uint8_t *car)
     switch_car_rmw(PLLU_BASE, 0, 0x2e00000u);  // USB, HSIC, ICUSB and 48 MHz outputs
 
     if (!(switch_mmio_read32(car, UTMIPLL_HW_PWRDN_CFG0) & UTMIPLL_LOCK)) {  // 38.4 MHz * 25 = 960 MHz
-        switch_car_rmw(UTMIPLL_HW_PWRDN_CFG0, 3u, 1);  // software IDDQ control, IDDQ off
+        switch_car_rmw(UTMIPLL_HW_PWRDN_CFG0, 3u, 1);                        // software IDDQ control, IDDQ off
         IODelay(kUtmipllIddqUs);
         switch_car_rmw(UTMIP_PLL_CFG0, 0x00ffff00u, (25u << 16) | (1u << 8));
         switch_car_rmw(UTMIP_PLL_CFG2, 0x00ffffc0u, 24u << 18);

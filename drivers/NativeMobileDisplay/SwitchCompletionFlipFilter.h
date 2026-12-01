@@ -79,7 +79,8 @@ void armCompletionFlipWaiter(const switch_gpu_backing_token &producer, uint32_t 
     if (!waiting && handle) {
         __atomic_store_n(&waiter.handle, handle, __ATOMIC_RELEASE);
         const uint32_t after = completionFlip.now();
-        if (SwitchFlipWord::generationOf(after) != generation || SwitchFlipWord::stateOf(after) == SwitchFlipWord::kIdle)
+        if (SwitchFlipWord::generationOf(after) != generation ||
+            SwitchFlipWord::stateOf(after) == SwitchFlipWord::kIdle)
             cancelCompletionFlipWaiter(generation);
     } else if (waiting && SWITCH_FRAME_TIMELINE) {
         noteFlipTotal(7, 1);

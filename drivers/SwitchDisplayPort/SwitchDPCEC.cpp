@@ -133,7 +133,8 @@ void SwitchDisplayPort::scheduleAux()
         auxNative(SWITCH_DP_AUX_NATIVE_READ, SWITCH_DPCD_REV, nullptr, sizeof(caps), Next::Caps);
         return;
     }
-    if (stage == Stage::Probing || stage == Stage::StartingLink || stage == Stage::Training || stage == Stage::Attaching)
+    if (stage == Stage::Probing || stage == Stage::StartingLink || stage == Stage::Training ||
+        stage == Stage::Attaching)
         return;
     if (trainNextPending) {
         trainNextPending = false;

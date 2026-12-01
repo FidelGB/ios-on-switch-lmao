@@ -214,7 +214,8 @@ TEST(ExternalOwnership, FrontReadLivesUntilReplacementAndGenerationChangesRefuse
     EXPECT_TRUE(detach.has("setDisplayWidth(0);"));
     EXPECT_TRUE(detach.has("setDisplayHeight(0);"));
     EXPECT_TRUE(Block(lifecycle, "void SwitchExternalScreen::linkUp(").has("dcb->frameInterrupt(true);"));
-    EXPECT_TRUE(select.before("self->device = s.device;", "selection.port->selectMode(selection.index, selection.device == 2)"));
+    EXPECT_TRUE(select.before("self->device = s.device;",
+                              "selection.port->selectMode(selection.index, selection.device == 2)"));
     EXPECT_TRUE(Block(source, "native_planes::Layer SwitchExternalScreen::layerOf(")
                     .has("l.transform = native_planes::wordAt(request, swapTransforms + 4u * layer) & 7u;"));
 
@@ -283,7 +284,8 @@ TEST(ExternalOwnership, FrontReadLivesUntilReplacementAndGenerationChangesRefuse
     EXPECT_FALSE(prepare.has("__atomic_thread_fence(__ATOMIC_SEQ_CST);"));
     EXPECT_TRUE(prepare.has("tegra_gm20b_surface_compressed(firstPage)"));
     EXPECT_TRUE(prepare.has("if (heldError == -16) return -16;"));
-    EXPECT_TRUE(Block(lifecycle, "bool SwitchExternalScreen::getRefreshAttributes(").has("readRefresh(period, ticks);"));
+    EXPECT_TRUE(
+        Block(lifecycle, "bool SwitchExternalScreen::getRefreshAttributes(").has("readRefresh(period, ticks);"));
     EXPECT_TRUE(Block(lifecycle, "bool SwitchExternalScreen::getRefreshAttributes(").has("if (!period)"));
     EXPECT_TRUE(publish.before("native_legacy_set_display_refresh_properties(this)",
                                "IOMobileFramebufferLegacy::hotPlugNotify(1);"));
@@ -368,13 +370,13 @@ TEST(DisplayPortAudit, RetainedCallbacksClearedSingletonAndRaceFreeIrqAndTeardow
     const auto pdAlt = SourceText("../SwitchPDAltMode.cpp");
 
     // Finding 1.1: retained GPU/Host1x/ready callbacks + cleared gService singleton.
-    EXPECT_TRUE(Block(present, "void SwitchExternalScreen::fenceFrame()")
-                    .before("retain();", "switch_host1x_token_fence("));
-    EXPECT_TRUE(Block(present, "void SwitchExternalScreen::fenceFrame()")
-                    .before("retain();", "switch_gpu_bridge_fence("));
+    EXPECT_TRUE(
+        Block(present, "void SwitchExternalScreen::fenceFrame()").before("retain();", "switch_host1x_token_fence("));
+    EXPECT_TRUE(
+        Block(present, "void SwitchExternalScreen::fenceFrame()").before("retain();", "switch_gpu_bridge_fence("));
     EXPECT_TRUE(Block(present, "void fenced(void *context, int status)").has("screen->release();"));
-    EXPECT_TRUE(Block(screen, "void SwitchExternalScreen::retryWhenReady()")
-                    .before("retain();", "switch_gpu_ready_observe("));
+    EXPECT_TRUE(
+        Block(screen, "void SwitchExternalScreen::retryWhenReady()").before("retain();", "switch_gpu_ready_observe("));
     EXPECT_TRUE(Block(screen, "void SwitchExternalScreen::readyComplete(void *context, int)").has("->release();"));
     EXPECT_TRUE(Block(screen, "void SwitchExternalScreen::stop(IOService *provider)")
                     .has("switch_gpu_ready_cancel(&self->ready);"));

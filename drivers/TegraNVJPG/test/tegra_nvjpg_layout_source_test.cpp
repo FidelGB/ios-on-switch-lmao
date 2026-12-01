@@ -31,7 +31,8 @@ TEST(NVJPGLayoutWiring, TheSeedMovesBeforeTheLayoutIsReadAndTheHoldOutlastsTheDe
     EXPECT_GT(begin.find("beginRepack(job)", seed), layout) << "no copy-engine re-pack before the ask";
     const std::string route = Body(
         source, "const char *routeJob(Job *job, const SwitchNVJPGBacking &target, void **hold, uint32_t *route)\n{");
-    EXPECT_THAT(route, HasSubstr("tegra_gm20b_surface_hold_info(target.pages[0], &tiled, &layout.layout, &compressed)"));
+    EXPECT_THAT(route,
+                HasSubstr("tegra_gm20b_surface_hold_info(target.pages[0], &tiled, &layout.layout, &compressed)"));
     EXPECT_THAT(route, Not(HasSubstr("tegra_gm20b_surface_layout(")));
     EXPECT_THAT(route, Not(HasSubstr("tegra_gm20b_surface_compressed(")));
     EXPECT_THAT(route, HasSubstr("tegra_nvjpg_route("));
@@ -106,7 +107,8 @@ TEST(NVJPGLayoutWiring, SuspendDrainsWithoutHoldingJobLockAndCancelledHoldsPower
     const std::string flight = SourceText("../TegraNVJPGFlight.cpp");
     const std::string lockFn = Body(flight, "extern \"C\" void tegra_nvjpg_lock(void)\n{");
     EXPECT_THAT(lockFn, HasSubstr("IOLockUnlock(gJobLock);"));
-    const std::string cancelled = Body(flight, "int cancelled(const TegraNVJPGJob *job, uint32_t fence, uint64_t us)\n{");
+    const std::string cancelled =
+        Body(flight, "int cancelled(const TegraNVJPGJob *job, uint32_t fence, uint64_t us)\n{");
     EXPECT_THAT(cancelled, HasSubstr("IOLockLock(power);\n        engineOff();\n        IOLockUnlock(power);"));
 
     const std::string header = SourceText("../TegraNVJPG.h");

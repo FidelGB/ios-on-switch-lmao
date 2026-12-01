@@ -468,8 +468,7 @@ extern "C" void switch_wake_stackshot(const char *why)
     IOLockLock(lock);
     const bool allow =
         !__atomic_load_n(&gJournalStopped, __ATOMIC_ACQUIRE) && !__atomic_load_n(&gJournalPaused, __ATOMIC_ACQUIRE);
-    const bool fresh =
-        allow && ((gLastShot == 0u) || switch_abs_to_ns(now - gLastShot) >= kShotGapNS);
+    const bool fresh = allow && ((gLastShot == 0u) || switch_abs_to_ns(now - gLastShot) >= kShotGapNS);
     if (fresh) {
         gLastShot = now;
         strlcpy(gShotWhy, why ? why : "", sizeof(gShotWhy));

@@ -52,18 +52,11 @@ constexpr uint32_t kMcAllCountWeight = 0x400, kAvgWindowLog2 = 7;
 // ACTMON's clock is left on the parent the boot chain gave it, as L4T leaves it: its sample period does not run on it.
 constexpr uint32_t kActmonIntid = 32 + 45, kActmonClock = 119;
 
-volatile uint8_t *mapEmcMmio(vm_offset_t pa, vm_size_t size, IOMemoryMap **outMap)
+volatile uint8_t *mapEmcMmio(volatile uint8_t **cache, uint64_t pa, size_t size)
 {
-    *outMap = nullptr;
-    IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(pa, size, kIODirectionInOut);
-    if (!desc)
-        return nullptr;
-    IOMemoryMap *map = desc->map(kIOMapAnywhere | kIOMapInhibitCache);
-    desc->release();
-    if (!map)
-        return nullptr;
-    *outMap = map;
-    return reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+    if (!*cache)
+        *cache = switch_mmio_map(pa, size);
+    return *cache;
 }
 }  // namespace
 
@@ -79,13 +72,13 @@ class SwitchEMC : public OSObject {
     IOInterruptEventSource *policySignal = nullptr;
     IOSimpleLock *memoryPendingLock = nullptr;
     IOSimpleLock *policyLock = nullptr;
-    IOMemoryMap *mcMap = nullptr, *carMap = nullptr, *regsMap = nullptr;
     volatile uint8_t *regs = nullptr;
     SwitchMMIOWords mcRegs;
     switch_display::MemoryState memoryState, memoryCommitted;
     switch_display_memory_head memoryPendingHeads[2] = {};
     uint32_t memorySeq = 0, memoryPendingMask = 0;
     bool memorySignalQueued = false;
+
     enum : uint32_t {
         kPolicyBoostCap = 1u << 0,
         kPolicyThermal = 1u << 1,
@@ -94,6 +87,7 @@ class SwitchEMC : public OSObject {
         kPolicyGovern = 1u << 4,
         kPolicyDisplayLower = 1u << 5,
     };
+
     uint32_t policyPendingMask = 0;
     bool policySignalQueued = false;
     int pendingSocMillic = 0;
@@ -322,31 +316,25 @@ void SwitchEMC::free()
     regs = nullptr;
     car = nullptr;
     mcRegs = SwitchMMIOWords();
-    OSSafeReleaseNULL(regsMap);
-    OSSafeReleaseNULL(carMap);
-    OSSafeReleaseNULL(mcMap);
     OSObject::free();
 }
 
 bool SwitchEMC::setup(char *why, size_t size)
 {
-    mcRegs = SwitchMMIOWords(mapEmcMmio(0x70019000, 0x1000, &mcMap));
-    IOMemoryMap *emcProfileMap = nullptr;
-    IOMemoryMap *chipProfileMap = nullptr;
-    const auto emcProfile = mapEmcMmio(0x7001b000, 0x1000, &emcProfileMap);
-    const auto chipProfile = mapEmcMmio(0x70000800, 0x100, &chipProfileMap);
+    static volatile uint8_t *gMc, *gEmcProfile, *gChipProfile, *gCar, *gRegs;
+    mcRegs = SwitchMMIOWords(mapEmcMmio(&gMc, 0x70019000, 0x1000));
+    const auto emcProfile = mapEmcMmio(&gEmcProfile, 0x7001b000, 0x1000);
+    const auto chipProfile = mapEmcMmio(&gChipProfile, 0x70000800, 0x100);
     const uint32_t hidrev = chipProfile ? switch_mmio_read32(chipProfile, 4) : 0;
     const uint32_t fbio = emcProfile ? switch_mmio_read32(emcProfile, 0x104) : 0;
     memoryQualified = mcRegs && emcProfile && chipProfile && switch_display::memoryProfile(hidrev, fbio);
-    OSSafeReleaseNULL(emcProfileMap);
-    OSSafeReleaseNULL(chipProfileMap);
 
     uint32_t table[SWITCH_EMC_MAX_RATES * 2];
     unsigned now = 0;
     const int rows = tegra_bpmp_emc_rates(table, sizeof(table) / sizeof(table[0]));
     const int err = rows < 0 ? rows : tegra_bpmp_emc_get(&now);
     if (rows < 0 || err) {
-        car = mapEmcMmio(switchclk::kCarPA, 0x1000, &carMap);
+        car = mapEmcMmio(&gCar, switchclk::kCarPA, 0x1000);
         now = carEmcKhz();
         if (!useFixedRate(now)) {
             snprintf(why, size, "the BPMP gave no EMC table or rate (%d) and CLK_SOURCE_EMC reads no rate",
@@ -382,7 +370,7 @@ bool SwitchEMC::setup(char *why, size_t size)
     if (fixed)
         IOLog("SwitchEMC: no BPMP firmware: the EMC stays at %u kHz (%s), where display memory admission plans\n", now,
               switchclk::emcSourceName(switchclk::readEmc(car).source));
-    regs = mapEmcMmio(kActmonPA, 0x400, &regsMap);
+    regs = mapEmcMmio(&gRegs, kActmonPA, 0x400);
     memoryPendingLock = IOSimpleLockAlloc();
     policyLock = IOSimpleLockAlloc();
     loop = IOWorkLoop::workLoop();

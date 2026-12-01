@@ -29,7 +29,8 @@ TEST(VICRecoverWiring, APowerOnAttachesWhatAResumeCouldNot)
     const std::string gateOn = Body(source, "int gateOn(void *)\n{");
     EXPECT_THAT(gateOn, HasSubstr("if (!gAttached)\n        gAttached = smmuAttach(line, sizeof(line));"));
     EXPECT_THAT(gateOn, HasSubstr("const bool powered = gAttached && powerUp(&wasOn, line, sizeof(line));"));
-    EXPECT_THAT(gateOn, HasSubstr("IOLockUnlock(gPowerLock);\n    const bool answered = powered && switch_vic_engine_boot();"));
+    EXPECT_THAT(gateOn,
+                HasSubstr("IOLockUnlock(gPowerLock);\n    const bool answered = powered && switch_vic_engine_boot();"));
     EXPECT_THAT(gateOn, HasSubstr("this job fails, the next one powers VIC on again"));
     const std::string resume = Body(source, "void engineResume()\n{");
     EXPECT_THAT(resume, HasSubstr("gAttached = attached;"));

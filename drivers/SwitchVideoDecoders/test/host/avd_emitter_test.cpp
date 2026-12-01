@@ -223,7 +223,8 @@ TEST(AVDHotPathWiring, DecoderUsesSingleOwnerGateAndZeroCopySubmitPacket)
     const std::string start = Body(listener, "NVDECListener *nvdec_listener_start(");
     const auto elseBranch = start.find("} else {");
     ASSERT_NE(elseBranch, std::string::npos);
-    EXPECT_THAT(start.substr(elseBranch), HasSubstr("mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_RECEIVE, -1)"));
+    EXPECT_THAT(start.substr(elseBranch),
+                HasSubstr("mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_RECEIVE, -1)"));
 }
 
 TEST(AVDDecoderGate, UncontendedFastPathTakesNoMutexAndContendedSerializesCleanly)

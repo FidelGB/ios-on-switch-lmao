@@ -387,10 +387,9 @@ bool validatePlaneBandwidth(const bool present[native_planes::kLayers], const na
     // Updated masks omit inherited layers. Reserve any two accepted streams, including a later RGB conversion,
     // until the complete accepted queue retires; bank reassignment cannot introduce a new demand at arm time.
     return planeAdmission.admit(updated, active, uint64_t(displayMemory.pixelClock()) * 4, [&](uint64_t bytes) {
-        return displayMemory.admit(
-                   memoryUpdated, memoryActive, bytes,
-                   [this](const switch_display_memory_head *head) { return reserveDisplayMemory(head); }) &&
-               displayBandwidth.raise(bytes, bandwidthRecorded);
+        return displayMemory.admit(memoryUpdated, memoryActive, bytes, [this](const switch_display_memory_head *head) {
+            return reserveDisplayMemory(head);
+        }) && displayBandwidth.raise(bytes, bandwidthRecorded);
     });
 }
 
@@ -431,10 +430,9 @@ bool planeReserveBandwidth(const PlaneSet &p)
         ++count;
     }
     const uint64_t bytes = switch_display::transitionPeak(ui, windows[0], count, windows[1], count);
-    return displayMemory.armWindows(
-               memory, bytes,
-               [this](const switch_display_memory_head *head) { return reserveDisplayMemory(head); }) &&
-           displayBandwidth.raise(bytes, bandwidthRecorded);
+    return displayMemory.armWindows(memory, bytes, [this](const switch_display_memory_head *head) {
+        return reserveDisplayMemory(head);
+    }) && displayBandwidth.raise(bytes, bandwidthRecorded);
 }
 
 void planeRetireBandwidth()
@@ -455,8 +453,10 @@ void planeRetireBandwidthTo()
     if (!planeWindowsMemory(active, memory))
         return;
     const uint64_t bytes = planeBandwidth(active);
-    if (displayMemory.retireWindows(
-            memory, bytes, [this](const switch_display_memory_head *head) { return reserveDisplayMemory(head); }) &&
+    if (displayMemory.retireWindows(memory, bytes,
+                                    [this](const switch_display_memory_head *head) {
+                                        return reserveDisplayMemory(head);
+                                    }) &&
         displayBandwidth.retire(bytes, bandwidthRecorded))
         planeAdmission.clear();
 }

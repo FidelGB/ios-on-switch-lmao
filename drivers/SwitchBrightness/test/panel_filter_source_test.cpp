@@ -28,13 +28,13 @@ TEST(PanelFilterSource, TheFrameEndStepTakesNothingThatBlocksOrSpins)
     EXPECT_TRUE(filter.before("if (!__atomic_load_n(&gCommandActive, __ATOMIC_ACQUIRE)) return;",
                               "IOSimpleLockLockDisableInterrupt(cmdLock)"));
 
-    for (const char *signature : {"extern \"C\" void tegra_panel_frame_end_filter(void)",
-                                  "void stepTimerFired(timer_call_param_t, timer_call_param_t)",
-                                  "void advanceLocked(Move move)"}) {
+    for (const char *signature :
+         {"extern \"C\" void tegra_panel_frame_end_filter(void)",
+          "void stepTimerFired(timer_call_param_t, timer_call_param_t)", "void advanceLocked(Move move)"}) {
         const CodeText body = Block(panel(), signature);
         ASSERT_TRUE(body.has("__atomic_")) << signature;
-        for (const char *banned : {"IOLock", "IOMalloc", "IONew", "IOLog", "IOSleep", "thread_block",
-                                   "assert_wait", "__atomic_fetch_", "__atomic_exchange", "__atomic_compare_exchange"})
+        for (const char *banned : {"IOLock", "IOMalloc", "IONew", "IOLog", "IOSleep", "thread_block", "assert_wait",
+                                   "__atomic_fetch_", "__atomic_exchange", "__atomic_compare_exchange"})
             EXPECT_FALSE(body.has(banned)) << signature << " has " << banned;
     }
     EXPECT_TRUE(

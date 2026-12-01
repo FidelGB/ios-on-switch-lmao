@@ -5000,9 +5000,9 @@ public:
             return;
         }
 #if SWITCH_FRAME_TIMELINE
-        taken.tl.doneUs =
-            taken.submit ? usFrom(ticksNs(taken.submit), ticksNs(__atomic_load_n(&gpuDoneAt, __ATOMIC_RELAXED)))
-                         : kNotSeen;
+        taken.tl.doneUs = taken.submit
+                              ? usFrom(ticksNs(taken.submit), ticksNs(__atomic_load_n(&gpuDoneAt, __ATOMIC_RELAXED)))
+                              : kNotSeen;
 #endif
         gpuPresented = request;
         gpuPresentedEntry = directEntry;

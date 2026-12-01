@@ -293,7 +293,7 @@ void TegraDisplayB::enableSor(bool on)
     write(DC_CMD_STATE_ACCESS, kStateAccessReadActive);
 }
 
-#if !defined(SWITCH_MMIO_HOST_MODEL)
+#if defined(KERNEL) && !defined(SWITCH_MMIO_HOST_MODEL)
 void TegraDisplayB::emcWorker(thread_call_param_t arg, thread_call_param_t)
 {
     static_cast<TegraDisplayB *>(arg)->flushEmc();
@@ -322,7 +322,7 @@ void TegraDisplayB::flushEmc()
 
 void TegraDisplayB::shutdownAsync()
 {
-#if !defined(SWITCH_MMIO_HOST_MODEL)
+#if defined(KERNEL) && !defined(SWITCH_MMIO_HOST_MODEL)
     if (emcLock) {
         IOLockLock(emcLock);
         emcStopping = true;
@@ -349,12 +349,12 @@ void TegraDisplayB::reserveMemory(const FrameMemory &next)
     memory.peak_bytes_per_second = next.peakBytes;
     for (unsigned w = 0; w < kWindows; ++w)
         memory.windows[w] = next.windows[w];
-#if !defined(SWITCH_MMIO_HOST_MODEL)
+#if defined(KERNEL) && !defined(SWITCH_MMIO_HOST_MODEL)
     if (!emcLock)
         emcLock = IOLockAlloc();
     if (!emcCall && emcLock) {
-        emcCall = thread_call_allocate_with_options(emcWorker, this, THREAD_CALL_PRIORITY_KERNEL,
-                                                    THREAD_CALL_OPTIONS_ONCE);
+        emcCall =
+            thread_call_allocate_with_options(emcWorker, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
     }
     if (emcLock && emcCall) {
         IOLockLock(emcLock);
@@ -619,7 +619,7 @@ void TegraDisplayB::powerDown()
     if (powerDownBegin() == PollStatus::Done)
         return;
     while (powerDownStep() == PollStatus::Pending) {
-#if !defined(SWITCH_MMIO_HOST_MODEL)
+#if defined(KERNEL) && !defined(SWITCH_MMIO_HOST_MODEL)
         IOSleep(1);
 #else
         IODelay(10);

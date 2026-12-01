@@ -157,9 +157,8 @@ protected:
             EXPECT_EQ(r[kDpauxPadctl], b01 ? 0x23a2u : 0x24c2u);
             EXPECT_EQ(r[kPllDpCfg], 0x80000000u);
             const uint32_t profile = b01 ? 0x00282a01 : 0x00181c01;
-            EXPECT_EQ(xusbWritesTo(kPllDp),
-                      (std::vector<uint32_t>{initialBase & ~(1u << 30), profile | 1u << 18, profile,
-                                             profile | 1u << 30}));
+            EXPECT_EQ(xusbWritesTo(kPllDp), (std::vector<uint32_t>{initialBase & ~(1u << 30), profile | 1u << 18,
+                                                                   profile, profile | 1u << 30}));
             EXPECT_EQ(r[kPllDp] & ~(1u << 27), profile | 1u << 30);
             EXPECT_EQ(r[kCar + 0x594], b01 ? 0x40000000u : 0x40000020u);
             EXPECT_EQ(r[kCar + 0x59c], b01 ? 0xf600f200u : 0xf400f0dau);
@@ -169,8 +168,7 @@ protected:
             const long stopped = firstMaskedWrite(kPllDpCfg, 0xffffffff, initialCfg & ~(1u << 30));
             const long disabled = firstMaskedWrite(kPllDp, 0xffffffff, initialBase & ~(1u << 30), stopped);
             const long iddq = firstMaskedWrite(kPllDp, 0xffffffff, profile | 1u << 18, disabled);
-            const long defaults = firstMaskedWrite(kCar + 0x594, 0xffffffff,
-                                                  b01 ? 0x40000000u : 0x40000020u, iddq);
+            const long defaults = firstMaskedWrite(kCar + 0x594, 0xffffffff, b01 ? 0x40000000u : 0x40000020u, iddq);
             ASSERT_GE(stopped, 0);
             ASSERT_GE(disabled, 0);
             ASSERT_GE(iddq, 0);
@@ -259,8 +257,7 @@ TEST_F(SorRegisters, ProgramsTheB01PixelClockWithoutAFixedPostDivider)
     EXPECT_EQ(r.at(kCar + 0x574), 0xf6e0f620u);
     EXPECT_EQ(r.at(kCar + 0x578), 0x0001f680u);
     EXPECT_EQ(r.at(kCar + 0x76c), 0u);
-    const int64_t effective = ((r.at(kPllD2) >> 8) & 0xff) * 8192 + 4096 +
-                              static_cast<int16_t>(r.at(kCar + 0x578));
+    const int64_t effective = ((r.at(kPllD2) >> 8) & 0xff) * 8192 + 4096 + static_cast<int16_t>(r.at(kCar + 0x578));
     EXPECT_EQ(38400000 * effective / (8192 * 12), 74250000);
 
     sor.powerDown();
@@ -342,8 +339,8 @@ TEST_F(SorRegisters, ConfiguresTransferUnitsBeforeEnablingThePort)
     switch_dp_tu tu{};
     ASSERT_TRUE(switch_dp_tu_config(74250, 1280, 1650, link.rate, link.lanes, true, &tu));
     sor.enableLink(tu);
-    const uint32_t expected = 0x94000000u | (tu.active_polarity ? 1u << 24 : 0) | tu.active_frac << 16 |
-                              tu.active_count << 8 | tu.watermark;
+    const uint32_t expected =
+        0x94000000u | (tu.active_polarity ? 1u << 24 : 0) | tu.active_frac << 16 | tu.active_count << 8 | tu.watermark;
     const long units = firstMaskedWrite(kLinkCtl, 0x1fc, tu.tu_size << 2);
     const long config = firstMaskedWrite(kLinkConfig, 0x950f7f3f, expected);
     const long enabled = firstMaskedWrite(kLinkCtl, 1, 1);
@@ -487,14 +484,13 @@ TEST_F(SorRegisters, AttachAndWakeFollowTrmHandshakeOrder)
     switch_dp_mode mode{};
     ASSERT_TRUE(switch_dp_cta_vic(4, &mode));
     switch_dp_tu tu{};
-    ASSERT_TRUE(switch_dp_tu_config(mode.pixel_khz, mode.hactive, switch_dp_mode_htotal(&mode),
-                                    SWITCH_DP_RATE_HBR, 2, true, &tu));
+    ASSERT_TRUE(switch_dp_tu_config(mode.pixel_khz, mode.hactive, switch_dp_mode_htotal(&mode), SWITCH_DP_RATE_HBR, 2,
+                                    true, &tu));
     xusbModel().log.clear();
     ASSERT_TRUE(sor.attach(mode, tu, why, sizeof(why))) << why;
     EXPECT_EQ(xusbWritesTo(kSor + 0x018), (std::vector<uint32_t>{0u}));
     EXPECT_LT(xusbFirstWrite(kSor + 0x018), xusbFirstWrite(kSor + 0x020));
-    const uint32_t expectedHead1 =
-        ((switch_dp_mode_vtotal(&mode) - 1u) << 16) | (switch_dp_mode_htotal(&mode) - 1u);
+    const uint32_t expectedHead1 = ((switch_dp_mode_vtotal(&mode) - 1u) << 16) | (switch_dp_mode_htotal(&mode) - 1u);
     EXPECT_EQ(xusbModel().registers.at(kSor + 0x020), expectedHead1);
     const long seq0 = firstMaskedWrite(kSor + 0x088, 0xffffffff, 0x0080a001u);
     const long seq8 = firstMaskedWrite(kSor + 0x0a8, 0xffffffff, 0x0080a001u);

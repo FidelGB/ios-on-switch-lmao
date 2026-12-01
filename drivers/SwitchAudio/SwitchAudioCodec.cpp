@@ -606,7 +606,8 @@ void SwitchAudio::publishJack()
 {
     const bool plugged = __atomic_load_n(&jackIn, __ATOMIC_ACQUIRE);
     const bool capture = __atomic_load_n(&tegraCapture, __ATOMIC_ACQUIRE);
-    const uint32_t jack = (plugged ? SwitchAudioJackHeadphones : 0u) | (headset && capture ? SwitchAudioJackMicrophone : 0u);
+    const uint32_t jack =
+        (plugged ? SwitchAudioJackHeadphones : 0u) | (headset && capture ? SwitchAudioJackMicrophone : 0u);
     if (__atomic_load_n(&control->jack, __ATOMIC_ACQUIRE) == jack)
         return;
     __atomic_store_n(&control->jack, jack, __ATOMIC_RELEASE);
@@ -707,8 +708,8 @@ void SwitchAudio::statsFired(OSObject *owner, IOTimerEventSource *sender)
                  snap.sfcActive ? 1u : 0u, snap.mvcPeakL, snap.mvcPeakR, snap.mvcErr, snap.opeEn, snap.peqEn,
                  snap.mbdrcEn);
     }
-    uint16_t irqSt = 0, pwrDig1 = 0, pwrAnlg1 = 0, pwrMixer = 0, pwrVol = 0, spkVol = 0, hpVol = 0, dacVol = 0, spoL = 0,
-             spoR = 0, clsD = 0;
+    uint16_t irqSt = 0, pwrDig1 = 0, pwrAnlg1 = 0, pwrMixer = 0, pwrVol = 0, spkVol = 0, hpVol = 0, dacVol = 0,
+             spoL = 0, spoR = 0, clsD = 0;
     if (self->codecApeHeld && self->apeGate.powered() && !self->codecProbing && !self->codec.busy() &&
         SwitchRT5639::answering()) {
         irqSt = SwitchRT5639::read(rt5639::INT_IRQ_ST);

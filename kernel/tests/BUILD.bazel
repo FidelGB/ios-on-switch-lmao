@@ -2617,3 +2617,11 @@ host_test(
     ],
     includes = ["."],
 )
+
+host_test(
+    name = "switch_driver_invariants_source_test",
+    srcs = ["switch_driver_invariants_source_test.cpp"],
+    data = [
+        "//kernel:lint_sources",
+    ],
+)

@@ -548,8 +548,7 @@ inline void stubScheduleThreadCall(thread_call_t call)
     });
 }
 
-inline thread_call_t thread_call_allocate_with_options(thread_call_func_t fn, thread_call_param_t param0, int,
-                                                       uint32_t)
+inline thread_call_t thread_call_allocate_with_options(thread_call_func_t fn, thread_call_param_t param0, int, uint32_t)
 {
     auto *tc = new StubThreadCall;
     tc->fn = fn;

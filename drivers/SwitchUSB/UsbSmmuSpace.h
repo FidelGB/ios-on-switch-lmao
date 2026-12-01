@@ -48,8 +48,7 @@ public:
 
     // `pages` window pages, the first `alignPages`-aligned, page i at the physical page fill's mapPage(i, pa) gives it,
     // then one clean (no SMMU flush on fresh granules). The window index, or -1.
-    template <class Fill>
-    int64_t mapUnlocked(uint32_t pages, uint32_t alignPages, Fill fill, bool writable = true)
+    template <class Fill> int64_t mapUnlocked(uint32_t pages, uint32_t alignPages, Fill fill, bool writable = true)
     {
 #if SWITCH_STATS_IO
         const uint64_t entered = mach_absolute_time();
@@ -80,8 +79,7 @@ public:
         return index;
     }
 
-    template <class Fill>
-    int64_t map(uint32_t pages, uint32_t alignPages, Fill fill, bool writable = true)
+    template <class Fill> int64_t map(uint32_t pages, uint32_t alignPages, Fill fill, bool writable = true)
     {
         lock();
         const int64_t index = mapUnlocked(pages, alignPages, fill, writable);

@@ -15,7 +15,7 @@ extern "C" IOReturn switch_display_landscape_run_call(const IOExternalMethodArgu
 namespace {
 SwitchVICTurnCounters gCounters;
 int gTestPid = -1;
-#if defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
 constexpr unsigned kShapes = 32;
 uint64_t gShapes[kShapes];
 
@@ -61,7 +61,7 @@ void fourcc(char out[5], uint32_t f)
 void switch_vic_turn_request_seen(const TegraVICRequest &r, const TegraVICSurfaceDesc &s, const TegraVICSurfaceDesc &d,
                                   int pid)
 {
-#if defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
     if (!firstOf(shapeOf(r, s, d, pid)))
         return;
     char name[32] = {}, from[5], to[5];

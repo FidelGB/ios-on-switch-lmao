@@ -146,8 +146,7 @@ class SwitchAudio : public IOService {
 
     IOWorkLoop *codecLoop = nullptr;
     IOCommandGate *codecGate = nullptr;
-    IOInterruptEventSource *jackSource = nullptr, *pv6Source = nullptr, *codecEvent = nullptr,
-                           *codecI2cEvent = nullptr;
+    IOInterruptEventSource *jackSource = nullptr, *pv6Source = nullptr, *codecEvent = nullptr, *codecI2cEvent = nullptr;
     IOTimerEventSource *jackTimer = nullptr, *idleTimer = nullptr;
     IOTimerEventSource *codecTimer = nullptr, *headsetTimer = nullptr, *unmuteTimer = nullptr, *pauseTimer = nullptr;
     switch_audio::SwitchCodecSeq<SwitchRT5639, CodecSeqHost> codecSeq;

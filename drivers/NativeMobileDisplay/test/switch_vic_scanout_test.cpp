@@ -304,13 +304,16 @@ struct Display {
     Source *copySource = &source;
     unsigned presented = 0, retiredUnshown = 0, retired = 0, kicks = 0, unshown = 0, taken = 0, finished = 0;
     int armedFor = -1;
+
     struct {
         uint32_t gen = 1;
+
         uint32_t generation() const
         {
             return gen;
         }
     } completionFlip;
+
     switch_gpu_backing_token waiterFor = {};
     unsigned waiters = 0, waiterCancels = 0;
     uint32_t waiterGen = 0, cancelledGen = 0;

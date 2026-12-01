@@ -79,7 +79,7 @@ extern "C" __attribute__((weak)) void switch_als_supply(bool)
 extern "C" __attribute__((weak)) void switch_joycon_note_touch_ms(uint64_t)
 {}
 
-#if defined(SWITCH_STATS_FRAME) && SWITCH_STATS_FRAME
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_FRAME) && SWITCH_STATS_FRAME
 // For NativeLegacyDisplay's touch->swap / touch->scan (below, after the driver).
 static void switch_touch_note_report(uint64_t stamp);
 // XNU (kernel/switch/diag/frames.c): each report, for the display's touch interaction windows and their latency;
@@ -369,7 +369,7 @@ class SwitchTouch : public IOService {
     bool dirty = false, moved = false, lastReportMoved = false;
     bool running = false, announced = false;
     bool powered = false, alsSupplied = false;
-    bool screenOff = false;     // display power off (switch_touch_display_power): stays down until the screen lights
+    bool screenOff = false;  // display power off (switch_touch_display_power): stays down until the screen lights
     bool pendingPowerDown = false;
     bool pendingBringUp = false;
     bool powerDownWaitAls = false;
@@ -427,9 +427,9 @@ class SwitchTouch : public IOService {
     bool watchdogArmed = false;
 #endif
     unsigned empty = 0;
-    uint64_t irqStamp = 0;           // atomic: when INT last reached the CPU (mach time)
-    uint64_t reportStamp = 0;        // the interrupt's time, for the reports flush() posts now
-    uint64_t lastStamp = 0;          // the last report's time: each report's is later
+    uint64_t irqStamp = 0;     // atomic: when INT last reached the CPU (mach time)
+    uint64_t reportStamp = 0;  // the interrupt's time, for the reports flush() posts now
+    uint64_t lastStamp = 0;    // the last report's time: each report's is later
     uint64_t lastPostedStamp = 0;
     uint64_t pendingMoveStamp = 0;
 #if SWITCH_TOUCH_STATS
@@ -1152,7 +1152,8 @@ void SwitchTouch::handleI2cCompletion(I2cOp op, int status)
             irqMoreCount = more;
             const uint8_t cmd = CmdReadAllEvents;
             submitI2cTransfer(I2cOp::IrqSingleMoreEvents, kBus, kTouch, &cmd, 1,
-                              i2cRx + static_cast<size_t>(irqBurst) * kEventSize, static_cast<size_t>(more) * kEventSize);
+                              i2cRx + static_cast<size_t>(irqBurst) * kEventSize,
+                              static_cast<size_t>(more) * kEventSize);
             return;
         }
         finishIrqRead();
@@ -1183,7 +1184,8 @@ void SwitchTouch::handleI2cCompletion(I2cOp op, int status)
                 count = kFifoDepth;
             irqEventCount = count;
             const uint8_t cmd = CmdReadAllEvents;
-            submitI2cTransfer(I2cOp::IrqEventsRead, kBus, kTouch, &cmd, 1, i2cRx, static_cast<size_t>(count) * kEventSize);
+            submitI2cTransfer(I2cOp::IrqEventsRead, kBus, kTouch, &cmd, 1, i2cRx,
+                              static_cast<size_t>(count) * kEventSize);
             return;
         }
         irqEventCount = 0;
@@ -1879,7 +1881,7 @@ void SwitchTouch::flush(bool force, uint64_t overrideStamp, bool live)
     postTicks += mach_absolute_time() - began;
     ++stats.reports;
 #endif
-#if defined(SWITCH_STATS_FRAME) && SWITCH_STATS_FRAME
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_FRAME) && SWITCH_STATS_FRAME
     if (reportStamp && switch_display_is_on()) {
         switch_touch_note_report(stamp);  // an interrupt's, on a lit screen
         bool down = false;
@@ -2040,7 +2042,7 @@ void SwitchTouch::displayPower(bool on)
 }
 
 namespace {
-#if defined(SWITCH_STATS_FRAME) && SWITCH_STATS_FRAME
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_FRAME) && SWITCH_STATS_FRAME
 // The display's touch->scan stat (NativeLegacyDisplay notePresent, r17-touch): the interrupt time of the oldest report
 // posted that no swap has followed since. Set by the touch work loop only while 0, taken by the display's gate.
 volatile uint64_t gUnansweredReport;
@@ -2051,7 +2053,7 @@ volatile uint64_t gUnansweredReport;
 // reason to answer (nothing on it moves): taken and dropped, so it does not stand for a frame's input age.
 extern "C" uint64_t switch_touch_take_report(uint64_t before)
 {
-#if defined(SWITCH_STATS_FRAME) && SWITCH_STATS_FRAME
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_FRAME) && SWITCH_STATS_FRAME
     uint64_t stamp = __atomic_load_n(&gUnansweredReport, __ATOMIC_ACQUIRE);
     if (!stamp || stamp >= before)
         return 0;
@@ -2066,7 +2068,7 @@ extern "C" uint64_t switch_touch_take_report(uint64_t before)
 #endif
 }
 
-#if defined(SWITCH_STATS_FRAME) && SWITCH_STATS_FRAME
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_FRAME) && SWITCH_STATS_FRAME
 static void switch_touch_note_report(uint64_t stamp)
 {
     uint64_t none = 0;

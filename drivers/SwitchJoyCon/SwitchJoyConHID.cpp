@@ -289,10 +289,12 @@ class SwitchJoyConButtons : public IOHIDDevice {
     OSDeclareDefaultStructors(SwitchJoyConButtons)
 
         static constexpr unsigned kEdgeRing = 8;
+
     struct PendingEdge {
         uint64_t timestamp;
         bool down;
     };
+
     struct SideQueue {
         PendingEdge slots[kEdgeRing];
         uint32_t head;

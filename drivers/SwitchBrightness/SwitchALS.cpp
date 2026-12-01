@@ -13,7 +13,7 @@
 #include <IOKit/IOWorkLoop.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
-#if defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
 #include <os/log.h>
 #endif
 #include <pexpert/pexpert.h>
@@ -24,7 +24,7 @@
 #include "../../kits/SwitchRefusal/SwitchRefusal.h"
 #include "SwitchALSMath.h"
 #include "SwitchBrightness.h"
-#if defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
 #include "TegraPanel.h"
 #endif
 
@@ -52,7 +52,7 @@ constexpr unsigned kSupplyDeadlineMS = 20000;
 constexpr unsigned kErrorLimit = 20;
 constexpr unsigned kUnclaimedLimit = 300;
 constexpr uint64_t kOnDemandRefreshMS = 4000;
-#if defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
 constexpr unsigned kStatsSamples = 43;
 #endif
 
@@ -271,7 +271,7 @@ class SwitchALS : public IOService {
     unsigned oneShotSteps = 0;
     bool hasDispatched = false;
     uint32_t lastLevel = 0;
-#if defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
     unsigned samples = 0, luxMin = ~0u, luxMax = 0;
     unsigned loggedLux = 0, loggedGain = ~0u;
     int loggedPanel = -1;
@@ -319,7 +319,7 @@ class SwitchALS : public IOService {
     void recordSample(uint32_t level, uint32_t visible, uint32_t ir, uint64_t timestamp);
     bool readCachedSample(uint32_t &level, uint32_t &visible, uint32_t &ir, uint64_t &timestamp) const;
     void dispatch(uint32_t level, uint32_t visible, uint32_t ir, uint64_t timestamp);
-#if defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
     void noteStats(uint32_t level, uint32_t visible, uint32_t ir);
 #endif
     void setCondition(uint32_t bit, bool value);
@@ -353,72 +353,73 @@ public:
 
 OSDefineMetaClassAndStructors(SwitchALS, IOService)
 
-namespace {
-SwitchALS *gALS = nullptr;
-IOSimpleLock *gAlsLock = nullptr;
-IOLock *gAlsStartLock = nullptr;
-bool gSupply = false;
-
-IOSimpleLock *ensureAlsLock()
+    namespace
 {
-    IOSimpleLock *lock = __atomic_load_n(&gAlsLock, __ATOMIC_ACQUIRE);
-    if (lock)
+    SwitchALS *gALS = nullptr;
+    IOSimpleLock *gAlsLock = nullptr;
+    IOLock *gAlsStartLock = nullptr;
+    bool gSupply = false;
+
+    IOSimpleLock *ensureAlsLock()
+    {
+        IOSimpleLock *lock = __atomic_load_n(&gAlsLock, __ATOMIC_ACQUIRE);
+        if (lock)
+            return lock;
+        IOSimpleLock *created = IOSimpleLockAlloc();
+        if (!created)
+            return nullptr;
+        if (__atomic_compare_exchange_n(&gAlsLock, &lock, created, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return created;
+        IOSimpleLockFree(created);
         return lock;
-    IOSimpleLock *created = IOSimpleLockAlloc();
-    if (!created)
-        return nullptr;
-    if (__atomic_compare_exchange_n(&gAlsLock, &lock, created, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return created;
-    IOSimpleLockFree(created);
-    return lock;
-}
-
-IOLock *ensureAlsStartLock()
-{
-    IOLock *lock = __atomic_load_n(&gAlsStartLock, __ATOMIC_ACQUIRE);
-    if (lock)
-        return lock;
-    IOLock *created = IOLockAlloc();
-    if (!created)
-        return nullptr;
-    if (__atomic_compare_exchange_n(&gAlsStartLock, &lock, created, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return created;
-    IOLockFree(created);
-    return lock;
-}
-
-SwitchALS *retainALS()
-{
-    IOSimpleLock *lock = __atomic_load_n(&gAlsLock, __ATOMIC_ACQUIRE);
-    if (!lock)
-        return nullptr;
-    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
-    SwitchALS *als = __atomic_load_n(&gALS, __ATOMIC_SEQ_CST);
-    if (als)
-        als->retain();
-    IOSimpleLockUnlockEnableInterrupt(lock, state);
-    return als;
-}
-
-void clearALS(SwitchALS *self)
-{
-    IOSimpleLock *lock = __atomic_load_n(&gAlsLock, __ATOMIC_ACQUIRE);
-    SwitchALS *dropped = nullptr;
-    if (lock) {
-        const IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
-        if (__atomic_load_n(&gALS, __ATOMIC_RELAXED) == self) {
-            __atomic_store_n(&gALS, static_cast<SwitchALS *>(nullptr), __ATOMIC_SEQ_CST);
-            dropped = self;
-        }
-        IOSimpleLockUnlockEnableInterrupt(lock, state);
-    } else {
-        SwitchALS *expected = self;
-        if (__atomic_compare_exchange_n(&gALS, &expected, nullptr, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
-            dropped = self;
     }
-    if (dropped)
-        dropped->release();
-}
+
+    IOLock *ensureAlsStartLock()
+    {
+        IOLock *lock = __atomic_load_n(&gAlsStartLock, __ATOMIC_ACQUIRE);
+        if (lock)
+            return lock;
+        IOLock *created = IOLockAlloc();
+        if (!created)
+            return nullptr;
+        if (__atomic_compare_exchange_n(&gAlsStartLock, &lock, created, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return created;
+        IOLockFree(created);
+        return lock;
+    }
+
+    SwitchALS *retainALS()
+    {
+        IOSimpleLock *lock = __atomic_load_n(&gAlsLock, __ATOMIC_ACQUIRE);
+        if (!lock)
+            return nullptr;
+        const IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
+        SwitchALS *als = __atomic_load_n(&gALS, __ATOMIC_SEQ_CST);
+        if (als)
+            als->retain();
+        IOSimpleLockUnlockEnableInterrupt(lock, state);
+        return als;
+    }
+
+    void clearALS(SwitchALS * self)
+    {
+        IOSimpleLock *lock = __atomic_load_n(&gAlsLock, __ATOMIC_ACQUIRE);
+        SwitchALS *dropped = nullptr;
+        if (lock) {
+            const IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
+            if (__atomic_load_n(&gALS, __ATOMIC_RELAXED) == self) {
+                __atomic_store_n(&gALS, static_cast<SwitchALS *>(nullptr), __ATOMIC_SEQ_CST);
+                dropped = self;
+            }
+            IOSimpleLockUnlockEnableInterrupt(lock, state);
+        } else {
+            SwitchALS *expected = self;
+            if (__atomic_compare_exchange_n(&gALS, &expected, nullptr, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+                dropped = self;
+        }
+        if (dropped)
+            dropped->release();
+    }
 }  // namespace
 
 void SwitchALS::kickWorkLoop()
@@ -700,7 +701,7 @@ void SwitchALS::handleSampleData(int status)
                 pollUS = nextPollIntervalUS(sampleUS, pollUS, steadyCount);
             }
         }
-#if defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
         if (sampleUS > 0)
             noteStats(level, visible, ir);
 #endif
@@ -862,7 +863,7 @@ void SwitchALS::dispatch(uint32_t level, uint32_t visible, uint32_t ir, uint64_t
     }
 }
 
-#if defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
 void SwitchALS::noteStats(uint32_t level, uint32_t visible, uint32_t ir)
 {
     if (level < luxMin)
@@ -1069,10 +1070,10 @@ bool SwitchALS::start(IOService *provider)
     if (!IOService::start(provider))
         return false;
     callbackLock = IOLockAlloc();
-    initCall = thread_call_allocate_with_options(initWorker, this, THREAD_CALL_PRIORITY_KERNEL,
-                                                 THREAD_CALL_OPTIONS_ONCE);
-    diagCall = thread_call_allocate_with_options(diagWorker, this, THREAD_CALL_PRIORITY_KERNEL,
-                                                 THREAD_CALL_OPTIONS_ONCE);
+    initCall =
+        thread_call_allocate_with_options(initWorker, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+    diagCall =
+        thread_call_allocate_with_options(diagWorker, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
     loop = IOWorkLoop::workLoop();
     clock = IOTimerEventSource::timerEventSource(kIOTimerEventSourceOptionsPriorityKernel, this, &SwitchALS::ticked);
     supplyCheck = IOTimerEventSource::timerEventSource(this, &SwitchALS::supplyLate);

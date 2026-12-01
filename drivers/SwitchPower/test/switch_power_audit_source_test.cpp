@@ -24,11 +24,12 @@ TEST(SwitchPowerAuditSource, ThermalAndEmcBreakAbbaAndAvoidBlockingWorkLoops)
     EXPECT_THAT(Body(thermal, "bool SwitchThermal::start("), Not(HasSubstr("switch_soctherm_use_workloop")));
     EXPECT_THAT(Body(thermal, "bool SwitchThermal::evaluate()"), HasSubstr("publishCached("));
     EXPECT_THAT(Body(thermal, "void SwitchThermal::stop("), HasSubstr("IOService::stop(provider)"));
-    EXPECT_THAT(Body(thermal, "void SwitchThermal::free()"), HasSubstr("OSSafeReleaseNULL(carMap)"));
+    EXPECT_THAT(Body(thermal, "void SwitchThermal::free()"), HasSubstr("IOService::free()"));
+    EXPECT_THAT(Body(thermal, "bool SwitchThermal::mapRegisters()"), HasSubstr("mapThermalMmio(&gCar"));
 
     const std::string emc = SourceText("../SwitchEMC.cpp") + SourceText("../SwitchEMCHints.h");
-    for (const char *sig : {"void SwitchEMC::setDisplayPower(", "void SwitchEMC::setPowerMode(",
-                            "void SwitchEMC::retick()"}) {
+    for (const char *sig :
+         {"void SwitchEMC::setDisplayPower(", "void SwitchEMC::setPowerMode(", "void SwitchEMC::retick()"}) {
         const std::string body = Body(emc, sig);
         ASSERT_FALSE(body.empty()) << sig;
         EXPECT_THAT(body, HasSubstr("kickPolicy(")) << sig;
@@ -40,7 +41,8 @@ TEST(SwitchPowerAuditSource, ThermalAndEmcBreakAbbaAndAvoidBlockingWorkLoops)
         EXPECT_THAT(body, HasSubstr("policySignal->interruptOccurred")) << sig;
         EXPECT_THAT(body, Not(HasSubstr("runAction"))) << sig;
     }
-    EXPECT_THAT(Body(emc, "void SwitchEMC::free()"), HasSubstr("OSSafeReleaseNULL(carMap)"));
+    EXPECT_THAT(Body(emc, "void SwitchEMC::free()"), HasSubstr("OSObject::free()"));
+    EXPECT_THAT(Body(emc, "bool SwitchEMC::setup("), HasSubstr("mapEmcMmio(&gCar"));
 }
 
 TEST(SwitchPowerAuditSource, SocThermAndSensorsProtectMmioAcrossSc7)

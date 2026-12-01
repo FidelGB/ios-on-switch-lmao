@@ -355,18 +355,11 @@ static_assert(kDfllRateHz <= TEGRA_DFLL_CPU_MAX_HZ, "never above Horizon's boost
 constexpr int kDfllFloorWarmMilliC = 20000, kDfllCap1MilliC = 64000, kDfllCap2MilliC = 84000;
 constexpr int kDfllBoundaries[] = {kDfllFloorWarmMilliC, kDfllCap1MilliC, kDfllCap2MilliC};
 
-volatile uint8_t *mapThermalMmio(vm_offset_t pa, vm_size_t size, IOMemoryMap **outMap)
+volatile uint8_t *mapThermalMmio(volatile uint8_t **cache, uint64_t pa, size_t size)
 {
-    *outMap = nullptr;
-    IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(pa, size, kIODirectionInOut);
-    if (!desc)
-        return nullptr;
-    IOMemoryMap *map = desc->map(kIOMapAnywhere | kIOMapInhibitCache);
-    desc->release();
-    if (!map)
-        return nullptr;
-    *outMap = map;
-    return reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+    if (!*cache)
+        *cache = switch_mmio_map(pa, size);
+    return *cache;
 }
 
 constexpr uint8_t kTmp451Setup[][2] = {
@@ -418,8 +411,7 @@ unsigned rampUpUvPerUs(uint8_t glbCfg2)
 // NOLINTNEXTLINE(misc-use-internal-linkage): OSDefineMetaClassAndStructors needs the class's external linkage
 class SwitchThermal : public IOService {
     // NOLINTNEXTLINE(misc-explicit-constructor): IOKit's structors macro declares the metaclass constructor
-    OSDeclareDefaultStructors(SwitchThermal)
-    enum class CpuDown {
+    OSDeclareDefaultStructors(SwitchThermal) enum class CpuDown {
         Hold,
         Again,
         ForGood
@@ -446,8 +438,6 @@ class SwitchThermal : public IOService {
     IOLock *perfLock = nullptr;
     IOLock *i2cDrainLock = nullptr;
     thread_call_t perfCall = nullptr;
-    IOMemoryMap *carMap = nullptr, *gpioMap = nullptr, *pinmuxMap = nullptr, *pwmMap = nullptr, *pmcMap = nullptr;
-    IOMemoryMap *fuseMap = nullptr, *apbMiscMap = nullptr;
     volatile uint8_t *car = nullptr, *gpio = nullptr, *pinmux = nullptr, *pwm = nullptr, *pmc = nullptr;
     volatile uint8_t *fuse = nullptr, *apbMisc = nullptr;
     const Profile *profile = &kProfiles[1];
@@ -654,11 +644,12 @@ static void storeReading(bool good, int soc, int pcb)
 
 bool SwitchThermal::mapRegisters()
 {
-    car = mapThermalMmio(kCarPA, 0x1000, &carMap);
-    gpio = mapThermalMmio(kGpioPA, 0x1000, &gpioMap);
-    pinmux = mapThermalMmio(kPinmuxPA, 0x1000, &pinmuxMap);
-    pwm = mapThermalMmio(kPwmPA, 0x100, &pwmMap);
-    pmc = mapThermalMmio(kPmcPA, 0x100, &pmcMap);
+    static volatile uint8_t *gCar, *gGpio, *gPinmux, *gPwm, *gPmc;
+    car = mapThermalMmio(&gCar, kCarPA, 0x1000);
+    gpio = mapThermalMmio(&gGpio, kGpioPA, 0x1000);
+    pinmux = mapThermalMmio(&gPinmux, kPinmuxPA, 0x1000);
+    pwm = mapThermalMmio(&gPwm, kPwmPA, 0x100);
+    pmc = mapThermalMmio(&gPmc, kPmcPA, 0x100);
     return (car != nullptr) && (gpio != nullptr) && (pinmux != nullptr) && (pwm != nullptr) && (pmc != nullptr);
 }
 
@@ -1002,10 +993,11 @@ bool SwitchThermal::preparePerf()
              (outb & kOut4Running) == kOut4Running ? "on" : "off", kPllpKHz * 2 / ((outb >> 24) + 2), enbY,
              enbY & kPllpOutCpu ? "on" : "off", (switch_mmio_read32(car, RST_DEVICES_Y) >> 31) & 1);
     trace("step 0: %s", clockState);
+    static volatile uint8_t *gFuse, *gApbMisc;
     if (!fuse)
-        fuse = mapThermalMmio(kFusePA, 0x400, &fuseMap);
+        fuse = mapThermalMmio(&gFuse, kFusePA, 0x400);
     if (!apbMisc)
-        apbMisc = mapThermalMmio(kApbMiscPA, 0x100, &apbMiscMap);
+        apbMisc = mapThermalMmio(&gApbMisc, kApbMiscPA, 0x100);
     if (!fuse || !apbMisc) {
         refusal = "FUSE/APB_MISC mapping failed";
     } else {
@@ -2554,13 +2546,6 @@ void SwitchThermal::free()
         IOSimpleLockUnlockEnableInterrupt(g5vLock, s);
     }
     car = gpio = pinmux = pwm = pmc = fuse = apbMisc = nullptr;
-    OSSafeReleaseNULL(carMap);
-    OSSafeReleaseNULL(gpioMap);
-    OSSafeReleaseNULL(pinmuxMap);
-    OSSafeReleaseNULL(pwmMap);
-    OSSafeReleaseNULL(pmcMap);
-    OSSafeReleaseNULL(fuseMap);
-    OSSafeReleaseNULL(apbMiscMap);
     IOService::free();
 }
 

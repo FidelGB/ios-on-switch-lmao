@@ -1095,9 +1095,8 @@ void SwitchMotion::enqueueProgram(bool accel, bool gyro, unsigned rateIndex, uns
             pushWrite(icm40607::IntSource3, 0);
         pushWrite(icm40607::GyroConfig0, static_cast<uint8_t>(icm40607::Fs2000dps | r.code));
         pushWrite(icm40607::AccelConfig0, static_cast<uint8_t>(icm40607::Fs8g | r.code));
-        pushWrite(icm40607::PwrMgmt0,
-                  static_cast<uint8_t>(icm40607::TempDisable | (gyro ? icm40607::GyroLowNoise : 0) |
-                                       (accel ? icm40607::AccelLowNoise : 0)));
+        pushWrite(icm40607::PwrMgmt0, static_cast<uint8_t>(icm40607::TempDisable | (gyro ? icm40607::GyroLowNoise : 0) |
+                                                           (accel ? icm40607::AccelLowNoise : 0)));
         if (needWakeDelay)
             pushWaitUS(200);
         if (any)
@@ -1110,8 +1109,8 @@ void SwitchMotion::enqueueProgram(bool accel, bool gyro, unsigned rateIndex, uns
         pushWrite(icm42607::AccelConfig0, static_cast<uint8_t>(icm42607::Fs8g | r.code));
         pushWrite(icm42607::GyroConfig1, static_cast<uint8_t>(icm42607::GyroConfig1Upper | r.filter));
         pushWrite(icm42607::AccelConfig1, static_cast<uint8_t>(icm42607::AccelConfig1Upper | r.filter));
-        pushWrite(icm42607::PwrMgmt0, static_cast<uint8_t>((gyro ? icm42607::GyroLowNoise : 0) |
-                                                           (accel ? icm42607::AccelLowNoise : 0)));
+        pushWrite(icm42607::PwrMgmt0,
+                  static_cast<uint8_t>((gyro ? icm42607::GyroLowNoise : 0) | (accel ? icm42607::AccelLowNoise : 0)));
         if (needWakeDelay)
             pushWaitUS(200);
         enqueueRoute(any, fifoWatermark);
@@ -1959,8 +1958,8 @@ void SwitchMotion::handleFifoSpiDone(int status)
             finishAsyncIdle();
             return;
         }
-        fifoNewest = n >= watermark ? fifoNow + static_cast<uint64_t>(n - watermark) * periodAbs
-                                    : fifoReadTime - periodAbs / 2;
+        fifoNewest =
+            n >= watermark ? fifoNow + static_cast<uint64_t>(n - watermark) * periodAbs : fifoReadTime - periodAbs / 2;
         if (fifoNewest > fifoReadTime)
             fifoNewest = fifoReadTime;
         fifoTotal = n;
@@ -2003,8 +2002,8 @@ void SwitchMotion::handleFifoSpiDone(int status)
     }
     fifoDone += fifoChunk;
     if (!sawEmptyMarker && fifoDone < fifoTotal) {
-        fifoChunk = fifoTotal - fifoDone < icm42607::kFifoRecordsPerRead ? fifoTotal - fifoDone
-                                                                        : icm42607::kFifoRecordsPerRead;
+        fifoChunk =
+            fifoTotal - fifoDone < icm42607::kFifoRecordsPerRead ? fifoTotal - fifoDone : icm42607::kFifoRecordsPerRead;
         submitAsyncRead(icm42607::FifoData, fifoChunk * icm42607::kFifoRecord);
         return;
     }
@@ -2207,7 +2206,8 @@ bool SwitchMotion::start(IOService *provider)
                                    &SwitchMotion::featureReceived, &channels[s]);
     }
     channels[DeviceMotion] = {this, DeviceMotion};
-    motionHid = switch_hid_create(kSwitchHIDDeviceMotion, loop, &SwitchMotion::featureReceived, &channels[DeviceMotion]);
+    motionHid =
+        switch_hid_create(kSwitchHIDDeviceMotion, loop, &SwitchMotion::featureReceived, &channels[DeviceMotion]);
     if (kOrientationPolicy != OrientationPolicy::Off) {
         orientationHid = switch_hid_create(kSwitchHIDOrientation, loop);
         timedOrientation = switch_hid_supports_timestamps(orientationHid);

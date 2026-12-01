@@ -7,7 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#if !defined(SWITCH_MMIO_HOST_MODEL)
+#if defined(KERNEL) && !defined(SWITCH_MMIO_HOST_MODEL)
 #include <IOKit/IOLocks.h>
 #include <kern/thread_call.h>
 #endif
@@ -76,7 +76,7 @@ private:
     uint32_t mcFlushPolls = 0;
     bool mcFlushing = false;
     bool frameInterruptEnabled = false, emcRefusedLogged = false, memoryPending = false;
-#if !defined(SWITCH_MMIO_HOST_MODEL)
+#if defined(KERNEL) && !defined(SWITCH_MMIO_HOST_MODEL)
     IOLock *emcLock = nullptr;
     thread_call_t emcCall = nullptr;
     switch_display_memory_head emcDesired = {};

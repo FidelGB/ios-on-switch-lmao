@@ -111,8 +111,8 @@ void SwitchAudio::formatSysctl(char *buf, size_t len)
         auto *const c = static_cast<CodecSnapshot *>(out);
         // Never touch I2C while idle/gated so idle power tests observe a truly asleep subsystem.
         if (self->tegra && !self->codecOff && !self->codecAsleep && !self->codecProbing &&
-            !__atomic_load_n(&self->hardwareLost, __ATOMIC_ACQUIRE) && self->codecApeHeld &&
-            self->apeGate.powered() && !self->codec.busy() && SwitchRT5639::answering()) {
+            !__atomic_load_n(&self->hardwareLost, __ATOMIC_ACQUIRE) && self->codecApeHeld && self->apeGate.powered() &&
+            !self->codec.busy() && SwitchRT5639::answering()) {
             c->hpVol = SwitchRT5639::read(rt5639::HP_VOL);
             c->spkVol = SwitchRT5639::read(rt5639::SPK_VOL);
             c->addaClk1 = SwitchRT5639::read(rt5639::ADDA_CLK1);

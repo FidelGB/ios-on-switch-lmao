@@ -58,6 +58,12 @@ TEST(TegraSPISource, AsyncQueueNeverHoldsIOLockAcrossTransfers)
     EXPECT_FALSE(Block(spi, "int submitRequest(").has("IOLockLock("));
     EXPECT_FALSE(Block(spi, "extern \"C\" int tegra_spi_transfer(").has("IOLockLock("));
 
+    const CodeText launch = Block(spi, "void launchActiveBlock(");
+    EXPECT_TRUE(launch.before("switch_mmio_write32_publish(b.regs, COMMAND1, cmd | CMD1_PIO);",
+                              "IOSimpleLockUnlockEnableInterrupt(b.qLock, s);"));
+    EXPECT_TRUE(launch.before("thread_call_enter_delayed(b.timeoutCall, deadline);",
+                              "IOSimpleLockUnlockEnableInterrupt(b.qLock, s);"));
+
     const CodeText complete = Block(spi, "void completeCallEntry(");
     EXPECT_TRUE(complete.before("IOSimpleLockUnlockEnableInterrupt(b.qLock, s);", "cb(ctx, status);"));
 }

@@ -428,8 +428,8 @@ void giveBack()
     gArenaUsed = 0;
 }
 
-void cleanupBringUp(bool parked, uint32_t syncpt, bool teardownChannel, bool errorsStarted, bool jobsStarted,
-                    bool cancelStarted, bool gateStarted)
+void cleanupBringUp(bool parked, uint32_t syncpt, bool errorsStarted, bool jobsStarted, bool cancelStarted,
+                    bool gateStarted)
 {
     if (gateStarted)
         gGate.stop();
@@ -443,10 +443,6 @@ void cleanupBringUp(bool parked, uint32_t syncpt, bool teardownChannel, bool err
     }
     if (errorsStarted)
         gErrors.stop();
-    if (teardownChannel) {
-        tegra_host1x_channel_teardown(TEGRA_HOST1X_CHANNEL_VIC);
-        tegra_host1x_channel_restart(TEGRA_HOST1X_CHANNEL_VIC);
-    }
     if (syncpt) {
         tegra_host1x_syncpt_free(syncpt);
         gSyncpt = 0;
@@ -473,14 +469,14 @@ void bringUp(void *, wait_result_t)
     gMappingLock = IOLockAlloc();
     if (!gVic || !gMc || !gMappingLock || !switch_vic_mapping_start()) {
         IOLog("TegraVIC: V0 FAIL no mapping\n");
-        cleanupBringUp(false, 0, false, false, false, false, false);
+        cleanupBringUp(false, 0, false, false, false, false);
         return;
     }
     gLine[0] = 0;
     const uint64_t began = switch_now_us();
     if (!allocate()) {
         IOLog("TegraVIC: %s\n", gLine[0] ? gLine : "V0 FAIL no configuration slot in the arena");
-        cleanupBringUp(false, 0, false, false, false, false, false);
+        cleanupBringUp(false, 0, false, false, false, false);
         return;
     }
     IOLog("TegraVIC: V0 ok firmware %u bytes at %#llx (FCE %#x+%#x), arena %llu KiB at %#llx, %u page tables, in %llu "
@@ -491,7 +487,7 @@ void bringUp(void *, wait_result_t)
     if (!smmuSetUp() || !smmuAttach(gLine, sizeof(gLine)) || !powerUp(&wasOn, gLine, sizeof(gLine)) ||
         !bootFalcon(gLine, sizeof(gLine))) {
         IOLog("TegraVIC: %s\n", gLine[0] ? gLine : "V1 FAIL");
-        cleanupBringUp(true, 0, false, false, false, false, false);
+        cleanupBringUp(true, 0, false, false, false, false);
         return;
     }
     IOLog("TegraVIC: V1 ok ASID %u (directory %#llx), partition %u %s, %u kHz, falcon started (OS code %#x+%#x data "
@@ -501,7 +497,7 @@ void bringUp(void *, wait_result_t)
     uint32_t id = 0;
     if (tegra_host1x_syncpt_alloc(&id)) {
         IOLog("TegraVIC: V2 FAIL no syncpoint left\n");
-        cleanupBringUp(true, 0, false, false, false, false, false);
+        cleanupBringUp(true, 0, false, false, false, false);
         return;
     }
     const uint32_t from = tegra_host1x_syncpt_read(id);
@@ -509,12 +505,13 @@ void bringUp(void *, wait_result_t)
     const uint64_t start = switch_now_us();
     const int ret = answer(id, from, &stage);
     if (ret) {
+        const bool submitted = stage && strcmp(stage, "submit") != 0;
         char host[200], state[160];
         tegra_host1x_describe_channel(TEGRA_HOST1X_CHANNEL_VIC, host, sizeof(host));
         IOLog("TegraVIC: V2 FAIL %s %s syncpoint %u (%u->%u, %d); %s; %s\n", stage,
               ret == TEGRA_HOST1X_ELOST ? "incremented, but no interrupt came for" : "did not increment", id, from,
               tegra_host1x_syncpt_read(id), ret, falconState(state, sizeof(state)), host);
-        cleanupBringUp(true, id, true, false, false, false, false);
+        cleanupBringUp(true, submitted ? 0 : id, false, false, false, false);
         return;
     }
     char state[160];
@@ -525,7 +522,7 @@ void bringUp(void *, wait_result_t)
     gSyncpt = id;
     if (!gErrors.start("TegraVIC", kErrorIntid, gVic, falconFailed)) {
         IOLog("TegraVIC: V2 FAIL no falcon error interrupt (INTID %u)\n", kErrorIntid);
-        cleanupBringUp(true, id, false, false, false, false, false);
+        cleanupBringUp(true, id, false, false, false, false);
         return;
     }
     gErrors.on();
@@ -535,7 +532,7 @@ void bringUp(void *, wait_result_t)
         !(cancelStarted = switch_vic_cancel_start(id)) ||
         !(gateStarted = gGate.start({"TegraVIC", nullptr, gateOn, gateOff}))) {
         IOLog("TegraVIC: V2 FAIL no completion worker or idle timer\n");
-        cleanupBringUp(true, id, false, true, jobsStarted, cancelStarted, gateStarted);
+        cleanupBringUp(true, id, true, jobsStarted, cancelStarted, gateStarted);
         return;
     }
     __atomic_store_n(&gUp, true, __ATOMIC_RELEASE);
@@ -655,8 +652,7 @@ int gateOn(void *)
         IODelay(2);
         switch_car_clock_disable(kClock);
         IOLockUnlock(gPowerLock);
-        IOLog("TegraVIC: power-on FAIL %s; this job fails, the next one powers VIC on again\n",
-              line[0] ? line : "V1");
+        IOLog("TegraVIC: power-on FAIL %s; this job fails, the next one powers VIC on again\n", line[0] ? line : "V1");
     }
     switch_vic_jobs_resume(answered, tegra_host1x_syncpt_read(gSyncpt));
     return answered ? 0 : -19;

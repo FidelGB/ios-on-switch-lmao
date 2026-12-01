@@ -121,18 +121,11 @@ IOPMDriverAssertionID switch_suspend_hold(IOService *owner, const char *why)
     return id;
 }
 
-volatile uint8_t *mapMmio(vm_offset_t pa, vm_size_t size, IOMemoryMap **outMap)
+volatile uint8_t *mapMmio(volatile uint8_t **cache, uint64_t pa, size_t size)
 {
-    *outMap = nullptr;
-    IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(pa, size, kIODirectionInOut);
-    if (!desc)
-        return nullptr;
-    IOMemoryMap *map = desc->map(kIOMapAnywhere | kIOMapInhibitCache);
-    desc->release();
-    if (!map)
-        return nullptr;
-    *outMap = map;
-    return reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+    if (!*cache)
+        *cache = switch_mmio_map(pa, size);
+    return *cache;
 }
 
 SwitchSuspend *volatile gSuspend;
@@ -170,10 +163,11 @@ bool SwitchSuspend::start(IOService *provider)
 {
     if (!IOService::start(provider))
         return false;
-    pmc = mapMmio(kPmcPagePA, 0x1000, &pmcMap);
-    apb = mapMmio(kApbMiscPA, 0x4000, &apbMap);
-    car = mapMmio(kCarPA, 0x1000, &carMap);
-    tmr = mapMmio(kTmrPA, 0x1000, &tmrMap);
+    static volatile uint8_t *gPmc, *gApb, *gCar, *gTmr;
+    pmc = mapMmio(&gPmc, kPmcPagePA, 0x1000);
+    apb = mapMmio(&gApb, kApbMiscPA, 0x4000);
+    car = mapMmio(&gCar, kCarPA, 0x1000);
+    tmr = mapMmio(&gTmr, kTmrPA, 0x1000);
     setName("SwitchSuspend");
     rtcUsable = (pmc != nullptr) && (car != nullptr) && rtcClockOn(true);
     char why[224] = "";
@@ -302,10 +296,6 @@ void SwitchSuspend::free()
         wakeHoldLock = nullptr;
     }
     pmc = apb = car = tmr = nullptr;
-    OSSafeReleaseNULL(pmcMap);
-    OSSafeReleaseNULL(apbMap);
-    OSSafeReleaseNULL(carMap);
-    OSSafeReleaseNULL(tmrMap);
     IOService::free();
 }
 

@@ -295,7 +295,8 @@ Pending *takePending()
     p = static_cast<Pending *>(IOMallocZero(sizeof(Pending)));
     if (!p)
         return nullptr;
-    p->call = thread_call_allocate_with_options(finishRequest, p, THREAD_CALL_PRIORITY_KERNEL, 0);
+    p->call =
+        thread_call_allocate_with_options(finishRequest, p, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
     if (!p->call) {
         IOFree(p, sizeof(Pending));
         return nullptr;

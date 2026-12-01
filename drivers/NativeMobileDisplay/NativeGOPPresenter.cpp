@@ -707,8 +707,7 @@ NativeGOPPresenter *NativeGOPClient::retainController()
     if (isInactive() || !clientLock)
         return nullptr;
     IOLockLock(clientLock);
-    NativeGOPPresenter *c =
-        (!isInactive() && opened && controller && !controller->isInactive()) ? controller : nullptr;
+    NativeGOPPresenter *c = (!isInactive() && opened && controller && !controller->isInactive()) ? controller : nullptr;
     if (c)
         c->retain();
     IOLockUnlock(clientLock);

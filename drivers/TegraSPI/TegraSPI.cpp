@@ -327,19 +327,14 @@ void launchActiveBlock(Bus &b)
     b.activePacked = packed;
     b.phase = kPhaseWire;
     __atomic_store_n(&b.state, kActive, __ATOMIC_RELEASE);
-    IOSimpleLockUnlockEnableInterrupt(b.qLock, s);
-
     switch_mmio_write32(b.regs, COMMAND1, cmd);
     const auto *const tx = static_cast<const uint8_t *>(req->tx);
     for (size_t i = 0; i < tegra_spi_words(req->len, packed); ++i)
         switch_mmio_write32(b.regs, TX_FIFO, tegra_spi_tx_word(tx, req->len, packed, i));
     switch_mmio_write32(b.regs, DMA_BLK, static_cast<uint32_t>(req->len) - 1);
     switch_mmio_write32_publish(b.regs, COMMAND1, cmd | CMD1_PIO);
-
-    const IOInterruptState s2 = IOSimpleLockLockDisableInterrupt(b.qLock);
-    if (b.phase == kPhaseWire && b.wireGen == myGen)
-        (void)thread_call_enter_delayed(b.timeoutCall, deadline);
-    IOSimpleLockUnlockEnableInterrupt(b.qLock, s2);
+    (void)thread_call_enter_delayed(b.timeoutCall, deadline);
+    IOSimpleLockUnlockEnableInterrupt(b.qLock, s);
 }
 
 bool startActiveBlock(Bus &b)

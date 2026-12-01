@@ -492,9 +492,9 @@ bool beginDirect(Job *job, const SwitchNVJPGBacking &target, uint32_t extent)
     }
     if (job->backing) {
         const uint64_t leaseBytes = static_cast<uint64_t>(target.count) * SWITCH_HW_PAGE_SIZE;
-        if (switch_gpu_backing_cpu_acquire_owned(
-                job->backing, 0, leaseBytes, SWITCH_GPU_BACKING_WRITE | SWITCH_GPU_BACKING_CPU_NO_CACHE,
-                &job->directLease)) {
+        if (switch_gpu_backing_cpu_acquire_owned(job->backing, 0, leaseBytes,
+                                                 SWITCH_GPU_BACKING_WRITE | SWITCH_GPU_BACKING_CPU_NO_CACHE,
+                                                 &job->directLease)) {
             refused("destination backing busy", p.target.format);
             job->status = kIOReturnUnsupported;
             return false;

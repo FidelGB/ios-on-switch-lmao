@@ -239,8 +239,8 @@ bool displayRunning()
 {
     if (!gInitDone) {
         timer_call_setup(&gStepTimer, stepTimerFired, nullptr);
-        gSeqCall = thread_call_allocate_with_options(seqWorker, nullptr, THREAD_CALL_PRIORITY_HIGH,
-                                                     THREAD_CALL_OPTIONS_ONCE);
+        gSeqCall =
+            thread_call_allocate_with_options(seqWorker, nullptr, THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
         gWatchdogCall = thread_call_allocate_with_options(watchdogWorker, nullptr, THREAD_CALL_PRIORITY_HIGH,
                                                           THREAD_CALL_OPTIONS_ONCE);
         gInitDone = true;
@@ -545,7 +545,7 @@ void watchdogWorker(thread_call_param_t, thread_call_param_t)
     void *ctx = nullptr;
     bool releaseHold = false;
     bool logTimeout = false;
-    const char *what = "";
+    const char *what = nullptr;
     Step stuckStep = kIdle;
 
     IOLockLock(seqLock);
@@ -636,8 +636,8 @@ void prepareBrightnessLocked(unsigned level)
 {
     unsigned n = 0;
     if (!gControlSent)
-        gSeq.steps[n++] = makeShortParamStep(kControlDisplay, kBrightnessControl | kDimmingControl, 0,
-                                             "brightness control", true);
+        gSeq.steps[n++] =
+            makeShortParamStep(kControlDisplay, kBrightnessControl | kDimmingControl, 0, "brightness control", true);
     gSeq.steps[n++] = makeBrightnessStep(level, 0);
     gSeq.stepCount = n;
     gSeq.panicOnLoss = true;
@@ -789,8 +789,8 @@ extern "C" int tegra_panel_power_on(int level)
             target = TEGRA_PANEL_BRIGHTNESS_MAX;
         gSeq.steps[0] = {{0, 0}, 0, 0, "scanout restart", false, false};
         gSeq.steps[1] = makeShortStep(kExitSleep, 180, "sleep out");
-        gSeq.steps[2] = makeShortParamStep(kControlDisplay, kBrightnessControl | kDimmingControl, 0,
-                                           "brightness control", true);
+        gSeq.steps[2] =
+            makeShortParamStep(kControlDisplay, kBrightnessControl | kDimmingControl, 0, "brightness control", true);
         gSeq.steps[3] = makeShortStep(kDisplayOn, 20, "display on");
         gSeq.steps[4] = makeBrightnessStep(target, 0);
         gSeq.stepCount = 5;
@@ -814,9 +814,8 @@ extern "C" int tegra_panel_boot_brightness(void)
 
 extern "C" int tegra_panel_brightness(void)
 {
-    return __atomic_load_n(&gHaveLevel, __ATOMIC_ACQUIRE)
-               ? static_cast<int>(__atomic_load_n(&gLevel, __ATOMIC_RELAXED))
-               : -1;
+    return __atomic_load_n(&gHaveLevel, __ATOMIC_ACQUIRE) ? static_cast<int>(__atomic_load_n(&gLevel, __ATOMIC_RELAXED))
+                                                          : -1;
 }
 
 extern "C" bool tegra_panel_holds_frame_end(void)

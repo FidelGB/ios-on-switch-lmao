@@ -30,7 +30,7 @@
 #include "../../kits/SwitchDMA/SwitchDcache.h"
 #include "../../kits/SwitchIdle/switch_idle.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
-#if defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
 #define SWITCH_HOST1X_STATS 1
 #include <os/log.h>
 #include "SwitchHost1xGatherStats.h"
@@ -340,8 +340,8 @@ bool allocChannelMemory(Channel &c)
 {
     if (!c.lock && !(c.lock = IOLockAlloc()))
         return false;
-    if ((!c.pushMemory.va && !switch_dma_alloc(&c.pushMemory, SwitchHost1xPush::kBytes + 4, kSwitchDMABelow4G,
-                                               kIOMapWriteCombineCache)) ||
+    if ((!c.pushMemory.va &&
+         !switch_dma_alloc(&c.pushMemory, SwitchHost1xPush::kBytes + 4, kSwitchDMABelow4G, kIOMapWriteCombineCache)) ||
         (!c.arenaMemory.va && !switch_dma_alloc(&c.arenaMemory, SWITCH_HOST1X_ARENA_WORDS * 4))) {
         freeChannelMemory(c);
         return false;

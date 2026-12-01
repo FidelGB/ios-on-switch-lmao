@@ -1077,8 +1077,8 @@ static void framePipelineCheck(CFDictionaryRef spec, CMVideoCodecType codec)
     const int waitsBefore = gWaits;
     PipelineOut out = {0};
     VTCompressionSessionRef session = NULL;
-    OSStatus status = VTCompressionSessionCreate(NULL, 320, 240, codec, spec, NULL, NULL, framePipelineOutput, &out,
-                                                 &session);
+    OSStatus status =
+        VTCompressionSessionCreate(NULL, 320, 240, codec, spec, NULL, NULL, framePipelineOutput, &out, &session);
     EXPECT(!status && session, "frame pipeline (%s): create session (%d)", hevc ? "HEVC" : "H.264", (int)status);
     if (status || !session) {
         gHevcFrameCheck = false;

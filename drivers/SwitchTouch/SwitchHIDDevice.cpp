@@ -509,10 +509,9 @@ class SwitchHIDDevice : public IOHIDDevice {
         if (!found)
             return nullptr;
         OSDictionary *matching = IOService::registryEntryIDMatching(found->getRegistryEntryID());
-        IONotifier *watch =
-            matching ? IOService::addMatchingNotification(gIOTerminatedNotification, matching,
-                                                          &SwitchHIDDevice::eventDriverTerminated, this)
-                     : nullptr;
+        IONotifier *watch = matching ? IOService::addMatchingNotification(gIOTerminatedNotification, matching,
+                                                                          &SwitchHIDDevice::eventDriverTerminated, this)
+                                     : nullptr;
         OSSafeReleaseNULL(matching);
 
         IOLockLock(driverLock);

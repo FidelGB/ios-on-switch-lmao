@@ -117,8 +117,7 @@ TEST(SwitchXudcSource, BlockedInterruptsOnInOnly)
         EXPECT_LT(doorbell, drain);
         EXPECT_THAT(body, HasSubstr("waiting = a == Admit::Wait;"));
     }
-    for (const char *function :
-         {"void SwitchXUDC::completeCancelSlice(", "void SwitchXUDC::completeIsocCancelSlice("})
+    for (const char *function : {"void SwitchXUDC::completeCancelSlice(", "void SwitchXUDC::completeIsocCancelSlice("})
         EXPECT_THAT(switch_ios::test::Body(driver, function), HasSubstr("drainSoon();")) << function;
     EXPECT_THAT(switch_ios::test::Body(driver, "void SwitchXUDC::startSetHalt("), HasSubstr("drainSoon();"));
     const std::string soon = switch_ios::test::Body(driver, "void SwitchXUDC::drainSoon(");
@@ -553,9 +552,8 @@ TEST(SwitchXudcSource, EnsureRingBeforePauseAndFreeReleasesAllResources)
     const std::string activate = switch_ios::test::Body(ep, "IOReturn SwitchXUDC::activateEndpoint(");
     EXPECT_LT(activate.find("hw.ensureRing(dci)"), activate.find("hw.startEnableEndpoint("));
     const std::string freeBody = switch_ios::test::Body(SourceText("../SwitchXUDC.cpp"), "void SwitchXUDC::free(");
-    for (const char *needle :
-         {"IODelete(ep.iso, IsocTds, 1);", "serialBuf[0].release();", "serialBuf[1].release();", "hw.release();",
-          "smmu.destroy();"})
+    for (const char *needle : {"IODelete(ep.iso, IsocTds, 1);", "serialBuf[0].release();", "serialBuf[1].release();",
+                               "hw.release();", "smmu.destroy();"})
         EXPECT_THAT(freeBody, HasSubstr(needle));
     const std::string smmu = switch_ios::test::Body(SourceText("../SwitchXUDCSmmu.cpp"), "void SwitchXUDC::smmuBegin(");
     EXPECT_THAT(smmu, HasSubstr("smmu.destroy();"));

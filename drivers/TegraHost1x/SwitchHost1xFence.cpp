@@ -495,6 +495,7 @@ extern "C" void switch_host1x_fence_watch(switch_host1x_fence *fence, uint32_t b
 }
 
 #define SWITCH_HOST1X_FENCE_REMOVE_DEFINED 1
+
 extern "C" bool switch_host1x_fence_remove(switch_host1x_fence *fence)
 {
     if (!gLock || !fence)

@@ -254,8 +254,7 @@ bool vicCopyWork()
     if (!__atomic_exchange_n(&vicCopyQueued, false, __ATOMIC_ACQ_REL))
         return false;
     auto &job = *vicJob;
-    int error = (__atomic_load_n(&copyStopping, __ATOMIC_ACQUIRE) ||
-                 __atomic_load_n(&copySuspending, __ATOMIC_ACQUIRE))
+    int error = (__atomic_load_n(&copyStopping, __ATOMIC_ACQUIRE) || __atomic_load_n(&copySuspending, __ATOMIC_ACQUIRE))
                     ? kIOReturnAborted
                     : switch_native_scanout_pitch_wait(job.surface, &job.source);
     if (!error && !vicSourceIsDescriptor(job)) {

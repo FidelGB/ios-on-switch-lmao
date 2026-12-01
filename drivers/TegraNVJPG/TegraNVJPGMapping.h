@@ -28,8 +28,9 @@ SwitchNVJPGBacking switch_nvjpg_backing(switch_gpu_backing *backing);
 SwitchNVJPGMapping *switch_nvjpg_mapping(const SwitchNVJPGBacking &target, uint32_t extent, uint64_t writeEnd,
                                          const char **why, int pid = 0);
 
-constexpr uint64_t kSwitchNVJPGScanBudget = 64ULL << 20;    // wired/IOVA cap across cached scan buffers (< 256 MiB window)
-constexpr uint64_t kSwitchNVJPGScanIdleKeep = 4ULL << 20;   // idle retention cap after engine power-off
+constexpr uint64_t kSwitchNVJPGScanBudget = 64ULL
+                                            << 20;  // wired/IOVA cap across cached scan buffers (< 256 MiB window)
+constexpr uint64_t kSwitchNVJPGScanIdleKeep = 4ULL << 20;  // idle retention cap after engine power-off
 
 // A queue slot's scan buffer: mapped read-only in the input window with the sink page after it, evicted LRU when total
 // cached scan bytes exceed budget or on idle power-off.

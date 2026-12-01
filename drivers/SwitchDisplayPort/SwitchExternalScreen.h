@@ -192,7 +192,7 @@ private:
 #if DEVELOPMENT || DEBUG
     uint32_t diagValidateRejects = 0;
     uint32_t diagScanoutFailures = 0;
-#if defined(SWITCH_STATS_DISPLAY) && SWITCH_STATS_DISPLAY
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_DISPLAY) && SWITCH_STATS_DISPLAY
     uint32_t diagShapeLogs = 0;
     uint64_t diagShape = 0;
     void noteShape(uint32_t updated, const native_planes::Layer layers[], const bool present[],

@@ -644,8 +644,8 @@ int publish(const TegraNVDECSubmit &submit, Submission &work, const SwitchNVDECC
             const uint32_t initialSemantic = !batch.value || switch_gpu_event_waits_settled_status(batch.value) == 1
                                                  ? SwitchNVDECQueue::kSlotSettledOk
                                                  : SwitchNVDECQueue::kSlotPending;
-            const uint64_t seq =
-                gQueue.stage(began, dependencies.takeBridge(), batch.value, outcome.take(), completion, initialSemantic);
+            const uint64_t seq = gQueue.stage(began, dependencies.takeBridge(), batch.value, outcome.take(), completion,
+                                              initialSemantic);
             __atomic_store_n(&gQueue.jobs[queued].semantics, batch.value, __ATOMIC_RELEASE);
             if (batch.value)
                 switch_gpu_event_waits_retain(batch.value);

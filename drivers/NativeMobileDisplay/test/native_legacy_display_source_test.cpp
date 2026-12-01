@@ -599,7 +599,8 @@ TEST(AuditRemediationSource, TeardownFreesProbeTablesRelbufLoopSharedVtablesAndS
     EXPECT_TRUE(method("void free() override").has("stopRelbufLoop();"));
     EXPECT_TRUE(method("void stopCopyLoop()").before("copySource->disable();", "copyLoop->removeEventSource("));
     EXPECT_TRUE(method("void stopGpuCopy()").before("done->disable();", "loop->removeEventSource(done);"));
-    EXPECT_TRUE(method("void stopGpuCopy()").before("deadline->cancelTimeout();", "loop->removeEventSource(deadline);"));
+    EXPECT_TRUE(
+        method("void stopGpuCopy()").before("deadline->cancelTimeout();", "loop->removeEventSource(deadline);"));
     EXPECT_TRUE(
         method("void stopRotation()").before("flipTimer->cancelTimeout();", "loop->removeEventSource(flipTimer);"));
     EXPECT_TRUE(

@@ -74,6 +74,8 @@ TEST(TegraI2CSource, FilterOnlyIsrWithoutIrqLockOrDmaDoneSource)
     EXPECT_TRUE(
         packet.before("__atomic_store_n(&b.state, kStateActive | kStateNeedPacket", "w32(b.regs, TX_FIFO, PKT0_I2C);"));
     EXPECT_TRUE(packet.before("w32(b.regs, TX_FIFO, PKT0_I2C);", "w32(b.regs, INT_MASK, mask);"));
+    EXPECT_TRUE(packet.before("w32(b.regs, INT_MASK, mask);", "unlockBus(b, s);"));
+    EXPECT_TRUE(packet.before("enterThreadCallDelayed(b.timeoutCall, deadline);", "unlockBus(b, s);"));
     EXPECT_FALSE(packet.has("disableIrq("));
     EXPECT_FALSE(packet.has("enableIrq("));
 
@@ -81,6 +83,8 @@ TEST(TegraI2CSource, FilterOnlyIsrWithoutIrqLockOrDmaDoneSource)
     EXPECT_TRUE(
         chain.before("__atomic_store_n(&b.dmaArmedGen, dmaGen, __ATOMIC_RELEASE);", "tegra_apbdma_start_rx_words("));
     EXPECT_TRUE(chain.before("w32(b.regs, TX_FIFO, PKT0_I2C);", "w32(b.regs, INT_MASK, mask);"));
+    EXPECT_TRUE(chain.before("w32(b.regs, INT_MASK, mask);", "unlockBus(b, s);"));
+    EXPECT_TRUE(chain.before("enterThreadCallDelayed(b.timeoutCall, deadline);", "unlockBus(b, s);"));
 
     const CodeText dmaCopy = Block(source, "void finishDmaCopy(");
     EXPECT_EQ(dmaCopy.count("dmaInvalidate("), 1u);

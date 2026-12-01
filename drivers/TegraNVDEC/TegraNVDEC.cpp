@@ -385,11 +385,7 @@ void bringUpStages()
             park();
             IOLockUnlock(power);
         }
-        if (channelDirty) {
-            tegra_host1x_channel_teardown(TEGRA_HOST1X_CHANNEL_DEFAULT);
-            tegra_host1x_channel_restart(TEGRA_HOST1X_CHANNEL_DEFAULT);
-        }
-        if (haveSyncpt) {
+        if (haveSyncpt && !channelDirty) {
             tegra_host1x_syncpt_free(id);
             gSyncpt = 0;
         }

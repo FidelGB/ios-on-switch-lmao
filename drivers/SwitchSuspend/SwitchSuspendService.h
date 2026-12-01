@@ -32,9 +32,8 @@ constexpr uint32_t kPadFirst = 0x8d4, kPadWords = 0x2a8 / 4, kMuxFirst = 0x3000,
 // NOLINTNEXTLINE(misc-use-internal-linkage): OSDefineMetaClassAndStructors needs the class's external linkage
 class SwitchSuspend : public IOService {
     // NOLINTNEXTLINE(misc-explicit-constructor): IOKit's structors macro declares the metaclass constructor
-    OSDeclareDefaultStructors(SwitchSuspend) IOMemoryMap *pmcMap = nullptr, *apbMap = nullptr, *carMap = nullptr,
-                                                         *tmrMap = nullptr;
-    volatile uint8_t *pmc = nullptr, *apb = nullptr, *car = nullptr, *tmr = nullptr;
+    OSDeclareDefaultStructors(SwitchSuspend) volatile uint8_t *pmc = nullptr, *apb = nullptr, *car = nullptr,
+                                                              *tmr = nullptr;
     uint32_t usecConfig = 0, usecAfter = 0;  // TIMERUS_USEC_CFG at quiesce and as SC7 exit left it
     uint32_t pad[switchsuspend::kPadWords] = {}, mux[switchsuspend::kMuxWords] = {};
     uint32_t wakeStatus = 0, wake2Status = 0;

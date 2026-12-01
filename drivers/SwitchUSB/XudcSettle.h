@@ -66,8 +66,7 @@ struct DciSettle {
 };
 
 template <typename Read, typename NowNs>
-bool trySettleFast(uint32_t mask, uint32_t value, uint32_t fastUs, Read read, NowNs nowNs,
-                   uint32_t *seenOut = nullptr)
+bool trySettleFast(uint32_t mask, uint32_t value, uint32_t fastUs, Read read, NowNs nowNs, uint32_t *seenOut = nullptr)
 {
     uint32_t seen = read() & mask;
     if (seen == value) {
@@ -98,8 +97,7 @@ bool trySettleFast(uint32_t mask, uint32_t value, uint32_t fastUs, Read read, No
 }
 
 template <typename Read, typename NowNs>
-SettleStatus pollSettleWait(SettleWait &wait, bool allowFastPoll, Read read, NowNs nowNs,
-                            uint32_t *seenOut = nullptr)
+SettleStatus pollSettleWait(SettleWait &wait, bool allowFastPoll, Read read, NowNs nowNs, uint32_t *seenOut = nullptr)
 {
     if (!wait.active)
         return SettleStatus::Done;

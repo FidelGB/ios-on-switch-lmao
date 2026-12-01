@@ -816,7 +816,8 @@ SettleStatus Hardware::advanceSettle(DciSettle &state, bool allowFastPoll)
                         startChangeState(state.wait, EP_PAUSE, toUnpause, 0);
                 }
                 break;
-            } {
+            }
+            {
                 const bool failed = state.failed;
                 state.op = SettleOp::None;
                 return failed ? SettleStatus::TimedOut : SettleStatus::Done;
@@ -831,7 +832,8 @@ SettleStatus Hardware::advanceSettle(DciSettle &state, bool allowFastPoll)
                 state.step = 2u;
                 startToggleBit(state.wait, EP_HALT, dci, false);
                 break;
-            } {
+            }
+            {
                 const bool failed = state.failed;
                 state.op = SettleOp::None;
                 return failed ? SettleStatus::TimedOut : SettleStatus::Done;

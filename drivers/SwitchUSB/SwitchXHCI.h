@@ -43,12 +43,12 @@ class SwitchXHCI : public AppleUSBXHCI {
     IOCommandGate *commandGate;          // on tegraLoop: a command's sender sleeps on it until mailboxAction answers
     IOTimerEventSource *mboxReplyTimer;  // on tegraLoop: one-shot LFPS settle reply continuation
     bool mailboxAdded, commandGateAdded, mboxReplyTimerAdded, pmRegistered;
-    bool commandBusy;                    // tegraLoop's gate: serializes concurrent sendCommand() callers
+    bool commandBusy;  // tegraLoop's gate: serializes concurrent sendCommand() callers
     volatile bool stopping;
-    xusb_mbox_wait commandWait;          // tegraLoop's gate
-    xusb_mbox_deferred deferredReply;    // tegraLoop's gate
-    xusb_hold hold;                      // protected by regLock
-    uint32_t unclaimed;                  // primary interrupt context only
+    xusb_mbox_wait commandWait;        // tegraLoop's gate
+    xusb_mbox_deferred deferredReply;  // tegraLoop's gate
+    xusb_hold hold;                    // protected by regLock
+    uint32_t unclaimed;                // primary interrupt context only
     volatile bool mailboxStorm;
 #if DEVELOPMENT || DEBUG
     unsigned long powerStateFrom;  // PM's work loop: the state powerStateWillChangeTo saw, for the change's log line

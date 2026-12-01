@@ -423,10 +423,6 @@ void bringUp(void *, wait_result_t)
             gGate.stop();
         if (haveErrors)
             gErrors.stop();
-        if (submittedProof) {
-            tegra_host1x_channel_teardown(TEGRA_HOST1X_CHANNEL_NVJPG);
-            tegra_host1x_channel_restart(TEGRA_HOST1X_CHANNEL_NVJPG);
-        }
         if (touched) {
             smmuDetach();
             if (power) {
@@ -439,7 +435,7 @@ void bringUp(void *, wait_result_t)
         } else if (gAttached) {
             smmuDetach();
         }
-        if (haveSyncpt)
+        if (haveSyncpt && !submittedProof)
             tegra_host1x_syncpt_free(id);
         giveBack();
         if (gFlightLock) {

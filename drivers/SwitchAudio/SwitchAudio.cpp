@@ -203,9 +203,9 @@ void SwitchAudio::systemSleep(bool entering)
         const bool lost = __atomic_load_n(&hardwareLost, __ATOMIC_ACQUIRE);
         const bool apeReady = !lost && resumeHold.acquire();
         if (!lost && !apeReady) {
-            IOLog(
-                "SwitchAudio: APE partition did not power on after sleep (PMC PWRGATE_STATUS %#x CLAMP %#x); audio off\n",
-                switch_pmc_read(PWRGATE_STATUS), switch_pmc_read(CLAMP_STATUS));
+            IOLog("SwitchAudio: APE partition did not power on after sleep (PMC PWRGATE_STATUS %#x CLAMP %#x); audio "
+                  "off\n",
+                  switch_pmc_read(PWRGATE_STATUS), switch_pmc_read(CLAMP_STATUS));
         }
         SleepArgs args = {false, apeReady, false, false};
         gate->runAction(&SwitchAudio::sleepGated, &args);
@@ -339,13 +339,11 @@ void SwitchAudio::teardown()
 #if SWITCH_STATS_IO
     IOTimerEventSource *const codecTimers[] = {jackTimer,   idleTimer,  codecTimer, headsetTimer,
                                                unmuteTimer, pauseTimer, statsTimer};
-    IOEventSource *const codecSources[] = {jackSource,   pv6Source,    codecEvent, codecI2cEvent, jackTimer,
-                                           idleTimer,    codecTimer,   headsetTimer, unmuteTimer, pauseTimer,
-                                           statsTimer,   codecGate};
-#else
-    IOTimerEventSource *const codecTimers[] = {jackTimer,   idleTimer,  codecTimer,
-                                               headsetTimer, unmuteTimer, pauseTimer};
     IOEventSource *const codecSources[] = {jackSource, pv6Source,    codecEvent,  codecI2cEvent, jackTimer,  idleTimer,
+                                           codecTimer, headsetTimer, unmuteTimer, pauseTimer,    statsTimer, codecGate};
+#else
+    IOTimerEventSource *const codecTimers[] = {jackTimer, idleTimer, codecTimer, headsetTimer, unmuteTimer, pauseTimer};
+    IOEventSource *const codecSources[] = {jackSource, pv6Source,    codecEvent,  codecI2cEvent, jackTimer, idleTimer,
                                            codecTimer, headsetTimer, unmuteTimer, pauseTimer,    codecGate};
 #endif
     cancelTimers(codecTimers, sizeof(codecTimers) / sizeof(codecTimers[0]));
@@ -461,7 +459,7 @@ OSDefineMetaClassAndStructors(SwitchAudio, IOService)
     // NOLINTNEXTLINE(misc-explicit-constructor): IOKit's structors macro declares the metaclass constructor
     OSDeclareDefaultStructors(SwitchAudioUserClient)
 
-    enum : uint32_t {
+        enum : uint32_t {
         kClientOut = 1u << 0,
         kClientIn = 1u << 1,
         kClientDisplay = 1u << 2,
@@ -690,8 +688,8 @@ public:
 
 OSDefineMetaClassAndStructors(SwitchAudioUserClient, IOUserClient)
 
-bool SwitchAudio::waitMmioActive(const volatile uint8_t *base, uint32_t offset, uint32_t mask, uint32_t value,
-                                 uint32_t timeoutUs)
+    bool SwitchAudio::waitMmioActive(const volatile uint8_t *base, uint32_t offset, uint32_t mask, uint32_t value,
+                                     uint32_t timeoutUs)
 {
     constexpr uint32_t kFastUs = 200u;
     const uint32_t fastUs = timeoutUs < kFastUs ? timeoutUs : kFastUs;

@@ -451,18 +451,11 @@ SwitchRTC *volatile gRTC;
 uint8_t gSavedOnOffCnfg1, gSavedOnOffCnfg2;
 bool gPmicSuspended;
 
-volatile uint8_t *mapTempMmio(vm_offset_t pa, vm_size_t size, IOMemoryMap **outMap)
+volatile uint8_t *mapCachedMmio(volatile uint8_t **cache, uint64_t pa, size_t size)
 {
-    *outMap = nullptr;
-    IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(pa, size, kIODirectionInOut);
-    if (!desc)
-        return nullptr;
-    IOMemoryMap *map = desc->map(kIOMapAnywhere | kIOMapInhibitCache);
-    desc->release();
-    if (!map)
-        return nullptr;
-    *outMap = map;
-    return reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+    if (!*cache)
+        *cache = switch_mmio_map(pa, size);
+    return *cache;
 }
 }  // namespace
 
@@ -599,9 +592,8 @@ void SwitchRTC::registerWakeSettings()
         if (!settings[i])
             ok = false;
     }
-    if (!ok ||
-        root->registerPMSettingController(settings, &SwitchRTC::wakeSetting, this, 0, &pmSettingHandle) !=
-            kIOReturnSuccess) {
+    if (!ok || root->registerPMSettingController(settings, &SwitchRTC::wakeSetting, this, 0, &pmSettingHandle) !=
+                   kIOReturnSuccess) {
         IOLog("SwitchRTC: cannot register for scheduled wakes; the console only wakes on the power key\n");
     }
     for (size_t i = 0; i < kCount; ++i)
@@ -794,8 +786,8 @@ namespace {
 void reportClocks(const char *when)
 {
     using namespace switchclk;
-    IOMemoryMap *carMap = nullptr;
-    volatile uint8_t *car = mapTempMmio(kCarPA, 0x1000, &carMap);
+    static volatile uint8_t *gCar;
+    volatile uint8_t *car = mapCachedMmio(&gCar, kCarPA, 0x1000);
     if (!car) {
         IOLog("SwitchClocks %s: CAR not mapped\n", when);
         return;
@@ -803,7 +795,6 @@ void reportClocks(const char *when)
     const Cpu cpu = readCpu(car);
     const Emc emc = readEmc(car);
     const unsigned ref = refKHz(car);
-    OSSafeReleaseNULL(carMap);
     char cpuRate[16];
     char pllRate[16];
     char emcRate[16];
@@ -1018,14 +1009,11 @@ extern "C" int switch_pmic_start(void)
             uint32_t table[SWITCH_EMC_MAX_RATES * 2] = {};
             const int rows = tegra_bpmp_emc_rates(table, sizeof(table) / sizeof(table[0]));
             if (rows > 0) {
-                IOMemoryMap *chipMap = nullptr;
-                IOMemoryMap *emcMap = nullptr;
-                volatile uint8_t *chipProfile = mapTempMmio(0x70000800, 0x100, &chipMap);
-                volatile uint8_t *emcProfile = mapTempMmio(0x7001b000, 0x1000, &emcMap);
+                static volatile uint8_t *gChipProfile, *gEmcProfile;
+                volatile uint8_t *chipProfile = mapCachedMmio(&gChipProfile, 0x70000800, 0x100);
+                volatile uint8_t *emcProfile = mapCachedMmio(&gEmcProfile, 0x7001b000, 0x1000);
                 const uint32_t hidrev = chipProfile ? switch_mmio_read32(chipProfile, 4) : 0;
                 const uint32_t fbio = emcProfile ? switch_mmio_read32(emcProfile, 0x104) : 0;
-                OSSafeReleaseNULL(chipMap);
-                OSSafeReleaseNULL(emcMap);
                 uint8_t sd0 = 0;
                 const uint32_t coreMv =
                     !err && !readByte(kPmic, 0x16, &sd0) ? 600u + static_cast<uint32_t>(sd0 & 0x7fu) * 25u / 2u : 0u;

@@ -56,6 +56,8 @@ void endRetireScanoutStorage()
 void retireScanoutStorage()
 {
     beginRetireScanoutStorage();
-    waitRetireScanoutStorage([this] { return scanoutStorageRetired(); });
+    waitRetireScanoutStorage([this] {
+        return scanoutStorageRetired();
+    });
     endRetireScanoutStorage();
 }

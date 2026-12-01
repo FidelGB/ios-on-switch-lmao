@@ -1682,12 +1682,14 @@ TEST_F(SwitchVICJobsTest, CompletionOffloadsToDoneWorkerWithoutTakingQueueLockOn
 {
     gDoneLock = IOSimpleLockAlloc();
     gDoneDrainLock = IOLockAlloc();
-    gDoneWorker =
-        thread_call_allocate_with_options(doneWorkerRun, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+    gDoneWorker = thread_call_allocate_with_options(doneWorkerRun, nullptr, THREAD_CALL_PRIORITY_KERNEL,
+                                                    THREAD_CALL_OPTIONS_ONCE);
     ASSERT_NE(gDoneWorker, nullptr);
 
     int heardStatus = 1;
-    const auto heard = [](void *ctx, int status) { *static_cast<int *>(ctx) = status; };
+    const auto heard = [](void *ctx, int status) {
+        *static_cast<int *>(ctx) = status;
+    };
     ASSERT_EQ(submit(1, nullptr, heard, &heardStatus), 0);
 
     // Pre-locking gLock proves interrupt(0) -> Retirement::ended does not touch gLock on Host1x's work loop.

@@ -1085,14 +1085,6 @@ int startPacket(Bus &b, uint8_t addr, const uint8_t *out, uint8_t *in, size_t le
     return TEGRA_I2C_OK;
 }
 
-void armWireTimeout(Bus &b, uint32_t myGen, uint64_t deadline)
-{
-    const LockState s = lockBus(b);
-    if (b.phase == kPhaseWire && b.wireGen == myGen)
-        enterThreadCallDelayed(b.timeoutCall, deadline);
-    unlockBus(b, s);
-}
-
 void launchPacket(Bus &b, const tegra_i2c_request &req, bool twoPhase)
 {
     const auto *const out = req.txlen ? static_cast<const uint8_t *>(req.tx) : nullptr;
@@ -1132,11 +1124,10 @@ void launchPacket(Bus &b, const tegra_i2c_request &req, bool twoPhase)
     b.graceDeadline = 0;
     b.phase = kPhaseWire;
     __atomic_store_n(&b.state, kStateActive | kStateNeedPacket, __ATOMIC_RELEASE);
-    unlockBus(b, s);
-
 #ifndef TEGRA_I2C_HOST_MODEL
     __asm__ volatile("dmb oshst" ::: "memory");
 #endif
+    w32(b.regs, INT_MASK, 0);
     w32(b.regs, TX_FIFO, PKT0_I2C);
     w32(b.regs, TX_FIFO, static_cast<uint32_t>(len) - 1);
     w32(b.regs, TX_FIFO,
@@ -1147,7 +1138,8 @@ void launchPacket(Bus &b, const tegra_i2c_request &req, bool twoPhase)
         w32(b.regs, TX_FIFO, word);
     }
     w32(b.regs, INT_MASK, mask);
-    armWireTimeout(b, myGen, deadline);
+    enterThreadCallDelayed(b.timeoutCall, deadline);
+    unlockBus(b, s);
 }
 
 void launchChain(unsigned bus, Bus &b, const tegra_i2c_request &req, bool dma)
@@ -1161,6 +1153,14 @@ void launchChain(unsigned bus, Bus &b, const tegra_i2c_request &req, bool dma)
     const uint64_t timeoutUs = 5000 + static_cast<uint64_t>(req.txlen + req.rxlen + 4) * 18 * 1000000 / b.hz;
     uint64_t deadline = 0;
     clock_interval_to_deadline(static_cast<uint32_t>(timeoutUs), kMicrosecondScale, &deadline);
+
+    if (dma) {
+        const uint32_t dmaGen = __atomic_fetch_add(&b.dmaGen, 1u, __ATOMIC_RELAXED) + 1u;
+        b.activeDmaGen = dmaGen;
+        __atomic_store_n(&b.dmaArmedGen, dmaGen, __ATOMIC_RELEASE);
+        tegra_apbdma_start_rx_words(b.dma, static_cast<uint32_t>(kI2CPA + info.regs + RX_FIFO), info.dmaRequest,
+                                    b.dmaBuffer.pa, words);
+    }
 
     const LockState s = lockBus(b);
     b.tx = nullptr;
@@ -1179,22 +1179,12 @@ void launchChain(unsigned bus, Bus &b, const tegra_i2c_request &req, bool dma)
     b.wireDeadline = deadline;
     b.timeoutGrace = false;
     b.graceDeadline = 0;
-    if (dma) {
-        const uint32_t dmaGen = __atomic_fetch_add(&b.dmaGen, 1u, __ATOMIC_RELAXED) + 1u;
-        b.activeDmaGen = dmaGen;
-        __atomic_store_n(&b.dmaArmedGen, dmaGen, __ATOMIC_RELEASE);
-    }
     b.phase = kPhaseWire;
     __atomic_store_n(&b.state, kStateActive | kStateNeedPacket | (dma ? kStateNeedDma : 0u), __ATOMIC_RELEASE);
-    unlockBus(b, s);
-
 #ifndef TEGRA_I2C_HOST_MODEL
     __asm__ volatile("dmb oshst" ::: "memory");
 #endif
-    if (dma) {
-        tegra_apbdma_start_rx_words(b.dma, static_cast<uint32_t>(kI2CPA + info.regs + RX_FIFO), info.dmaRequest,
-                                    b.dmaBuffer.pa, words);
-    }
+    w32(b.regs, INT_MASK, 0);
     w32(b.regs, TX_FIFO, PKT0_I2C);
     w32(b.regs, TX_FIFO, static_cast<uint32_t>(req.txlen) - 1);
     w32(b.regs, TX_FIFO, HDR_REPEAT_START | (static_cast<uint32_t>(req.addr) << 1));
@@ -1207,7 +1197,8 @@ void launchChain(unsigned bus, Bus &b, const tegra_i2c_request &req, bool dma)
     w32(b.regs, TX_FIFO, static_cast<uint32_t>(req.rxlen) - 1);
     w32(b.regs, TX_FIFO, HDR_READ | (static_cast<uint32_t>(req.addr) << 1));
     w32(b.regs, INT_MASK, mask);
-    armWireTimeout(b, myGen, deadline);
+    enterThreadCallDelayed(b.timeoutCall, deadline);
+    unlockBus(b, s);
 }
 
 bool startActiveTransfer(unsigned bus, Bus &b)

@@ -303,7 +303,8 @@ static void sessionEvent(BTSession session, int event, int result, void *context
         quit(false);
     }
     IONotificationPortSetDispatchQueue(port, queue);
-    kern_return_t kr = IOServiceAddMatchingNotification(port, kIOFirstMatchNotification, match, matched, NULL, &records);
+    kern_return_t kr =
+        IOServiceAddMatchingNotification(port, kIOFirstMatchNotification, match, matched, NULL, &records);
     if (kr != KERN_SUCCESS) {
         os_log_error(logger, "joyconpaird: IOServiceAddMatchingNotification: %#x", kr);
         quit(false);

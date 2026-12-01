@@ -805,7 +805,8 @@ static OSStatus encodePictureAsync(Encoder *e, VTVideoEncoderFrame frame, CVPixe
     AVEEmitter *emitter = e->emitter;
     if (CVPixelBufferGetWidth(image) != (size_t)e->size.width ||
         CVPixelBufferGetHeight(image) != (size_t)e->size.height || CVPixelBufferGetPlaneCount(image) != 2) {
-        const AVEFrameWork errWork = {.frame = frame, .slotIndex = -1, .immediateError = kVTPixelTransferNotSupportedErr};
+        const AVEFrameWork errWork = {
+            .frame = frame, .slotIndex = -1, .immediateError = kVTPixelTransferNotSupportedErr};
         pthread_mutex_unlock(&e->lock);
         ave_emitter_push_frame(emitter, &errWork);
         pthread_mutex_lock(&e->lock);

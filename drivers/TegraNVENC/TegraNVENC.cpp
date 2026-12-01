@@ -576,13 +576,9 @@ void bringUpStages()
             gGate.stop();
         if (haveErrors)
             gErrors.stop();
-        if (submittedProof) {
-            tegra_host1x_channel_teardown(TEGRA_HOST1X_CHANNEL_NVENC);
-            tegra_host1x_channel_restart(TEGRA_HOST1X_CHANNEL_NVENC);
-        }
         if (touched)
             park();
-        if (haveSyncpt)
+        if (haveSyncpt && !submittedProof)
             tegra_host1x_syncpt_free(id);
         if (haveMemory)
             tegra_nvenc_memory_release();

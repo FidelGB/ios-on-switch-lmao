@@ -149,8 +149,8 @@ thread_call_t ensureApplyCall()
     if (call)
         return call;
     // ONCE: alt-mode changes and resume both enter it; switch_displayport_start serializes creation under gStartLock.
-    thread_call_t created = thread_call_allocate_with_options(applyAltMode, nullptr, THREAD_CALL_PRIORITY_HIGH,
-                                                              THREAD_CALL_OPTIONS_ONCE);
+    thread_call_t created =
+        thread_call_allocate_with_options(applyAltMode, nullptr, THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
     if (!created)
         return nullptr;
     if (__atomic_compare_exchange_n(&gApply, &call, created, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
@@ -476,8 +476,7 @@ void SwitchDisplayPort::setAltLanes(unsigned lanes, bool plugFlipped, bool dock,
     pendingAlt = {true, lanes, plugFlipped, dock, attachment};
     if (stage == Stage::ReleasingCec)
         return;
-    if (stage != Stage::PoweringAux && stage != Stage::TearingDown &&
-        (cec.enabled || cec.phase != SWITCH_DP_CEC_OFF)) {
+    if (stage != Stage::PoweringAux && stage != Stage::TearingDown && (cec.enabled || cec.phase != SWITCH_DP_CEC_OFF)) {
         beginCecRelease();
         return;
     }
@@ -910,9 +909,8 @@ IOReturn SwitchDisplayPort::selectMode(int index, bool enable)
                 [](OSObject *owner, void *argument, void *, void *, void *) -> IOReturn {
                     auto *self = static_cast<SwitchDisplayPort *>(owner);
                     const uint64_t myGen = *static_cast<const uint64_t *>(argument);
-                    if (self->modeGeneration == myGen &&
-                        (self->modePending || self->trainNextPending ||
-                         (self->isLinkBusy() && self->stage != Stage::Running))) {
+                    if (self->modeGeneration == myGen && (self->modePending || self->trainNextPending ||
+                                                          (self->isLinkBusy() && self->stage != Stage::Running))) {
                         self->modePending = false;
                         self->trainNextPending = false;
                         self->teardownModeFailed = true;
@@ -1067,15 +1065,15 @@ extern "C" bool switch_displayport_audio_format(uint32_t rate, uint32_t channels
         return false;
     const uint32_t format[] = {rate, channels, bits};
     IOWorkLoop *wl = service->getWorkLoop();
-    const bool ok = wl != nullptr &&
-                    wl->runAction(
-                        [](OSObject *owner, void *value, void *, void *, void *) -> IOReturn {
-                            const auto *fmt = static_cast<const uint32_t *>(value);
-                            return static_cast<SwitchDisplayPort *>(owner)->audioFormat(fmt[0], fmt[1], fmt[2])
-                                       ? kIOReturnSuccess
-                                       : kIOReturnUnsupported;
-                        },
-                        service, const_cast<uint32_t *>(format)) == kIOReturnSuccess;
+    const bool ok =
+        wl != nullptr && wl->runAction(
+                             [](OSObject *owner, void *value, void *, void *, void *) -> IOReturn {
+                                 const auto *fmt = static_cast<const uint32_t *>(value);
+                                 return static_cast<SwitchDisplayPort *>(owner)->audioFormat(fmt[0], fmt[1], fmt[2])
+                                            ? kIOReturnSuccess
+                                            : kIOReturnUnsupported;
+                             },
+                             service, const_cast<uint32_t *>(format)) == kIOReturnSuccess;
     service->release();
     return ok;
 }
@@ -1126,13 +1124,13 @@ extern "C" bool switch_displayport_audio_prepare_presence(void)
     if (!service)
         return false;
     IOWorkLoop *wl = service->getWorkLoop();
-    const bool ok = wl != nullptr &&
-                    wl->runAction(
-                        [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
-                            return static_cast<SwitchDisplayPort *>(owner)->audioPreparePresence() ? kIOReturnSuccess
-                                                                                                   : kIOReturnNotReady;
-                        },
-                        service) == kIOReturnSuccess;
+    const bool ok = wl != nullptr && wl->runAction(
+                                         [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+                                             return static_cast<SwitchDisplayPort *>(owner)->audioPreparePresence()
+                                                        ? kIOReturnSuccess
+                                                        : kIOReturnNotReady;
+                                         },
+                                         service) == kIOReturnSuccess;
     service->release();
     return ok;
 }

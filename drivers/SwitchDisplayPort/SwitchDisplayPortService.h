@@ -41,10 +41,12 @@ public:
     bool beginSleep(bool entering);
     void waitForOff(uint32_t timeoutMs);
     void forcePowerOff();
+
     bool isSleeping() const
     {
         return sleeping;
     }
+
     bool gpuComplete(void *display, int status);
     bool audioPreparePresence();
     bool audioFormat(uint32_t rate, uint32_t channels, uint32_t bits);

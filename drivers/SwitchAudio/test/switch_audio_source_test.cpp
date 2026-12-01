@@ -398,10 +398,10 @@ TEST(SwitchAudioSource, HalDropsGlobalLockAcrossBlockingIoctls)
 TEST(SwitchAudioSource, ApeGateLockHierarchyAndRefcounting)
 {
     const std::string clocks = SourceText("../SwitchAudioClocks.cpp");
-    for (const char *fn : {"void SwitchAudio::startPlla(const switch_audio_clock *clock)",
-                           "void SwitchAudio::tegraAhubAndDma()", "bool SwitchAudio::apePartitionOn()",
-                           "bool SwitchAudio::apePartitionOff()", "int SwitchAudio::apeGateOn(void *engine)",
-                           "int SwitchAudio::apeGateOff(void *engine, bool drain)"}) {
+    for (const char *fn :
+         {"void SwitchAudio::startPlla(const switch_audio_clock *clock)", "void SwitchAudio::tegraAhubAndDma()",
+          "bool SwitchAudio::apePartitionOn()", "bool SwitchAudio::apePartitionOff()",
+          "int SwitchAudio::apeGateOn(void *engine)", "int SwitchAudio::apeGateOff(void *engine, bool drain)"}) {
         const std::string body = Between(clocks, fn, "\n}\n");
         EXPECT_THAT(body, Not(HasSubstr("gate->"))) << fn;
         EXPECT_THAT(body, Not(HasSubstr("loop->"))) << fn;

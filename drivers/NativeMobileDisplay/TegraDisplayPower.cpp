@@ -413,8 +413,8 @@ void setPlld(uint32_t divp, uint32_t divn)
     switch_car_write(PLLD_MISC1, 0);
     switch_car_write(PLLD_MISC, (1u << 21) | (1u << 19) | (1u << 18) | (1u << 16) | 0xFC00);
     if (!switch_car_wait(PLLD_BASE, kPllLock, kPllLock, 1000)) {
-        panic("TegraDisplay: PLLD (P %u N %u) did not lock: BASE %#x MISC %#x", divp, divn,
-              switch_car_read(PLLD_BASE), switch_car_read(PLLD_MISC));
+        panic("TegraDisplay: PLLD (P %u N %u) did not lock: BASE %#x MISC %#x", divp, divn, switch_car_read(PLLD_BASE),
+              switch_car_read(PLLD_MISC));
     }
     IODelay(2);
 }

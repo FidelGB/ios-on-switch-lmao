@@ -416,8 +416,7 @@ void SwitchXUDC::serialPiece(uint32_t dci)
         switch_dcache_invalidate(buf.va, aligned);
     }
     ep.serialLength = piece;
-    const uint32_t index =
-        hw.pushData(dci, piece ? buf.pa : 0u, piece, 0, trbType(TRB_NORMAL) | TRB_ISP | TRB_IOC);
+    const uint32_t index = hw.pushData(dci, piece ? buf.pa : 0u, piece, 0, trbType(TRB_NORMAL) | TRB_ISP | TRB_IOC);
     ep.tds->push({static_cast<uint16_t>(index), 1, piece});
     hw.doorbell(dci);
 }

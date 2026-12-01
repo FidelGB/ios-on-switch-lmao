@@ -178,9 +178,9 @@ TEST(CryptexSource, PrefetchLivesOutsideTheCryptexDriver)
 TEST(CryptexSource, ACompletionRunsInTheKernelBand)
 {
     EXPECT_THAT(cryptex(), Not(HasSubstr("THREAD_CALL_PRIORITY_KERNEL_HIGH")));
-    EXPECT_THAT(
-        body("Pending *takePending()"),
-        HasSubstr("p->call = thread_call_allocate_with_options(finishRequest, p, THREAD_CALL_PRIORITY_KERNEL, 0);"));
+    EXPECT_THAT(body("Pending *takePending()"),
+                HasSubstr("thread_call_allocate_with_options(finishRequest, p, THREAD_CALL_PRIORITY_KERNEL, "
+                          "THREAD_CALL_OPTIONS_ONCE);"));
 }
 
 TEST(CryptexSource, VolumeWaitsUseMatchingNotifications)

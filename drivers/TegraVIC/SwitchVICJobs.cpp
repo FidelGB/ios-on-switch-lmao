@@ -319,8 +319,8 @@ bool switch_vic_jobs_start(const TegraVICBuffer &configs, uint32_t syncpt, uint3
     gLock = IOLockAlloc();
     gDoneLock = IOSimpleLockAlloc();
     gDoneDrainLock = IOLockAlloc();
-    gDoneWorker =
-        thread_call_allocate_with_options(doneWorkerRun, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+    gDoneWorker = thread_call_allocate_with_options(doneWorkerRun, nullptr, THREAD_CALL_PRIORITY_KERNEL,
+                                                    THREAD_CALL_OPTIONS_ONCE);
     if (!gLock || !gDoneLock || !gDoneDrainLock || !gDoneWorker) {
         switch_vic_jobs_stop();
         return false;
@@ -433,6 +433,7 @@ int switch_vic_submit_checked(const TegraVICJob *jobs, uint32_t count, const Teg
         if (configs != 1)
             return -22;
     }
+
     struct PowerGuard {
         bool held = false;
 
@@ -795,10 +796,10 @@ retry:
         end = gQueue.last();
         const auto &last = gQueue.jobs[end];
         bridge = last.bridge;
-        if (const int error =
+        if (const int stageError =
                 Stages::start(end, gSyncpt, static_cast<uint32_t>(last.fence), bridge != nullptr,
                               last.semantics != nullptr, boundUs, producers, ahead, bridgeSyncpoint, bridgeThreshold))
-            Retirement::unarmed(end, error);
+            Retirement::unarmed(end, stageError);
         if (gCountWaiters)
             IOLockWakeup(gLock, &gQueue.count, false);
     } else if (useCount) {
@@ -806,8 +807,8 @@ retry:
     }
     IOLockUnlock(gLock);
     if (bridge)
-        if (const int error = Stages::notify(end, bridge))
-            Retirement::unarmed(end, error);
+        if (const int notifyError = Stages::notify(end, bridge))
+            Retirement::unarmed(end, notifyError);
     return status;
 }
 }  // namespace

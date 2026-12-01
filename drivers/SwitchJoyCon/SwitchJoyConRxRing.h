@@ -45,10 +45,10 @@ typedef uint32_t (*switch_joycon_rx_read_moved)(const void *ctx, bool *end_pendi
 // Sequences (generation, interrupts, moved/end_pending) across CPU0 (APBDMA IRQ) and the caller's CPU so a wrap
 // landing between reading interrupts and reading WORD_TRANSFER/STATUS cannot pair a pre-wrap position with a post-wrap
 // lap count and report a phantom +1 ring overrun.
-static inline struct switch_joycon_rx_snapshot switch_joycon_rx_ring_snapshot(
-    uint32_t words, uint32_t taken, uint64_t total, uint32_t laps_at_start, uint32_t expected_gen, const void *ctx,
-    switch_joycon_rx_read_u32 read_gen, switch_joycon_rx_read_u32 read_interrupts,
-    switch_joycon_rx_read_moved read_moved)
+static inline struct switch_joycon_rx_snapshot
+switch_joycon_rx_ring_snapshot(uint32_t words, uint32_t taken, uint64_t total, uint32_t laps_at_start,
+                               uint32_t expected_gen, const void *ctx, switch_joycon_rx_read_u32 read_gen,
+                               switch_joycon_rx_read_u32 read_interrupts, switch_joycon_rx_read_moved read_moved)
 {
     struct switch_joycon_rx_snapshot out = {{taken, 0, false}, 0, 0, false};
     for (unsigned attempt = 0; attempt < 8; ++attempt) {

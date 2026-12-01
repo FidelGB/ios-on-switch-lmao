@@ -282,7 +282,9 @@ TEST(SwitchNVENCFlight, SuspendingReturnsRetryAndDirectStateRetiresOutsideLock)
     p.unlock();
 
     ASSERT_EQ(p.retiredDirect.size(), 2u);
-    EXPECT_EQ(p.retiredDirect[0], (std::pair<void *, void *>{reinterpret_cast<void *>(0x11), reinterpret_cast<void *>(0x22)}));
-    EXPECT_EQ(p.retiredDirect[1], (std::pair<void *, void *>{reinterpret_cast<void *>(0x33), reinterpret_cast<void *>(0x44)}));
+    EXPECT_EQ(p.retiredDirect[0],
+              (std::pair<void *, void *>{reinterpret_cast<void *>(0x11), reinterpret_cast<void *>(0x22)}));
+    EXPECT_EQ(p.retiredDirect[1],
+              (std::pair<void *, void *>{reinterpret_cast<void *>(0x33), reinterpret_cast<void *>(0x44)}));
 }
 }  // namespace

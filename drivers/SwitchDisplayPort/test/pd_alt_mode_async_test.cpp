@@ -121,7 +121,8 @@ TEST(PdAltModeAsync, UsesAsyncQueueWithoutBlockingAndQueuesConcurrentAlerts)
     auto *loop = new IOWorkLoop;
 
     // DFP, inserted, no CMD_BUSY -> initiates DP_STATUS async read.
-    const uint16_t dfpInserted = SWITCH_PD_ALT_STATUS1_INSERT | (SWITCH_PD_ALT_DATA_ROLE_DFP << SWITCH_PD_ALT_STATUS1_DR_SHIFT);
+    const uint16_t dfpInserted =
+        SWITCH_PD_ALT_STATUS1_INSERT | (SWITCH_PD_ALT_DATA_ROLE_DFP << SWITCH_PD_ALT_STATUS1_DR_SHIFT);
     switch_pd_alt_alert(pd, loop, &alwaysAtRest, SWITCH_PD_ALT_ALERT_CONTRACT, dfpInserted, true, false, false);
     EXPECT_EQ(gSyncI2cCalls, 0u);
     ASSERT_EQ(gPendingI2c.size(), 1u);
@@ -153,7 +154,8 @@ TEST(PdAltModeAsync, LeaveAndStopDiscardStaleInFlightCompletionSafely)
     auto *pd = new IOService;
     auto *loop = new IOWorkLoop;
 
-    const uint16_t dfpInserted = SWITCH_PD_ALT_STATUS1_INSERT | (SWITCH_PD_ALT_DATA_ROLE_DFP << SWITCH_PD_ALT_STATUS1_DR_SHIFT);
+    const uint16_t dfpInserted =
+        SWITCH_PD_ALT_STATUS1_INSERT | (SWITCH_PD_ALT_DATA_ROLE_DFP << SWITCH_PD_ALT_STATUS1_DR_SHIFT);
     switch_pd_alt_alert(pd, loop, &alwaysAtRest, SWITCH_PD_ALT_ALERT_CONTRACT, dfpInserted, true, false, false);
     ASSERT_EQ(gPendingI2c.size(), 1u);
 

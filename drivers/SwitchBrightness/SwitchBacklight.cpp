@@ -83,8 +83,8 @@ namespace {
 using namespace switch_backlight;
 static_assert(kPanelMax == TEGRA_PANEL_BRIGHTNESS_MAX, "SwitchBacklightMath.h's panel range");
 constexpr uint64_t kLongestFadeNS = 10000000000ULL;
-constexpr uint64_t kSendIntervalNS = 50000000ULL;     // three frames at 60 Hz between panel commands
-constexpr uint64_t kPublishIntervalNS = 250000000ULL; // cap IORegistry OSObject churn to 4 Hz during ramps
+constexpr uint64_t kSendIntervalNS = 50000000ULL;      // three frames at 60 Hz between panel commands
+constexpr uint64_t kPublishIntervalNS = 250000000ULL;  // cap IORegistry OSObject churn to 4 Hz during ramps
 #if DEVELOPMENT || DEBUG
 constexpr uint32_t kQuietMS = 1000;
 #endif
@@ -274,71 +274,73 @@ const OSMetaClass *SwitchBacklight::getMetaClass() const
 
 OSMetaClassConstructorInit(SwitchBacklight, IOService, ) OSDefineDefaultStructors(SwitchBacklight, IOService)
 
-namespace {
-SwitchBacklight *gBacklight = nullptr;
-IOSimpleLock *gBacklightLock = nullptr;
-IOLock *gBacklightStartLock = nullptr;
-
-IOSimpleLock *ensureBacklightLock()
+    namespace
 {
-    IOSimpleLock *lock = __atomic_load_n(&gBacklightLock, __ATOMIC_ACQUIRE);
-    if (lock)
+    SwitchBacklight *gBacklight = nullptr;
+    IOSimpleLock *gBacklightLock = nullptr;
+    IOLock *gBacklightStartLock = nullptr;
+
+    IOSimpleLock *ensureBacklightLock()
+    {
+        IOSimpleLock *lock = __atomic_load_n(&gBacklightLock, __ATOMIC_ACQUIRE);
+        if (lock)
+            return lock;
+        IOSimpleLock *created = IOSimpleLockAlloc();
+        if (!created)
+            return nullptr;
+        if (__atomic_compare_exchange_n(&gBacklightLock, &lock, created, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return created;
+        IOSimpleLockFree(created);
         return lock;
-    IOSimpleLock *created = IOSimpleLockAlloc();
-    if (!created)
-        return nullptr;
-    if (__atomic_compare_exchange_n(&gBacklightLock, &lock, created, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return created;
-    IOSimpleLockFree(created);
-    return lock;
-}
-
-IOLock *ensureBacklightStartLock()
-{
-    IOLock *lock = __atomic_load_n(&gBacklightStartLock, __ATOMIC_ACQUIRE);
-    if (lock)
-        return lock;
-    IOLock *created = IOLockAlloc();
-    if (!created)
-        return nullptr;
-    if (__atomic_compare_exchange_n(&gBacklightStartLock, &lock, created, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return created;
-    IOLockFree(created);
-    return lock;
-}
-
-SwitchBacklight *retainBacklight()
-{
-    IOSimpleLock *lock = __atomic_load_n(&gBacklightLock, __ATOMIC_ACQUIRE);
-    if (!lock)
-        return nullptr;
-    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
-    SwitchBacklight *backlight = __atomic_load_n(&gBacklight, __ATOMIC_ACQUIRE);
-    if (backlight)
-        backlight->retain();
-    IOSimpleLockUnlockEnableInterrupt(lock, state);
-    return backlight;
-}
-
-void clearBacklight(SwitchBacklight *self)
-{
-    IOSimpleLock *lock = __atomic_load_n(&gBacklightLock, __ATOMIC_ACQUIRE);
-    SwitchBacklight *dropped = nullptr;
-    if (lock) {
-        const IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
-        if (__atomic_load_n(&gBacklight, __ATOMIC_RELAXED) == self) {
-            __atomic_store_n(&gBacklight, static_cast<SwitchBacklight *>(nullptr), __ATOMIC_RELEASE);
-            dropped = self;
-        }
-        IOSimpleLockUnlockEnableInterrupt(lock, state);
-    } else {
-        SwitchBacklight *expected = self;
-        if (__atomic_compare_exchange_n(&gBacklight, &expected, nullptr, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
-            dropped = self;
     }
-    if (dropped)
-        dropped->release();
-}
+
+    IOLock *ensureBacklightStartLock()
+    {
+        IOLock *lock = __atomic_load_n(&gBacklightStartLock, __ATOMIC_ACQUIRE);
+        if (lock)
+            return lock;
+        IOLock *created = IOLockAlloc();
+        if (!created)
+            return nullptr;
+        if (__atomic_compare_exchange_n(&gBacklightStartLock, &lock, created, false, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE))
+            return created;
+        IOLockFree(created);
+        return lock;
+    }
+
+    SwitchBacklight *retainBacklight()
+    {
+        IOSimpleLock *lock = __atomic_load_n(&gBacklightLock, __ATOMIC_ACQUIRE);
+        if (!lock)
+            return nullptr;
+        const IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
+        SwitchBacklight *backlight = __atomic_load_n(&gBacklight, __ATOMIC_ACQUIRE);
+        if (backlight)
+            backlight->retain();
+        IOSimpleLockUnlockEnableInterrupt(lock, state);
+        return backlight;
+    }
+
+    void clearBacklight(SwitchBacklight * self)
+    {
+        IOSimpleLock *lock = __atomic_load_n(&gBacklightLock, __ATOMIC_ACQUIRE);
+        SwitchBacklight *dropped = nullptr;
+        if (lock) {
+            const IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
+            if (__atomic_load_n(&gBacklight, __ATOMIC_RELAXED) == self) {
+                __atomic_store_n(&gBacklight, static_cast<SwitchBacklight *>(nullptr), __ATOMIC_RELEASE);
+                dropped = self;
+            }
+            IOSimpleLockUnlockEnableInterrupt(lock, state);
+        } else {
+            SwitchBacklight *expected = self;
+            if (__atomic_compare_exchange_n(&gBacklight, &expected, nullptr, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+                dropped = self;
+        }
+        if (dropped)
+            dropped->release();
+    }
 }  // namespace
 
 void SwitchBacklight::kick()
@@ -911,8 +913,8 @@ bool SwitchBacklight::start(IOService *provider)
     sleepEnabled = switch_display_power_enabled();
     nanoseconds_to_absolutetime(SWITCH_WAKE_GUARD_MS * 1000000ULL, &guardTimeout);
     callbackLock = IOLockAlloc();
-    powerCall = thread_call_allocate_with_options(powerWorker, this, THREAD_CALL_PRIORITY_KERNEL,
-                                                  THREAD_CALL_OPTIONS_ONCE);
+    powerCall =
+        thread_call_allocate_with_options(powerWorker, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
     loop = IOWorkLoop::workLoop();
     work = loop ? IOTimerEventSource::timerEventSource(this, &SwitchBacklight::workFired) : nullptr;
     publishTimer = loop ? IOTimerEventSource::timerEventSource(this, &SwitchBacklight::publishFired) : nullptr;
@@ -927,8 +929,8 @@ bool SwitchBacklight::start(IOService *provider)
     numMilliNitsMax = OSNumber::withNumber(kMilliNitsMax, 32);
     if (!callbackLock || !powerCall || !work || !publishTimer || !kickSource || !guardTimer || !numZero || !numMax ||
         !numPanelMax || !numMilliNitsMax || loop->addEventSource(work) != kIOReturnSuccess ||
-        loop->addEventSource(publishTimer) != kIOReturnSuccess || loop->addEventSource(kickSource) != kIOReturnSuccess ||
-        loop->addEventSource(guardTimer) != kIOReturnSuccess
+        loop->addEventSource(publishTimer) != kIOReturnSuccess ||
+        loop->addEventSource(kickSource) != kIOReturnSuccess || loop->addEventSource(guardTimer) != kIOReturnSuccess
 #if DEVELOPMENT || DEBUG
         || !quiet || loop->addEventSource(quiet) != kIOReturnSuccess
 #endif

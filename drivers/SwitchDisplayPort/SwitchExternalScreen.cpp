@@ -525,7 +525,7 @@ void SwitchExternalScreen::linkUp(const struct switch_dp_mode &timing, TegraDisp
 #if DEVELOPMENT || DEBUG
     __atomic_store_n(&diagValidateRejects, 0u, __ATOMIC_RELAXED);
     diagScanoutFailures = 0;
-#if defined(SWITCH_STATS_DISPLAY) && SWITCH_STATS_DISPLAY
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_DISPLAY) && SWITCH_STATS_DISPLAY
     diagShapeLogs = 0;
     diagShape = 0;
 #endif
@@ -777,8 +777,8 @@ IOReturn SwitchExternalScreen::selectOutput(bool timing, uint32_t value)
         return prepared;
 
     // Wait for link training off the work-loop gate so vsync, swaps and interrupts keep running.
-    selection.result = selection.port ? selection.port->selectMode(selection.index, selection.device == 2)
-                                      : kIOReturnSuccess;
+    selection.result =
+        selection.port ? selection.port->selectMode(selection.index, selection.device == 2) : kIOReturnSuccess;
     OSSafeReleaseNULL(selection.port);
 
     loop->runAction(

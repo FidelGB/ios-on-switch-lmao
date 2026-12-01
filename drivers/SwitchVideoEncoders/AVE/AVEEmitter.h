@@ -71,9 +71,9 @@ void ave_emitter_push_tile(AVEEmitter *emitter, VTEncoderTile tile, CVPixelBuffe
                            uint32_t fence, uint64_t began, uint64_t copied, OSStatus immediateError);
 void ave_emitter_flush_tiles(AVEEmitter *emitter);
 
-bool ave_emitter_configure_frames(AVEEmitter *emitter, VTVideoEncoderSession session, CMVideoFormatDescriptionRef format,
-                                  const AVETileSlot *slots, uint32_t slotCount, uint32_t bitstreamBytes,
-                                  AVEFrameStats stats, void *statsContext);
+bool ave_emitter_configure_frames(AVEEmitter *emitter, VTVideoEncoderSession session,
+                                  CMVideoFormatDescriptionRef format, const AVETileSlot *slots, uint32_t slotCount,
+                                  uint32_t bitstreamBytes, AVEFrameStats stats, void *statsContext);
 int ave_emitter_acquire_frame_slot(AVEEmitter *emitter);
 void ave_emitter_release_frame_slot(AVEEmitter *emitter, int slotIndex);
 void ave_emitter_push_frame(AVEEmitter *emitter, const AVEFrameWork *work);

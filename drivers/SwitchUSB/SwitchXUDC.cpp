@@ -464,8 +464,8 @@ void SwitchXUDC::applyIdleHold(thread_call_param_t owner, thread_call_param_t)
     if (!root)
         return;
     for (;;) {
-        const bool want = __atomic_load_n(&self->idleWanted, __ATOMIC_ACQUIRE) &&
-                          !__atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE);
+        const bool want =
+            __atomic_load_n(&self->idleWanted, __ATOMIC_ACQUIRE) && !__atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE);
         if (want == (self->idleHold != 0))
             return;
         if (want) {
