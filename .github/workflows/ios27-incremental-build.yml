@@ -91,8 +91,8 @@ jobs:
           {
             echo "## iPadOS 27.2 incremental build"
             echo
-            echo "- Stage: `$STAGE`"
-            echo "- Targets: `${TARGETS[*]}`"
+            printf '%s\\n' "- Stage: $STAGE"
+            printf '%s\\n' "- Targets: ${TARGETS[*]}"
             echo "- Scope: $DESCRIPTION"
             echo "- IPSW pin: 24B119"
             echo
@@ -108,3 +108,73 @@ jobs:
             "${TARGETS[@]}"
 
           echo "Stage '$STAGE' completed successfully."
+
+
+      - name: Collect build outputs and write checksums
+        if: success()
+        env:
+          STAGE: ${{ inputs.stage }}
+        run: |
+          set -euo pipefail
+
+          case "$STAGE" in
+            boot-tools)
+              TARGETS=(//boot/installer:install-ios //boot/installer:apfs_tool)
+              ;;
+            kernel)
+              TARGETS=(//kernel:prelinked)
+              ;;
+            gpu-base)
+              TARGETS=(//gpu:base)
+              ;;
+            gpu-seed)
+              TARGETS=(//gpu/seed:tree)
+              ;;
+            packed-image)
+              TARGETS=(//install:packed_image)
+              ;;
+          esac
+
+          ARTIFACT_DIR="$RUNNER_TEMP/ios27-artifacts/$STAGE"
+          mkdir -p "$ARTIFACT_DIR"
+          bazelisk cquery --config=ios27 --//install:prebuilt=local --output=files "set(${TARGETS[*]})" > "$RUNNER_TEMP/ios27-output-files.txt"
+
+          copied=0
+          while IFS= read -r output; do
+            [[ -e "$output" ]] || continue
+            destination="$ARTIFACT_DIR/$output"
+            mkdir -p "$(dirname "$destination")"
+            if [[ -d "$output" ]]; then
+              mkdir -p "$destination"
+              cp -RL "$output/." "$destination/"
+            else
+              cp -L "$output" "$destination"
+            fi
+            copied=$((copied + 1))
+          done < "$RUNNER_TEMP/ios27-output-files.txt"
+
+          if [[ "$copied" -eq 0 ]]; then
+            echo "::error::Bazel reported no existing output files for stage '$STAGE'."
+            cat "$RUNNER_TEMP/ios27-output-files.txt"
+            exit 1
+          fi
+
+          {
+            echo "stage=$STAGE"
+            echo "commit=$GITHUB_SHA"
+            echo "ipsw=24B119"
+            echo "targets=${TARGETS[*]}"
+            echo
+            find "$ARTIFACT_DIR" -type f -print0 | while IFS= read -r -d '' file; do
+              shasum -a 256 "$file"
+            done
+          } > "$ARTIFACT_DIR/MANIFEST.txt"
+
+      - name: Upload stage artifacts
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios27-${{ inputs.stage }}-${{ github.sha }}
+          path: ${{ runner.temp }}/ios27-artifacts/${{ inputs.stage }}/
+          if-no-files-found: error
+          retention-days: 14
