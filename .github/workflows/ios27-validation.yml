@@ -1,4 +1,4 @@
-name: iPadOS 27.2 configuration validation
+name: iPadOS 27.2 build-graph validation
 
 on:
   workflow_dispatch:
@@ -8,9 +8,9 @@ permissions:
 
 jobs:
   validate-ios27:
-    name: Validate iPadOS 27.2 IPSW selection
+    name: Validate pinned Xcode and local image graph
     runs-on: xcode-27
-    timeout-minutes: 10
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
@@ -24,23 +24,30 @@ jobs:
           restore-keys: |
             macos-arm64-bazel-9.3.1-
 
-      - name: Select and verify pinned Xcode
+      - name: Select Xcode 27.2 and inspect Metal compiler
         run: |
           sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           clang --version
 
+          if METAL_PATH="$(xcrun --sdk iphoneos --find metal 2>/dev/null)"; then
+            echo "Metal compiler: $METAL_PATH"
+            "$METAL_PATH" --version
+          else
+            echo "::warning::Metal compiler is not installed. Bazel's Xcode pin check permits this for targets that do not invoke Metal."
+          fi
+
       - name: Install Bazelisk
         run: |
           brew install bazelisk
           bazelisk version
 
-      - name: Update Bazel module lockfile
+      - name: Resolve Bazel modules
         run: |
           bazelisk mod deps --lockfile_mode=update
 
-      - name: Verify iPadOS 27.2 pin and analyze selected IPSW
+      - name: Validate iPadOS 27.2 pins and analyze the local image graph
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -60,13 +67,16 @@ jobs:
               raise SystemExit(f"ERROR: {kind} is not declared in ipsw/pins.bzl")
 
           print(f"iPadOS 27 profile selects IPSW build: {kind}")
-
-          # Confirm the selected IPSW metadata target configures. --nobuild prevents action execution.
           PY
 
+          # Loading @xcode invokes bazel/host/xcode.bzl, which verifies the full
+          # Xcode pin: version/build, Apple clang, linker, SDK hashes and tool UUIDs.
+          # --nobuild analyzes dependencies without compiling or downloading IPSW members.
+          # Force local prebuilt selection: the upstream 0.1.0 release has no assets.
           bazelisk build \
             --nobuild \
             --config=ios27 \
-            //ipsw:current
+            --//install:prebuilt=local \
+            //:image_dry_run
 
-          echo "iPadOS 27.2 IPSW configuration analysis completed."
+          echo "iPadOS 27.2 local image graph analysis completed."
