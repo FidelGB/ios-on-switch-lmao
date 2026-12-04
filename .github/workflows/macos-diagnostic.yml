@@ -49,12 +49,15 @@ jobs:
           bazelrc = Path(".bazelrc").read_text()
           pins = Path("ipsw/pins.bzl").read_text()
 
-          match = re.search(r"^common:ios27\\s+--//ipsw:kind=(\\S+)\\s*$", bazelrc, re.MULTILINE)
-          if not match:
+          kind = next(
+              (line.split("=", 1)[1].strip() for line in bazelrc.splitlines()
+               if line.startswith("common:ios27 ") and "--//ipsw:kind=" in line),
+              None,
+          )
+          if not kind:
               raise SystemExit("ERROR: .bazelrc does not map ios27 to an IPSW kind")
 
-          kind = match.group(1)
-          if not re.search(r'^    "' + re.escape(kind) + r'": \\{', pins, re.MULTILINE):
+          if '    "' + kind + '": {' not in pins:
               raise SystemExit(f"ERROR: {kind} is not declared in ipsw/pins.bzl")
 
           print(f"iPadOS 27 profile selects IPSW build: {kind}")
