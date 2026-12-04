@@ -140,8 +140,6 @@ jobs:
           df -h "$HOME" "$RUNNER_TEMP"
           echo "Stage '$STAGE' completed successfully."
 
-          echo "Stage '$STAGE' completed successfully."
-
       - name: Collect build outputs and write checksums
         if: success()
         env:
