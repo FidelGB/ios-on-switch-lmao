@@ -113,7 +113,7 @@ jobs:
       - name: Collect build outputs and write checksums
         if: success()
         env:
-          STAGE: \${{ inputs.stage }}
+          STAGE: ${{ inputs.stage }}
         run: |
           set -euo pipefail
 
@@ -137,7 +137,7 @@ jobs:
 
           ARTIFACT_DIR="$RUNNER_TEMP/ios27-artifacts/$STAGE"
           mkdir -p "$ARTIFACT_DIR"
-          bazelisk cquery --config=ios27 --//install:prebuilt=local --output=files "\${TARGETS[@]}" > "$RUNNER_TEMP/ios27-output-files.txt"
+          bazelisk cquery --config=ios27 --//install:prebuilt=local --output=files "set(${TARGETS[*]})" > "$RUNNER_TEMP/ios27-output-files.txt"
 
           copied=0
           while IFS= read -r output; do
@@ -163,7 +163,7 @@ jobs:
             echo "stage=$STAGE"
             echo "commit=$GITHUB_SHA"
             echo "ipsw=24B119"
-            echo "targets=\${TARGETS[*]}"
+            echo "targets=${TARGETS[*]}"
             echo
             find "$ARTIFACT_DIR" -type f -print0 | while IFS= read -r -d '' file; do
               shasum -a 256 "$file"
@@ -174,7 +174,7 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: ios27-\${{ inputs.stage }}-\${{ github.sha }}
-          path: \${{ runner.temp }}/ios27-artifacts/\${{ inputs.stage }}/
+          name: ios27-${{ inputs.stage }}-${{ github.sha }}
+          path: ${{ runner.temp }}/ios27-artifacts/${{ inputs.stage }}/
           if-no-files-found: error
           retention-days: 14
