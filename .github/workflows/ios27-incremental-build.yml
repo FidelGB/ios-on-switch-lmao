@@ -114,12 +114,30 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
+          # packed-image has a much larger action graph and creates many concurrent
+          # Darwin sandboxes. Limit its peak disk pressure without slowing other stages.
+          if [[ "$STAGE" == "packed-image" ]]; then
+            BAZEL_JOBS=2
+            DISK_CACHE_LIMIT=3G
+          else
+            BAZEL_JOBS=auto
+            DISK_CACHE_LIMIT=6G
+          fi
+
+          echo "Runner filesystem capacity before build:"
+          df -h "$HOME" "$RUNNER_TEMP"
+          echo "Bazel cache sizes before build:"
+          du -sh "$HOME/Library/Caches/switch-ios-bazel/disk" "$HOME/Library/Caches/switch-ios-bazel/repository" 2>/dev/null || true
+
           bazelisk build \
             --config=ios27 \
-            --experimental_disk_cache_gc_max_size=6G \
+            --jobs="$BAZEL_JOBS" \
+            --experimental_disk_cache_gc_max_size="$DISK_CACHE_LIMIT" \
             --//install:prebuilt=local \
             "${TARGETS[@]}"
 
+          echo "Runner filesystem capacity after build:"
+          df -h "$HOME" "$RUNNER_TEMP"
           echo "Stage '$STAGE' completed successfully."
 
       - name: Collect build outputs and write checksums
