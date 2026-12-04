@@ -165,7 +165,7 @@ jobs:
             echo "ipsw=24B119"
             echo "targets=${TARGETS[*]}"
             echo
-            find "$ARTIFACT_DIR" -type f -print0 | while IFS= read -r -d '' file; do
+            find "$ARTIFACT_DIR" -type f ! -name MANIFEST.txt -print0 | while IFS= read -r -d '' file; do
               shasum -a 256 "$file"
             done
           } > "$ARTIFACT_DIR/MANIFEST.txt"
