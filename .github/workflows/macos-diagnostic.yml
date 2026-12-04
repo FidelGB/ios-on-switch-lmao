@@ -1,4 +1,4 @@
-name: macOS ARM64 Diagnostic
+name: iPadOS 27.2 configuration validation
 
 on:
   workflow_dispatch:
@@ -7,8 +7,8 @@ permissions:
   contents: read
 
 jobs:
-  diagnostic:
-    name: Inspect Apple Silicon runner
+  validate-ios27:
+    name: Validate iPadOS 27.2 IPSW selection
     runs-on: xcode-27
     timeout-minutes: 10
 
@@ -16,79 +16,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Inspect hardware and operating system
+      - name: Cache Bazel repository downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/switch-ios-bazel/repository
+          key: macos-arm64-bazel-9.3.1-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock') }}
+          restore-keys: |
+            macos-arm64-bazel-9.3.1-
+
+      - name: Select and verify pinned Xcode
         run: |
-          echo "===== ARCHITECTURE ====="
-          uname -m
-          uname -a
-
-          echo "===== MEMORY ====="
-          sysctl hw.memsize
-          sysctl hw.ncpu
-
-          echo "===== DISK ====="
-          df -h /
-
-      - name: Inspect Xcode
-        run: |
-          echo "===== XCODE VERSION ====="
+          sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
           xcodebuild -version
-
-          echo "===== XCODE PATH ====="
-          xcode-select -p
-
-          echo "===== IPHONEOS SDK ====="
           xcrun --sdk iphoneos --show-sdk-version
-
-          echo "===== TOOLCHAIN ====="
-          xcrun --find clang
-          clang --version
-
-      - name: Inspect repository
-        run: |
-          echo "===== COMMIT ====="
-          git rev-parse HEAD
-
-          echo "===== BAZEL VERSION PIN ====="
-          cat .bazelversion
-
-          echo "===== MODULE ====="
-          head -40 MODULE.bazel
-
-      - name: Select pinned Xcode
-        run: |
-          sudo xcode-select -s \
-            /Applications/Xcode_27.2.app/Contents/Developer
-
-          xcodebuild -version
-          xcode-select -p
-      - name: Select pinned Xcode
-        run: |
-          sudo xcode-select -s \
-            /Applications/Xcode_27.2.app/Contents/Developer
-
-          echo "=== Xcode seleccionado ==="
-          xcodebuild -version
-
-          echo "=== Developer Directory ==="
-          xcode-select -p
-
-          echo "=== iPhoneOS SDK ==="
-          xcrun --sdk iphoneos --show-sdk-version
-
-      - name: Verify pinned Apple SDK
-        run: |
-          echo "===== XCODE ====="
-          xcodebuild -version
-
-          echo "===== IPHONEOS SDK ====="
-          xcrun --sdk iphoneos --show-sdk-version
-
-          echo "===== MACOS SDK ====="
-          xcrun --sdk macosx --show-sdk-version
-
-          echo "===== CLANG ====="
-          xcrun --find clang
           clang --version
 
       - name: Install Bazelisk
@@ -96,44 +36,35 @@ jobs:
           brew install bazelisk
           bazelisk version
 
-      - name: Verify Bazel project
-        run: |
-          echo "===== BAZEL VERSION ====="
-          bazelisk --version
-
-          echo "===== BAZEL INFO ====="
-          bazelisk info
-
-          echo "===== PROJECT STATUS ====="
-          git status --short
-          git rev-parse HEAD
-
-      - name: Analyze image dry-run target
-        run: |
-          echo "===== IMAGE DRY RUN TARGET ====="
-
-          bazelisk query \
-            '//:image_dry_run' \
-            --//install:prebuilt=release
-
-          echo "===== QUERY COMPLETED ====="
-
       - name: Update Bazel module lockfile
         run: |
-          echo "===== UPDATE MODULE LOCKFILE ====="
-
           bazelisk mod deps --lockfile_mode=update
 
-          echo "===== LOCKFILE CHANGES ====="
-          git diff --stat -- MODULE.bazel.lock
-          git diff -- MODULE.bazel.lock
-      - name: Analyze local build graph
+      - name: Verify iPadOS 27.2 pin and analyze selected IPSW
         run: |
-          echo "===== LOCAL BUILD ANALYSIS ====="
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          bazelrc = Path(".bazelrc").read_text()
+          pins = Path("ipsw/pins.bzl").read_text()
+
+          match = re.search(r"^common:ios27\\s+--//ipsw:kind=(\\S+)\\s*$", bazelrc, re.MULTILINE)
+          if not match:
+              raise SystemExit("ERROR: .bazelrc does not map ios27 to an IPSW kind")
+
+          kind = match.group(1)
+          if not re.search(r'^    "' + re.escape(kind) + r'": \\{', pins, re.MULTILINE):
+              raise SystemExit(f"ERROR: {kind} is not declared in ipsw/pins.bzl")
+
+          print(f"iPadOS 27 profile selects IPSW build: {kind}")
+
+          # Confirm the selected IPSW metadata target configures. --nobuild prevents action execution.
+          PY
 
           bazelisk build \
             --nobuild \
-            --//install:prebuilt=local \
-            //:image_dry_run
+            --config=ios27 \
+            //ipsw:current
 
-          echo "===== LOCAL ANALYSIS COMPLETED ====="
+          echo "iPadOS 27.2 IPSW configuration analysis completed."
