@@ -40,6 +40,18 @@ jobs:
           restore-keys: |
             macos-arm64-bazel-9.3.1-
 
+      # The disk cache holds action results, unlike the repository cache above.
+      # Stage-specific keys let each successful dispatch save an updated snapshot;
+      # restore-keys lets the next stage reuse the most recent snapshot.
+      - name: Restore Bazel action cache
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/switch-ios-bazel/disk
+          key: macos-arm64-bazel-actions-9.3.1-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock') }}-${{ github.sha }}-${{ inputs.stage }}
+          restore-keys: |
+            macos-arm64-bazel-actions-9.3.1-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock') }}-
+            macos-arm64-bazel-actions-9.3.1-
+
       - name: Select pinned Xcode and verify host tools
         run: |
           sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
@@ -104,11 +116,11 @@ jobs:
 
           bazelisk build \
             --config=ios27 \
+            --experimental_disk_cache_gc_max_size=6G \
             --//install:prebuilt=local \
             "${TARGETS[@]}"
 
           echo "Stage '$STAGE' completed successfully."
-
 
       - name: Collect build outputs and write checksums
         if: success()
