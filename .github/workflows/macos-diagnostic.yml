@@ -1,0 +1,56 @@
+name: macOS ARM64 Diagnostic
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostic:
+    name: Inspect Apple Silicon runner
+    runs-on: xcode-27
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inspect hardware and operating system
+        run: |
+          echo "===== ARCHITECTURE ====="
+          uname -m
+          uname -a
+
+          echo "===== MEMORY ====="
+          sysctl hw.memsize
+          sysctl hw.ncpu
+
+          echo "===== DISK ====="
+          df -h /
+
+      - name: Inspect Xcode
+        run: |
+          echo "===== XCODE VERSION ====="
+          xcodebuild -version
+
+          echo "===== XCODE PATH ====="
+          xcode-select -p
+
+          echo "===== IPHONEOS SDK ====="
+          xcrun --sdk iphoneos --show-sdk-version
+
+          echo "===== TOOLCHAIN ====="
+          xcrun --find clang
+          clang --version
+
+      - name: Inspect repository
+        run: |
+          echo "===== COMMIT ====="
+          git rev-parse HEAD
+
+          echo "===== BAZEL VERSION PIN ====="
+          cat .bazelversion
+
+          echo "===== MODULE ====="
+          head -40 MODULE.bazel
