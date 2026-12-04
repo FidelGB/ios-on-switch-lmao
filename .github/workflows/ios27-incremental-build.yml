@@ -1,0 +1,110 @@
+name: iPadOS 27.2 incremental build
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: Build exactly one stage
+        type: choice
+        required: true
+        default: boot-tools
+        options:
+          - boot-tools
+          - kernel
+          - gpu-base
+          - gpu-seed
+          - packed-image
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios27-incremental-${{ github.ref }}-${{ inputs.stage }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build iPadOS 27.2 / ${{ inputs.stage }}
+    runs-on: xcode-27
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Bazel repository downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/switch-ios-bazel/repository
+          key: macos-arm64-bazel-9.3.1-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock') }}
+          restore-keys: |
+            macos-arm64-bazel-9.3.1-
+
+      - name: Select pinned Xcode and verify host tools
+        run: |
+          sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          clang --version
+          METAL_PATH="$(xcrun --sdk iphoneos --find metal)"
+          echo "Metal compiler: $METAL_PATH"
+          "$METAL_PATH" --version
+
+      - name: Install Bazelisk
+        run: |
+          brew install bazelisk
+          bazelisk version
+
+      - name: Build selected stage
+        env:
+          STAGE: ${{ inputs.stage }}
+        run: |
+          set -euo pipefail
+
+          case "$STAGE" in
+            boot-tools)
+              TARGETS=(//boot/installer:install-ios //boot/installer:apfs_tool)
+              DESCRIPTION="Switch installer payload and APFS host tool"
+              ;;
+            kernel)
+              TARGETS=(//kernel:prelinked)
+              DESCRIPTION="iPadOS 27.2 XNU 12377.121.6 prelinked kernel"
+              ;;
+            gpu-base)
+              TARGETS=(//gpu:base)
+              DESCRIPTION="Tegra GM20B Metal plugin and trust assets (no shader seed)"
+              ;;
+            gpu-seed)
+              TARGETS=(//gpu/seed:tree)
+              DESCRIPTION="Metal shader crawl, seed and pack; requires IPSW-derived inputs"
+              ;;
+            packed-image)
+              TARGETS=(//install:packed_image)
+              DESCRIPTION="Full packed image, including large IPSW members and iOS 27 cryptex translation"
+              ;;
+            *)
+              echo "::error::Unknown build stage: $STAGE"
+              exit 2
+              ;;
+          esac
+
+          {
+            echo "## iPadOS 27.2 incremental build"
+            echo
+            echo "- Stage: `$STAGE`"
+            echo "- Targets: `${TARGETS[*]}`"
+            echo "- Scope: $DESCRIPTION"
+            echo "- IPSW pin: 24B119"
+            echo
+            if [[ "$STAGE" == "gpu-seed" || "$STAGE" == "packed-image" ]]; then
+              echo "> [!WARNING]"
+              echo "> This stage may download and process multi-gigabyte IPSW components. The packed-image stage also performs iOS 27 cryptex translation and APFS image assembly."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          bazelisk build \
+            --config=ios27 \
+            --//install:prebuilt=local \
+            "${TARGETS[@]}"
+
+          echo "Stage '$STAGE' completed successfully."
