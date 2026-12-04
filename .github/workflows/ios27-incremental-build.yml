@@ -139,11 +139,25 @@ jobs:
           mkdir -p "$ARTIFACT_DIR"
           bazelisk cquery --config=ios27 --//install:prebuilt=local --output=files "\${TARGETS[@]}" > "$RUNNER_TEMP/ios27-output-files.txt"
 
+          copied=0
           while IFS= read -r output; do
-            [[ -f "$output" ]] || continue
-            mkdir -p "$ARTIFACT_DIR/$(dirname "$output")"
-            cp -L "$output" "$ARTIFACT_DIR/$output"
+            [[ -e "$output" ]] || continue
+            destination="$ARTIFACT_DIR/$output"
+            mkdir -p "$(dirname "$destination")"
+            if [[ -d "$output" ]]; then
+              mkdir -p "$destination"
+              cp -RL "$output/." "$destination/"
+            else
+              cp -L "$output" "$destination"
+            fi
+            copied=$((copied + 1))
           done < "$RUNNER_TEMP/ios27-output-files.txt"
+
+          if [[ "$copied" -eq 0 ]]; then
+            echo "::error::Bazel reported no existing output files for stage '$STAGE'."
+            cat "$RUNNER_TEMP/ios27-output-files.txt"
+            exit 1
+          fi
 
           {
             echo "stage=$STAGE"
