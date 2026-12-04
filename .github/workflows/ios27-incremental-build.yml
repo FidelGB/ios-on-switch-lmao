@@ -91,8 +91,8 @@ jobs:
           {
             echo "## iPadOS 27.2 incremental build"
             echo
-            echo "- Stage: `$STAGE`"
-            echo "- Targets: `${TARGETS[*]}`"
+            printf '%s\\n' "- Stage: $STAGE"
+            printf '%s\\n' "- Targets: ${TARGETS[*]}"
             echo "- Scope: $DESCRIPTION"
             echo "- IPSW pin: 24B119"
             echo
@@ -108,3 +108,59 @@ jobs:
             "${TARGETS[@]}"
 
           echo "Stage '$STAGE' completed successfully."
+
+
+      - name: Collect build outputs and write checksums
+        if: success()
+        env:
+          STAGE: \${{ inputs.stage }}
+        run: |
+          set -euo pipefail
+
+          case "$STAGE" in
+            boot-tools)
+              TARGETS=(//boot/installer:install-ios //boot/installer:apfs_tool)
+              ;;
+            kernel)
+              TARGETS=(//kernel:prelinked)
+              ;;
+            gpu-base)
+              TARGETS=(//gpu:base)
+              ;;
+            gpu-seed)
+              TARGETS=(//gpu/seed:tree)
+              ;;
+            packed-image)
+              TARGETS=(//install:packed_image)
+              ;;
+          esac
+
+          ARTIFACT_DIR="$RUNNER_TEMP/ios27-artifacts/$STAGE"
+          mkdir -p "$ARTIFACT_DIR"
+          bazelisk cquery --config=ios27 --//install:prebuilt=local --output=files "\${TARGETS[@]}" > "$RUNNER_TEMP/ios27-output-files.txt"
+
+          while IFS= read -r output; do
+            [[ -f "$output" ]] || continue
+            mkdir -p "$ARTIFACT_DIR/$(dirname "$output")"
+            cp -L "$output" "$ARTIFACT_DIR/$output"
+          done < "$RUNNER_TEMP/ios27-output-files.txt"
+
+          {
+            echo "stage=$STAGE"
+            echo "commit=$GITHUB_SHA"
+            echo "ipsw=24B119"
+            echo "targets=\${TARGETS[*]}"
+            echo
+            find "$ARTIFACT_DIR" -type f -print0 | while IFS= read -r -d '' file; do
+              shasum -a 256 "$file"
+            done
+          } > "$ARTIFACT_DIR/MANIFEST.txt"
+
+      - name: Upload stage artifacts
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios27-\${{ inputs.stage }}-\${{ github.sha }}
+          path: \${{ runner.temp }}/ios27-artifacts/\${{ inputs.stage }}/
+          if-no-files-found: error
+          retention-days: 14
