@@ -62,3 +62,48 @@ jobs:
 
           xcodebuild -version
           xcode-select -p
+      - name: Select pinned Xcode
+        run: |
+          sudo xcode-select -s \
+            /Applications/Xcode_27.2.app/Contents/Developer
+
+          echo "=== Xcode seleccionado ==="
+          xcodebuild -version
+
+          echo "=== Developer Directory ==="
+          xcode-select -p
+
+          echo "=== iPhoneOS SDK ==="
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Verify pinned Apple SDK
+        run: |
+          echo "===== XCODE ====="
+          xcodebuild -version
+
+          echo "===== IPHONEOS SDK ====="
+          xcrun --sdk iphoneos --show-sdk-version
+
+          echo "===== MACOS SDK ====="
+          xcrun --sdk macosx --show-sdk-version
+
+          echo "===== CLANG ====="
+          xcrun --find clang
+          clang --version
+
+      - name: Install Bazelisk
+        run: |
+          brew install bazelisk
+          bazelisk version
+
+      - name: Verify Bazel project
+        run: |
+          echo "===== BAZEL VERSION ====="
+          bazelisk --version
+
+          echo "===== BAZEL INFO ====="
+          bazelisk info
+
+          echo "===== PROJECT STATUS ====="
+          git status --short
+          git rev-parse HEAD
