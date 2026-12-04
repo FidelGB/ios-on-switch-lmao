@@ -107,3 +107,33 @@ jobs:
           echo "===== PROJECT STATUS ====="
           git status --short
           git rev-parse HEAD
+
+      - name: Analyze image dry-run target
+        run: |
+          echo "===== IMAGE DRY RUN TARGET ====="
+
+          bazelisk query \
+            '//:image_dry_run' \
+            --//install:prebuilt=release
+
+          echo "===== QUERY COMPLETED ====="
+
+      - name: Update Bazel module lockfile
+        run: |
+          echo "===== UPDATE MODULE LOCKFILE ====="
+
+          bazelisk mod deps --lockfile_mode=update
+
+          echo "===== LOCKFILE CHANGES ====="
+          git diff --stat -- MODULE.bazel.lock
+          git diff -- MODULE.bazel.lock
+      - name: Analyze local build graph
+        run: |
+          echo "===== LOCAL BUILD ANALYSIS ====="
+
+          bazelisk build \
+            --nobuild \
+            --//install:prebuilt=local \
+            //:image_dry_run
+
+          echo "===== LOCAL ANALYSIS COMPLETED ====="
