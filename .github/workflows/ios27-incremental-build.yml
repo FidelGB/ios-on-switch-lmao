@@ -119,13 +119,14 @@ jobs:
           if [[ "$STAGE" == "packed-image" ]]; then
             BAZEL_JOBS=2
             DISK_CACHE_LIMIT=3G
-            # The OS-files and shader-crawl repository rules both decrypt AEA images.
-            # Serialize repository evaluation to avoid concurrent /usr/bin/aea workers.
-            REPOSITORY_FETCH_ARGS=(--repository_fetch_parallelism=1)
+            # Repository rules run during Bazel's loading phase. Limit its
+            # parallelism so AEA-decrypting repository rules are not evaluated
+            # concurrently.
+            LOADING_PHASE_ARGS=(--loading_phase_threads=1)
           else
             BAZEL_JOBS=auto
             DISK_CACHE_LIMIT=6G
-            REPOSITORY_FETCH_ARGS=()
+            LOADING_PHASE_ARGS=()
           fi
 
           echo "Runner filesystem capacity before build:"
@@ -137,7 +138,7 @@ jobs:
             --config=ios27 \
             --jobs="$BAZEL_JOBS" \
             --experimental_disk_cache_gc_max_size="$DISK_CACHE_LIMIT" \
-            "${REPOSITORY_FETCH_ARGS[@]}" \
+            "${LOADING_PHASE_ARGS[@]}" \
             --//install:prebuilt=local \
             "${TARGETS[@]}"
 
