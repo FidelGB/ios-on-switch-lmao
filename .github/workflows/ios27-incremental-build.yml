@@ -108,7 +108,7 @@ jobs:
               "files": len(sizes),
               "blocks4k": sum((size + 4095) // 4096 for size in sizes),
           }
-          pathlib.Path(sys.argv[2]).write_text(json.dumps(result) + "\\n")
+          pathlib.Path(sys.argv[2]).write_text(json.dumps(result) + "\n")
           print(f"Imported GPU seed: {result['files']} files, {result['bytes']} bytes")
           PY
 
