@@ -1,6 +1,7 @@
 import copy
 import plistlib
 import shutil
+import stat
 import struct
 import subprocess
 from pathlib import Path
@@ -45,6 +46,21 @@ def sign_file(path: Path, identifier: str | None = None, entitlements: Path | No
         ) from exc
 
 
+def materialize_bundle_file(path: Path) -> None:
+    """Replace a bundle-critical symlink with a regular copy of its target."""
+    if path.is_symlink():
+        target = path.resolve(strict=True)
+        target_mode = target.stat().st_mode
+        if not stat.S_ISREG(target_mode):
+            raise ValueError(f'bundle-critical path does not resolve to a regular file: {path}')
+        data = target.read_bytes()
+        path.unlink()
+        path.write_bytes(data)
+        path.chmod(stat.S_IMODE(target_mode))
+    if not path.is_file() or not stat.S_ISREG(path.stat().st_mode):
+        raise ValueError(f'bundle-critical path is not a regular file: {path}')
+
+
 def sign_bundle(source: Path, destination: Path, entitlements: Path) -> Path:
     shutil.copytree(source, destination, symlinks=True)
     for path in [destination, *destination.rglob('*')]:
@@ -64,7 +80,11 @@ def sign_bundle(source: Path, destination: Path, entitlements: Path) -> Path:
         *[p for p in destination.rglob('*') if p.suffix in ('.app', '.appex', '.framework', '.xpc')],
     ]
     for bundle in sorted(bundles, key=lambda p: len(p.parts), reverse=True):
-        info = plistlib.loads((bundle / 'Info.plist').read_bytes())
+        info_path = bundle / 'Info.plist'
+        materialize_bundle_file(info_path)
+        info = plistlib.loads(info_path.read_bytes())
+        executable = bundle / info['CFBundleExecutable']
+        materialize_bundle_file(executable)
         sign_file(bundle, info['CFBundleIdentifier'], entitlements if bundle == destination else None)
     for path in images:
         data = path.read_bytes()

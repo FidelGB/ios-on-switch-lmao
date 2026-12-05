@@ -25,23 +25,30 @@ class SigningTests(unittest.TestCase):
                 (source, 'com.brunostjohn.switch.fixture'),
                 (nested, 'com.brunostjohn.switch.plugin'),
             ):
-                (bundle / 'Info.plist').write_bytes(
-                    plistlib.dumps(
-                        {
-                            'CFBundleIdentifier': identifier,
-                            'CFBundleExecutable': 'main',
-                            'CFBundlePackageType': 'APPL' if bundle == source else 'XPC!',
-                        }
-                    )
+                info_data = plistlib.dumps(
+                    {
+                        'CFBundleIdentifier': identifier,
+                        'CFBundleExecutable': 'main',
+                        'CFBundlePackageType': 'APPL' if bundle == source else 'XPC!',
+                    }
                 )
-                (bundle / 'main').write_bytes(fixture.read_bytes())
-                (bundle / 'main').chmod(0o755)
+                if bundle == source:
+                    info_target = work / 'root-Info.plist'
+                    info_target.write_bytes(info_data)
+                    (bundle / 'Info.plist').symlink_to(info_target)
+                    (bundle / 'main').symlink_to(fixture)
+                else:
+                    (bundle / 'Info.plist').write_bytes(info_data)
+                    (bundle / 'main').write_bytes(fixture.read_bytes())
+                    (bundle / 'main').chmod(0o755)
             (source / 'resource.txt').write_text('sealed resource')
             entitlements = work / 'entitlements.plist'
             entitlements.write_bytes(plistlib.dumps({'com.apple.private.security.no-container': True}))
             signed = sign_bundle(source, work / 'signed.app', entitlements)
             self.assertTrue((signed / '_CodeSignature/CodeResources').is_file())
             self.assertTrue((signed / 'PlugIns/nested.appex/_CodeSignature/CodeResources').is_file())
+            self.assertFalse((signed / 'Info.plist').is_symlink())
+            self.assertFalse((signed / 'main').is_symlink())
             for relative in ('Info.plist', 'resource.txt', 'PlugIns/nested.appex/main'):
                 with self.subTest(relative=relative):
                     target = signed / relative
