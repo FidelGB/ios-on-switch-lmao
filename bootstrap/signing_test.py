@@ -4,10 +4,33 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from bootstrap.signing import sign_bundle
+from bootstrap.signing import describe_bundle_symlinks, sign_bundle
 
 
 class SigningTests(unittest.TestCase):
+    def test_describe_bundle_symlinks_reports_resolution_and_containment(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            bundle = work / 'Sileo.app'
+            resources = bundle / 'Resources'
+            resources.mkdir(parents=True)
+            (resources / 'inside.txt').write_text('inside')
+            outside = work / 'outside.txt'
+            outside.write_text('outside')
+            (bundle / 'inside-link').symlink_to('Resources/inside.txt')
+            (bundle / 'outside-link').symlink_to(outside)
+            (bundle / 'dangling-link').symlink_to('missing.txt')
+
+            report = describe_bundle_symlinks(bundle)
+
+            self.assertIn('inside-link -> Resources/inside.txt', report)
+            self.assertIn('exists=True | within_bundle=True | type=file', report)
+            self.assertIn('outside-link -> ', report)
+            self.assertIn('exists=True | within_bundle=False | type=file', report)
+            self.assertIn('dangling-link -> missing.txt', report)
+            self.assertIn('exists=False | within_bundle=True | type=other', report)
+
+
     def test_bundle_seals_resources_info_and_nested_code(self):
         with tempfile.TemporaryDirectory() as temporary:
             work = Path(temporary)
