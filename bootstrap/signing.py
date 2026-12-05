@@ -26,7 +26,23 @@ def sign_file(path: Path, identifier: str | None = None, entitlements: Path | No
         args += ['--identifier', identifier]
     if entitlements:
         args += ['--entitlements', str(entitlements)]
-    subprocess.run([*args, str(path)], check=True, capture_output=True)
+    try:
+        subprocess.run([*args, str(path)], check=True, capture_output=True)
+    except subprocess.CalledProcessError as exc:
+        def output_text(value: bytes | str | None) -> str:
+            if value is None:
+                return ''
+            if isinstance(value, bytes):
+                return value.decode('utf-8', errors='replace').strip()
+            return value.strip()
+
+        stdout = output_text(exc.stdout)
+        stderr = output_text(exc.stderr)
+        raise RuntimeError(
+            f'codesign failed for {path} (exit {exc.returncode})\\n'
+            f'stdout:\\n{stdout or "<empty>"}\\n'
+            f'stderr:\\n{stderr or "<empty>"}'
+        ) from exc
 
 
 def sign_bundle(source: Path, destination: Path, entitlements: Path) -> Path:
