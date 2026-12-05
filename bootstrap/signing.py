@@ -88,7 +88,7 @@ def describe_bundle_symlinks(root: Path) -> str:
             )
     if not links:
         return 'No symbolic links found in bundle.'
-    return f'Symbolic links in bundle ({len(links)}):\\n' + '\\n'.join(links)
+    return f'Symbolic links in bundle ({len(links)}):\n' + '\n'.join(links)
 
 def sign_bundle(source: Path, destination: Path, entitlements: Path) -> Path:
     shutil.copytree(source, destination, symlinks=True)
@@ -143,15 +143,15 @@ def sign_bundle(source: Path, destination: Path, entitlements: Path) -> Path:
             capture_output=True,
             text=True,
         )
-        verbose_output = '\\n'.join(
+        verbose_output = '\n'.join(
             part.strip() for part in (verbose.stdout, verbose.stderr) if part and part.strip()
         )
         symlinks = describe_bundle_symlinks(destination)
         raise RuntimeError(
-            f'codesign verification failed for {destination} (exit {exc.returncode})\\n'
-            f'stdout:\\n{stdout or "<empty>"}\\n'
-            f'stderr:\\n{stderr or "<empty>"}\\n'
-            f'verbose verification (exit {verbose.returncode}):\\n{verbose_output or "<empty>"}\\n'
+            f'codesign verification failed for {destination} (exit {exc.returncode})\n'
+            f'stdout:\n{stdout or "<empty>"}\n'
+            f'stderr:\n{stderr or "<empty>"}\n'
+            f'verbose verification (exit {verbose.returncode}):\n{verbose_output or "<empty>"}\n'
             f'{symlinks}'
         ) from exc
     return destination
