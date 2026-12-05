@@ -91,7 +91,7 @@ def describe_bundle_symlinks(root: Path) -> str:
     return f'Symbolic links in bundle ({len(links)}):\n' + '\n'.join(links)
 
 def sign_bundle(source: Path, destination: Path, entitlements: Path) -> Path:
-    shutil.copytree(source, destination, symlinks=True)
+    shutil.copytree(source, destination, symlinks=False)
     for path in [destination, *destination.rglob('*')]:
         if not path.is_symlink():
             path.chmod(path.stat().st_mode | 0o200)
