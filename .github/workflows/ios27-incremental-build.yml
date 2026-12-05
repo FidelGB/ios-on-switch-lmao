@@ -68,6 +68,34 @@ jobs:
           echo "Metal compiler: $METAL_PATH"
           "$METAL_PATH" --version
 
+      # This job only needs the iPhoneOS SDK and macOS host tools. Simulator
+      # devices/runtimes and unrelated hosted toolchains consume disk but are
+      # not used by the cross-compile or packed-image assembly.
+      - name: Reclaim unused runner storage
+        run: |
+          set -euo pipefail
+          echo "Disk before cleanup:"
+          df -h "$HOME" "$RUNNER_TEMP"
+
+          echo "Installed simulator runtimes before cleanup:"
+          xcrun simctl runtime list -v || true
+          xcrun simctl delete all || true
+          xcrun simctl runtime delete all || true
+
+          rm -rf "$HOME/Library/Developer/Xcode/DerivedData"
+          rm -rf "$HOME/Library/Developer/CoreSimulator/Caches"
+
+          # These optional hosted-runner toolchains are not used by this
+          # repository. The runner is ephemeral, so removing them is safe.
+          for path in /usr/local/lib/android /usr/local/share/powershell /Library/Frameworks/Mono.framework; do
+            if [[ -e "$path" ]]; then
+              sudo rm -rf "$path"
+            fi
+          done
+
+          echo "Disk after cleanup:"
+          df -h "$HOME" "$RUNNER_TEMP"
+
       - name: Install Bazelisk
         run: |
           brew install bazelisk
@@ -112,6 +140,10 @@ jobs:
           pathlib.Path(sys.argv[2]).write_text(json.dumps(result) + "\n")
           print(f"Imported GPU seed: {result['files']} files, {result['bytes']} bytes")
           PY
+
+          # The tar is now the Bazel input; discard the extracted download so
+          # we do not keep two ~1.1 GB copies on the runner during compilation.
+          rm -rf "$RUNNER_TEMP/ios27-gpu-seed"
 
           cat > ci/BUILD.bazel <<'BUILD'
           load("//gpu/seed:defs.bzl", "imported_seed_tree")
@@ -201,6 +233,19 @@ jobs:
 
           echo "Runner filesystem capacity before build:"
           df -h "$HOME" "$RUNNER_TEMP"
+          # Report disk headroom periodically: Bazel's output base and Darwin
+          # sandboxes grow during this stage, after the initial df snapshot.
+          (
+            while sleep 180; do
+              echo "::group::Packed-image disk monitor"
+              date -u
+              df -h "$HOME" "$RUNNER_TEMP"
+              echo "::endgroup::"
+            done
+          ) &
+          DISK_MONITOR_PID=$!
+          trap 'kill "$DISK_MONITOR_PID" 2>/dev/null || true' EXIT
+
           echo "Bazel cache sizes before build:"
           du -sh "$HOME/Library/Caches/switch-ios-bazel/disk" "$HOME/Library/Caches/switch-ios-bazel/repository" 2>/dev/null || true
 
