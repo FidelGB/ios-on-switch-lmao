@@ -533,3 +533,25 @@ seed_tree = rule(
         "_merge": attr.label(default = "//tools/gpu/shaders:merge", executable = True, cfg = "exec"),
     },
 )
+
+
+def _imported_seed_tree_impl(ctx):
+    """Restore a previously built shader tree from the gpu-seed stage artifact."""
+    out = ctx.actions.declare_directory(ctx.label.name)
+    ctx.actions.run_shell(
+        command = "set -euo pipefail; mkdir -p \"$2\"; tar -xf \"$1\" -C \"$2\"",
+        arguments = [ctx.file.archive.path, out.path],
+        inputs = [ctx.file.archive],
+        outputs = [out],
+        mnemonic = "ImportMetalSeedTree",
+        progress_message = "Restoring the previously built Metal shader seed",
+    )
+    return [DefaultInfo(files = depset([out]))]
+
+imported_seed_tree = rule(
+    implementation = _imported_seed_tree_impl,
+    doc = "Restores a shader seed tree from the archive produced by the gpu-seed workflow stage.",
+    attrs = {
+        "archive": attr.label(mandatory = True, allow_single_file = True),
+    },
+)
