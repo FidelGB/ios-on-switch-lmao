@@ -61,6 +61,35 @@ def materialize_bundle_file(path: Path) -> None:
         raise ValueError(f'bundle-critical path is not a regular file: {path}')
 
 
+def describe_bundle_symlinks(root: Path) -> str:
+    """Describe bundle symlinks without following or modifying the bundle tree."""
+    root = root.resolve()
+    links = []
+    for path in sorted(root.rglob('*')):
+        if not path.is_symlink():
+            continue
+        link_target = path.readlink()
+        try:
+            resolved = (path.parent / link_target).resolve(strict=False)
+            exists = resolved.exists()
+            try:
+                resolved.relative_to(root)
+                within_bundle = True
+            except ValueError:
+                within_bundle = False
+            kind = 'directory' if resolved.is_dir() else 'file' if resolved.is_file() else 'other'
+            links.append(
+                f'{path.relative_to(root)} -> {link_target} | resolved={resolved} | '
+                f'exists={exists} | within_bundle={within_bundle} | type={kind}'
+            )
+        except (OSError, RuntimeError) as error:
+            links.append(
+                f'{path.relative_to(root)} -> {link_target} | resolution_error={type(error).__name__}: {error}'
+            )
+    if not links:
+        return 'No symbolic links found in bundle.'
+    return f'Symbolic links in bundle ({len(links)}):\\n' + '\\n'.join(links)
+
 def sign_bundle(source: Path, destination: Path, entitlements: Path) -> Path:
     shutil.copytree(source, destination, symlinks=True)
     for path in [destination, *destination.rglob('*')]:
@@ -108,10 +137,22 @@ def sign_bundle(source: Path, destination: Path, entitlements: Path) -> Path:
 
         stdout = output_text(exc.stdout)
         stderr = output_text(exc.stderr)
+        verbose = subprocess.run(
+            ['/usr/bin/codesign', '--verify', '--deep', '--strict', '--verbose=4', str(destination)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        verbose_output = '\\n'.join(
+            part.strip() for part in (verbose.stdout, verbose.stderr) if part and part.strip()
+        )
+        symlinks = describe_bundle_symlinks(destination)
         raise RuntimeError(
-            f'codesign verification failed for {destination} (exit {exc.returncode})\n'
-            f'stdout:\n{stdout or "<empty>"}\n'
-            f'stderr:\n{stderr or "<empty>"}'
+            f'codesign verification failed for {destination} (exit {exc.returncode})\\n'
+            f'stdout:\\n{stdout or "<empty>"}\\n'
+            f'stderr:\\n{stderr or "<empty>"}\\n'
+            f'verbose verification (exit {verbose.returncode}):\\n{verbose_output or "<empty>"}\\n'
+            f'{symlinks}'
         ) from exc
     return destination
 
