@@ -65,6 +65,9 @@ class SigningTests(unittest.TestCase):
                     (bundle / 'main').write_bytes(fixture.read_bytes())
                     (bundle / 'main').chmod(0o755)
             (source / 'resource.txt').write_text('sealed resource')
+            external_resource = work / 'external-resource.txt'
+            external_resource.write_text('linked resource')
+            (source / 'linked-resource.txt').symlink_to(external_resource)
             entitlements = work / 'entitlements.plist'
             entitlements.write_bytes(plistlib.dumps({'com.apple.private.security.no-container': True}))
             signed = sign_bundle(source, work / 'signed.app', entitlements)
@@ -72,7 +75,9 @@ class SigningTests(unittest.TestCase):
             self.assertTrue((signed / 'PlugIns/nested.appex/_CodeSignature/CodeResources').is_file())
             self.assertFalse((signed / 'Info.plist').is_symlink())
             self.assertFalse((signed / 'main').is_symlink())
-            for relative in ('Info.plist', 'resource.txt', 'PlugIns/nested.appex/main'):
+            self.assertFalse((signed / 'linked-resource.txt').is_symlink())
+            self.assertEqual((signed / 'linked-resource.txt').read_text(), 'linked resource')
+            for relative in ('Info.plist', 'resource.txt', 'linked-resource.txt', 'PlugIns/nested.appex/main'):
                 with self.subTest(relative=relative):
                     target = signed / relative
                     original = target.read_bytes()
