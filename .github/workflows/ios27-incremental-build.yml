@@ -86,7 +86,8 @@ jobs:
         if: inputs.stage == 'packed-image'
         run: |
           set -euo pipefail
-          TREE_DIR="$(find "$RUNNER_TEMP/ios27-gpu-seed" -type d -path '*/gpu/seed/tree' -print -quit)"
+          # seed_tree declares its output directory as the IPSW build (24B119), not "tree".
+          TREE_DIR="$(find "$RUNNER_TEMP/ios27-gpu-seed" -type d -path '*/gpu/seed/24B119' -print -quit)"
           if [[ -z "$TREE_DIR" ]]; then
             echo "::error::The selected gpu-seed artifact does not contain the expected gpu/seed/tree directory."
             find "$RUNNER_TEMP/ios27-gpu-seed" -maxdepth 6 -print
