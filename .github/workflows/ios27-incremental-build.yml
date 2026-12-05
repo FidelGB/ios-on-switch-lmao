@@ -14,8 +14,14 @@ on:
           - gpu-base
           - gpu-seed
           - packed-image
+      gpu_seed_run_id:
+        description: Successful workflow run containing the reusable gpu-seed artifact
+        type: string
+        required: true
+        default: "47398594234"
 
 permissions:
+  actions: read
   contents: read
 
 concurrency:
@@ -66,6 +72,67 @@ jobs:
         run: |
           brew install bazelisk
           bazelisk version
+
+      - name: Download previously built GPU seed
+        if: inputs.stage == 'packed-image'
+        uses: actions/download-artifact@v4
+        with:
+          name: ios27-gpu-seed-b4745505e08914e7e904794d1ce48418575a3442
+          path: ${{ runner.temp }}/ios27-gpu-seed
+          run-id: ${{ inputs.gpu_seed_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Prepare reusable GPU seed inputs
+        if: inputs.stage == 'packed-image'
+        run: |
+          set -euo pipefail
+          TREE_DIR="$(find "$RUNNER_TEMP/ios27-gpu-seed" -type d -path '*/gpu/seed/tree' -print -quit)"
+          if [[ -z "$TREE_DIR" ]]; then
+            echo "::error::The selected gpu-seed artifact does not contain the expected gpu/seed/tree directory."
+            find "$RUNNER_TEMP/ios27-gpu-seed" -maxdepth 6 -print
+            exit 1
+          fi
+
+          mkdir -p ci
+          tar -cf ci/gpu_seed_tree.tar -C "$TREE_DIR" .
+          python3 - "$TREE_DIR" ci/gpu_seed_size.json <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          root = pathlib.Path(sys.argv[1])
+          files = [p for p in root.rglob("*") if p.is_file()]
+          sizes = [p.stat().st_size for p in files]
+          result = {
+              "bytes": sum(sizes),
+              "files": len(sizes),
+              "blocks4k": sum((size + 4095) // 4096 for size in sizes),
+          }
+          pathlib.Path(sys.argv[2]).write_text(json.dumps(result) + "\\n")
+          print(f"Imported GPU seed: {result['files']} files, {result['bytes']} bytes")
+          PY
+
+          cat > ci/BUILD.bazel <<'BUILD'
+          load("//gpu/seed:defs.bzl", "imported_seed_tree")
+
+          filegroup(
+              name = "gpu_seed_archive",
+              srcs = ["gpu_seed_tree.tar"],
+          )
+
+          filegroup(
+              name = "gpu_seed_size",
+              srcs = ["gpu_seed_size.json"],
+          )
+
+          imported_seed_tree(
+              name = "gpu_seed_tree",
+              archive = ":gpu_seed_archive",
+          )
+          BUILD
+
+          echo "Reusable shader seed prepared:"
+          du -sh ci/gpu_seed_tree.tar ci/gpu_seed_size.json
 
       - name: Build selected stage
         env:
@@ -123,10 +190,12 @@ jobs:
             # parallelism so AEA-decrypting repository rules are not evaluated
             # concurrently.
             LOADING_PHASE_ARGS=(--loading_phase_threads=1)
+            SEED_ARGS=(--//install:shader_seed=//ci:gpu_seed_tree --//install:shader_seed_size=//ci:gpu_seed_size)
           else
             BAZEL_JOBS=auto
             DISK_CACHE_LIMIT=6G
             LOADING_PHASE_ARGS=()
+            SEED_ARGS=()
           fi
 
           echo "Runner filesystem capacity before build:"
@@ -139,6 +208,7 @@ jobs:
             --jobs="$BAZEL_JOBS" \
             --experimental_disk_cache_gc_max_size="$DISK_CACHE_LIMIT" \
             "${LOADING_PHASE_ARGS[@]}" \
+            "${SEED_ARGS[@]}" \
             --//install:prebuilt=local \
             "${TARGETS[@]}"
 
@@ -173,7 +243,11 @@ jobs:
 
           ARTIFACT_DIR="$RUNNER_TEMP/ios27-artifacts/$STAGE"
           mkdir -p "$ARTIFACT_DIR"
-          bazelisk cquery --config=ios27 --//install:prebuilt=local --output=files "set(${TARGETS[*]})" > "$RUNNER_TEMP/ios27-output-files.txt"
+          SEED_ARGS=()
+          if [[ "$STAGE" == "packed-image" ]]; then
+            SEED_ARGS=(--//install:shader_seed=//ci:gpu_seed_tree --//install:shader_seed_size=//ci:gpu_seed_size)
+          fi
+          bazelisk cquery --config=ios27 "${SEED_ARGS[@]}" --//install:prebuilt=local --output=files "set(${TARGETS[*]})" > "$RUNNER_TEMP/ios27-output-files.txt"
 
           copied=0
           while IFS= read -r output; do
