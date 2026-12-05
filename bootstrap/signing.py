@@ -40,9 +40,9 @@ def sign_file(path: Path, identifier: str | None = None, entitlements: Path | No
         stdout = output_text(exc.stdout)
         stderr = output_text(exc.stderr)
         raise RuntimeError(
-            f'codesign failed for {path} (exit {exc.returncode})\\n'
-            f'stdout:\\n{stdout or "<empty>"}\\n'
-            f'stderr:\\n{stderr or "<empty>"}'
+            f'codesign failed for {path} (exit {exc.returncode})\n'
+            f'stdout:\n{stdout or "<empty>"}\n'
+            f'stderr:\n{stderr or "<empty>"}'
         ) from exc
 
 
@@ -109,9 +109,9 @@ def sign_bundle(source: Path, destination: Path, entitlements: Path) -> Path:
         stdout = output_text(exc.stdout)
         stderr = output_text(exc.stderr)
         raise RuntimeError(
-            f'codesign verification failed for {destination} (exit {exc.returncode})\\n'
-            f'stdout:\\n{stdout or "<empty>"}\\n'
-            f'stderr:\\n{stderr or "<empty>"}'
+            f'codesign verification failed for {destination} (exit {exc.returncode})\n'
+            f'stdout:\n{stdout or "<empty>"}\n'
+            f'stderr:\n{stderr or "<empty>"}'
         ) from exc
     return destination
 
