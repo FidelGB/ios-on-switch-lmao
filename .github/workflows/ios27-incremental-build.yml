@@ -223,11 +223,15 @@ jobs:
             # parallelism so AEA-decrypting repository rules are not evaluated
             # concurrently.
             LOADING_PHASE_ARGS=(--loading_phase_threads=1)
+            # SwiftPM launches its own macOS sandbox. Avoid nesting Bazel's
+            # darwin-sandbox around these two BootstrapSources actions.
+            BOOTSTRAP_ARGS=(--strategy=BootstrapSources=local)
             SEED_ARGS=(--//install:shader_seed=//ci:gpu_seed_tree --//install:shader_seed_size=//ci:gpu_seed_size)
           else
             BAZEL_JOBS=auto
             DISK_CACHE_LIMIT=6G
             LOADING_PHASE_ARGS=()
+            BOOTSTRAP_ARGS=()
             SEED_ARGS=()
           fi
 
@@ -254,6 +258,7 @@ jobs:
             --jobs="$BAZEL_JOBS" \
             --experimental_disk_cache_gc_max_size="$DISK_CACHE_LIMIT" \
             "${LOADING_PHASE_ARGS[@]}" \
+            "${BOOTSTRAP_ARGS[@]}" \
             "${SEED_ARGS[@]}" \
             --//install:prebuilt=local \
             "${TARGETS[@]}"
