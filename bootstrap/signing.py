@@ -92,9 +92,27 @@ def sign_bundle(source: Path, destination: Path, entitlements: Path) -> Path:
     info = plistlib.loads((destination / 'Info.plist').read_bytes())
     data = (destination / info['CFBundleExecutable']).read_bytes()
     check_signature(data, macho.macho(data), info['CFBundleIdentifier'])
-    subprocess.run(
-        ['/usr/bin/codesign', '--verify', '--deep', '--strict', str(destination)], check=True, capture_output=True
-    )
+    try:
+        subprocess.run(
+            ['/usr/bin/codesign', '--verify', '--deep', '--strict', str(destination)],
+            check=True,
+            capture_output=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        def output_text(value: bytes | str | None) -> str:
+            if value is None:
+                return ''
+            if isinstance(value, bytes):
+                return value.decode('utf-8', errors='replace').strip()
+            return value.strip()
+
+        stdout = output_text(exc.stdout)
+        stderr = output_text(exc.stderr)
+        raise RuntimeError(
+            f'codesign verification failed for {destination} (exit {exc.returncode})\\n'
+            f'stdout:\\n{stdout or "<empty>"}\\n'
+            f'stderr:\\n{stderr or "<empty>"}'
+        ) from exc
     return destination
 
 
