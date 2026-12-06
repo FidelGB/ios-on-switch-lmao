@@ -57,7 +57,7 @@ class RemoteZip:
         if eocd < 0:
             raise RuntimeError("ZIP end-of-central-directory record not found.")
 
-        _, _, _, _, _, cd_size, cd_offset, comment_len = struct.unpack_from("<4H2IH", tail, eocd + 4)
+        _, _, _, _, cd_size, cd_offset, comment_len = struct.unpack_from("<4H2IH", tail, eocd + 4)
         if cd_offset == 0xFFFFFFFF or cd_size == 0xFFFFFFFF:
             zip64 = tail.rfind(b"PK\x06\x06")
             if zip64 < 0:
