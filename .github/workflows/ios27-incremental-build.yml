@@ -256,14 +256,14 @@ jobs:
           # Bash 3.2 (the macOS system Bash) treats an empty array expansion
           # as an unset variable under set -u. The +"" form expands to zero
           # arguments when an array is empty, while preserving populated arrays.
-          bazelisk build \\
-            --config=ios27 \\
-            --jobs="$BAZEL_JOBS" \\
-            --experimental_disk_cache_gc_max_size="$DISK_CACHE_LIMIT" \\
-            ${LOADING_PHASE_ARGS[@]+" ${LOADING_PHASE_ARGS[@]}"} \\
-            ${BOOTSTRAP_ARGS[@]+" ${BOOTSTRAP_ARGS[@]}"} \\
-            ${SEED_ARGS[@]+" ${SEED_ARGS[@]}"} \\
-            --//install:prebuilt=local \\
+          bazelisk build \
+            --config=ios27 \
+            --jobs="$BAZEL_JOBS" \
+            --experimental_disk_cache_gc_max_size="$DISK_CACHE_LIMIT" \
+            ${LOADING_PHASE_ARGS[@]+"${LOADING_PHASE_ARGS[@]}"} \
+            ${BOOTSTRAP_ARGS[@]+"${BOOTSTRAP_ARGS[@]}"} \
+            ${SEED_ARGS[@]+"${SEED_ARGS[@]}"} \
+            --//install:prebuilt=local \
             "${TARGETS[@]}"
 
           echo "Runner filesystem capacity after build:"
@@ -301,7 +301,7 @@ jobs:
           if [[ "$STAGE" == "packed-image" ]]; then
             SEED_ARGS=(--//install:shader_seed=//ci:gpu_seed_tree --//install:shader_seed_size=//ci:gpu_seed_size)
           fi
-          bazelisk cquery --config=ios27 ${SEED_ARGS[@]+" ${SEED_ARGS[@]}"} --//install:prebuilt=local --output=files "set(${TARGETS[*]})" > "$RUNNER_TEMP/ios27-output-files.txt"
+          bazelisk cquery --config=ios27 ${SEED_ARGS[@]+"${SEED_ARGS[@]}"} --//install:prebuilt=local --output=files "set(${TARGETS[*]})" > "$RUNNER_TEMP/ios27-output-files.txt"
 
           copied=0
           while IFS= read -r output; do
