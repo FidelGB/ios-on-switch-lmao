@@ -33,7 +33,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ios26-ipsw-preflight-\${{ github.ref }}
+  group: ios26-ipsw-preflight-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -48,11 +48,11 @@ jobs:
 
       - name: Inspect IPSW using HTTP Range requests
         env:
-          IPSW_URL: \${{ inputs.ipsw_url }}
-          EXPECTED_BUILD: \${{ inputs.build }}
-          EXPECTED_PRODUCT: \${{ inputs.product }}
-          EXPECTED_DEVICE_CLASS: \${{ inputs.device_class }}
-          EXPECTED_XNU: \${{ inputs.xnu }}
+          IPSW_URL: ${{ inputs.ipsw_url }}
+          EXPECTED_BUILD: ${{ inputs.build }}
+          EXPECTED_PRODUCT: ${{ inputs.product }}
+          EXPECTED_DEVICE_CLASS: ${{ inputs.device_class }}
+          EXPECTED_XNU: ${{ inputs.xnu }}
         run: |
           set -euo pipefail
           python3 ci/ipsw_preflight.py \
