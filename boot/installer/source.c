@@ -67,7 +67,11 @@ int source_read(void *context, void *buffer, uint32_t bytes)
         uint64_t left = s->image->parts[s->part].bytes - s->offset;
         UINT n = left < bytes ? (UINT)left : bytes;
         UINT got = n;
-        FRESULT result = fast ? f_read_fast(&file, out, n) : f_read(&file, out, n, &got);
+        // Fast FatFs reads require the current file position to be cluster-aligned.
+        // Image boot-file offsets can start mid-cluster, so use regular f_read for those.
+        UINT cluster = file.obj.fs->csize * 512;
+        int aligned = file.fptr % cluster == 0;
+        FRESULT result = fast && aligned ? f_read_fast(&file, out, n) : f_read(&file, out, n, &got);
         if (result != FR_OK || got != n) {
             close_part(s);
             return 1;
