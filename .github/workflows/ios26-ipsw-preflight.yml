@@ -1,0 +1,63 @@
+name: iPadOS 26.6.2 IPSW preflight
+
+on:
+  workflow_dispatch:
+    inputs:
+      ipsw_url:
+        description: Public Apple IPSW URL to inspect
+        type: string
+        required: true
+        default: https://updates.cdn-apple.com/2026SummerFCS/284640dc-9924-43ba-8d49-d888b4798ec4/iPad_10.2_2021_26.6.2_23G90_Restore.ipsw
+      build:
+        description: Expected ProductBuildVersion
+        type: string
+        required: true
+        default: "23G90"
+      product:
+        description: Expected restore product type
+        type: string
+        required: true
+        default: "iPad12,1"
+      device_class:
+        description: Expected BuildIdentity device class
+        type: string
+        required: true
+        default: "j181ap"
+      xnu:
+        description: Required XNU source tag
+        type: string
+        required: true
+        default: "12377.161.14"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios26-ipsw-preflight-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Validate IPSW metadata and XNU source availability
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inspect IPSW using HTTP Range requests
+        env:
+          IPSW_URL: ${{ inputs.ipsw_url }}
+          EXPECTED_BUILD: ${{ inputs.build }}
+          EXPECTED_PRODUCT: ${{ inputs.product }}
+          EXPECTED_DEVICE_CLASS: ${{ inputs.device_class }}
+          EXPECTED_XNU: ${{ inputs.xnu }}
+        run: |
+          set -euo pipefail
+          python3 ci/ipsw_preflight.py \
+            --url "$IPSW_URL" \
+            --build "$EXPECTED_BUILD" \
+            --product "$EXPECTED_PRODUCT" \
+            --device-class "$EXPECTED_DEVICE_CLASS" \
+            --xnu "$EXPECTED_XNU"
