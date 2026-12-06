@@ -116,30 +116,22 @@ class RemoteZip:
         return raw
 
 
-def published_xnu_tags() -> set[str]:
-    tags: set[str] = set()
-    page = 1
-    while True:
-        url = (
-            f"https://api.github.com/repos/{XNU_REPOSITORY}/tags"
-            f"?per_page=100&page={page}"
-        )
-        request = urllib.request.Request(
-            url,
-            headers={
-                "Accept": "application/vnd.github+json",
-                "User-Agent": "ios-on-switch-lmao-preflight",
-            },
-        )
+def xnu_tag_exists(tag: str) -> bool:
+    url = f"https://api.github.com/repos/{XNU_REPOSITORY}/git/ref/tags/{tag}"
+    request = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "ios-on-switch-lmao-preflight",
+        },
+    )
+    try:
         with urllib.request.urlopen(request, timeout=60) as response:
-            batch = json.load(response)
-        if not batch:
-            break
-        tags.update(item["name"] for item in batch)
-        if len(batch) < 100:
-            break
-        page += 1
-    return tags
+            return response.status == 200
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return False
+        raise
 
 
 def main() -> int:
@@ -202,14 +194,12 @@ def main() -> int:
 
     expected_tag = f"xnu-{args.xnu}"
     print("\n== Apple XNU source availability ==")
-    tags = published_xnu_tags()
-    if expected_tag in tags:
+    tag_found = xnu_tag_exists(expected_tag)
+    if tag_found:
         print(f"Exact upstream tag {expected_tag}: FOUND")
         print("XNU source gate: PASS (tag exists; source compatibility still requires build validation)")
     else:
-        family = sorted(tag for tag in tags if tag.startswith("xnu-12377."))
         print(f"Exact upstream tag {expected_tag}: NOT FOUND")
-        print(f"Published 12377 tags: {', '.join(family) if family else '(none returned)'}")
         print("XNU source gate: BLOCKED")
         print("No kernel build or image build was attempted.")
     print("\nPreflight complete. This workflow does not download IPSW payload members or run Bazel.")
