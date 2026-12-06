@@ -9,14 +9,12 @@ decrypt AEA files, or build an image.
 from __future__ import annotations
 
 import argparse
-import json
 import plistlib
 import struct
 import urllib.error
 import urllib.request
 import zlib
 
-CHUNK = 8 << 20
 XNU_REPOSITORY = "apple-oss-distributions/xnu"
 
 
